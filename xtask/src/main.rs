@@ -781,12 +781,13 @@ fn release_build(args: &[String]) -> bool {
         return build_update_disabled_windows_release(target, request.kind, &required);
     }
 
-    for name in required {
-        if std::env::var(name).map_or(true, |value| value.trim().is_empty()) {
-            eprintln!("[xtask] release build requires non-empty {name}");
+    let signing = match installed_updater_signing(&|name| std::env::var(name).ok()) {
+        Ok(signing) => signing,
+        Err(error) => {
+            eprintln!("[xtask] {error}");
             return false;
         }
-    }
+    };
 
     let Ok(endpoint) = std::env::var("MUXDOCK_UPDATE_ENDPOINT") else {
         eprintln!("[xtask] release build requires MUXDOCK_UPDATE_ENDPOINT");
@@ -810,7 +811,15 @@ fn release_build(args: &[String]) -> bool {
     }
 
     let target_label = target.unwrap_or("the host target");
-    eprintln!("[xtask] building signed-update-enabled release binary for {target_label}");
+    match signing {
+        UpdaterSigning::Inline => {
+            eprintln!("[xtask] building signed-update-enabled release binary for {target_label}");
+        }
+        UpdaterSigning::Detached => eprintln!(
+            "[xtask] building update-enabled release binary for {target_label}; \
+             the key holder signs the updater artifacts afterwards"
+        ),
+    }
     let mut command = Command::new("cargo");
     command.args(["build", "--release", "-p", "muxdock"]);
     if let Some(target) = target {
@@ -824,6 +833,66 @@ fn release_build(args: &[String]) -> bool {
         Ok(status) if status.success()
     );
     built && (!is_windows_target(target) || verify_windows_binary_for_target(target))
+}
+
+/// Who writes the updater `.sig` files of an installed (update-enabled) build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdaterSigning {
+    /// cargo-packager signs while packaging, with the private key in this
+    /// process's environment.
+    Inline,
+    /// The build embeds the endpoint and public key only. The machine that
+    /// holds the private key signs the artifacts afterwards (ADR-0166 for the
+    /// Mac build, ADR-0265 for the public CI build).
+    Detached,
+}
+
+const DETACHED_UPDATER_SIGNING_ENV: &str = "MUXDOCK_DETACHED_UPDATER_SIGNING";
+const UPDATER_PRIVATE_KEY_ENV: [&str; 2] = [
+    "CARGO_PACKAGER_SIGN_PRIVATE_KEY",
+    "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD",
+];
+
+fn installed_updater_signing(
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<UpdaterSigning, String> {
+    let filled = |name: &str| var(name).is_some_and(|value| !value.trim().is_empty());
+    let detached = match var(DETACHED_UPDATER_SIGNING_ENV).as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(_) => {
+            return Err(format!(
+                "{DETACHED_UPDATER_SIGNING_ENV} must be exactly 1 when set"
+            ));
+        }
+    };
+    for name in ["MUXDOCK_UPDATE_ENDPOINT", "MUXDOCK_UPDATE_PUBKEY"] {
+        if !filled(name) {
+            return Err(format!("release build requires non-empty {name}"));
+        }
+    }
+    if detached {
+        if let Some(name) = UPDATER_PRIVATE_KEY_ENV
+            .into_iter()
+            .find(|name| filled(name))
+        {
+            return Err(format!(
+                "{name} must not be set with {DETACHED_UPDATER_SIGNING_ENV}=1; \
+                 sign the updater artifacts on the key holder"
+            ));
+        }
+        return Ok(UpdaterSigning::Detached);
+    }
+    if let Some(name) = UPDATER_PRIVATE_KEY_ENV
+        .into_iter()
+        .find(|name| !filled(name))
+    {
+        return Err(format!(
+            "release build requires non-empty {name} \
+             (or {DETACHED_UPDATER_SIGNING_ENV}=1 to sign afterwards)"
+        ));
+    }
+    Ok(UpdaterSigning::Inline)
 }
 
 fn is_windows_target(target: Option<&str>) -> bool {
@@ -1931,11 +2000,11 @@ mod tests {
     use super::{
         DYNAMIC_MSVC_RUNTIME_DLLS, PE_MACHINE_AMD64, PE_MACHINE_ARM64, PE_MAGIC_64,
         PE_SUBSYSTEM_WINDOWS_GUI, ReleaseBuildKind, ReleaseBuildRequest, STORE_ASSETS,
-        WINDOWS_10_SUPPORTED_OS_ID, WINDOWS_APP_ID, WindowsPeInfo, bump_patch_in_workspace,
-        bump_patch_sources, metadata_uses_version, microsoft_store_package_version,
-        parse_release_build_args, render_store_asset, update_manifest,
-        verify_windows_angle_runtime, verify_windows_binary_bytes,
-        verify_windows_packaging_contract, windows_machine_for_target,
+        UpdaterSigning, WINDOWS_10_SUPPORTED_OS_ID, WINDOWS_APP_ID, WindowsPeInfo,
+        bump_patch_in_workspace, bump_patch_sources, installed_updater_signing,
+        metadata_uses_version, microsoft_store_package_version, parse_release_build_args,
+        render_store_asset, update_manifest, verify_windows_angle_runtime,
+        verify_windows_binary_bytes, verify_windows_packaging_contract, windows_machine_for_target,
         wix_disables_launch_after_install, wix_has_windows_10_21h2_condition, workspace_root,
     };
 
@@ -2022,6 +2091,58 @@ mod tests {
                 "--store-msix".to_owned(),
                 "--target".to_owned(),
                 "x86_64-pc-windows-msvc".to_owned(),
+            ])
+            .is_err()
+        );
+    }
+
+    fn updater_signing_with(pairs: &[(&str, &str)]) -> Result<UpdaterSigning, String> {
+        installed_updater_signing(&|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    #[test]
+    fn detached_updater_signing_embeds_the_public_key_and_refuses_the_private_key() {
+        const ENDPOINT: (&str, &str) = (
+            "MUXDOCK_UPDATE_ENDPOINT",
+            "https://updates.example/{{channel}}/latest.json",
+        );
+        const PUBKEY: (&str, &str) = ("MUXDOCK_UPDATE_PUBKEY", "cHVibGlj");
+        const KEY: (&str, &str) = ("CARGO_PACKAGER_SIGN_PRIVATE_KEY", "c2VjcmV0");
+        const PASSWORD: (&str, &str) = ("CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD", "pw");
+        const DETACHED: (&str, &str) = ("MUXDOCK_DETACHED_UPDATER_SIGNING", "1");
+
+        assert_eq!(
+            updater_signing_with(&[ENDPOINT, PUBKEY, KEY, PASSWORD]),
+            Ok(UpdaterSigning::Inline)
+        );
+        let missing_key = updater_signing_with(&[ENDPOINT, PUBKEY]).unwrap_err();
+        assert!(missing_key.contains("CARGO_PACKAGER_SIGN_PRIVATE_KEY"));
+
+        assert_eq!(
+            updater_signing_with(&[ENDPOINT, PUBKEY, DETACHED]),
+            Ok(UpdaterSigning::Detached)
+        );
+        // An unset CI secret expands to an empty value; it holds no key.
+        assert_eq!(
+            updater_signing_with(&[ENDPOINT, PUBKEY, DETACHED, (KEY.0, "")]),
+            Ok(UpdaterSigning::Detached)
+        );
+        for leaked in [KEY, PASSWORD] {
+            let error = updater_signing_with(&[ENDPOINT, PUBKEY, DETACHED, leaked]).unwrap_err();
+            assert!(error.contains(leaked.0), "{error}");
+        }
+        let no_pubkey = updater_signing_with(&[ENDPOINT, DETACHED]).unwrap_err();
+        assert!(no_pubkey.contains("MUXDOCK_UPDATE_PUBKEY"));
+        assert!(
+            updater_signing_with(&[
+                ENDPOINT,
+                PUBKEY,
+                ("MUXDOCK_DETACHED_UPDATER_SIGNING", "true")
             ])
             .is_err()
         );

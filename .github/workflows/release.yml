@@ -1,0 +1,169 @@
+name: Release build
+
+# Builds the release packages from this repository's source. Nothing is
+# published from here: the maintainer downloads the artifacts, signs the
+# update packages with a key that never enters CI, and publishes them on
+# www.muxdock.com. Each artifact gets a build provenance attestation, so
+# anyone can check that a download came from this workflow:
+#   gh attestation verify <file> --repo daiyongji/muxdock
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same toolchain as ci.yml and the Rust version in Cargo.toml.
+  RUST_TOOLCHAIN: "1.100.0"
+  # build_release_mac.sh and xtask check this version.
+  CARGO_PACKAGER_VERSION: "0.11.8"
+  # Cross-compiles the Linux remote helpers (cargo-zigbuild).
+  ZIG_VERSION: "0.16.0"
+  MUXDOCK_UPDATE_ENDPOINT: "https://www.muxdock.com/channels/{{channel}}/latest.json"
+
+jobs:
+  macos:
+    name: macOS packages and remote helpers
+    runs-on: macos-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that a release tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Packager.toml)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Packager.toml version $version"
+            exit 1
+          fi
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }},cargo-zigbuild
+      # Builds all four remote helpers, then both macOS packages. The update
+      # archives are left unsigned for the key holder (ADR-0166).
+      - name: Build
+        run: |
+          MUXDOCK_UPDATE_PUBKEY="$(tr -d '\r\n' < packaging/updater/public-key.txt)"
+          export MUXDOCK_UPDATE_PUBKEY
+          ./build_release_mac.sh --unsigned --detached-updater-signing
+      - name: Collect the packages
+        run: |
+          version="$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Packager.toml)"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "dist/macos/$target"
+            cp "target/packager/$target/MuxDock.app.tar.gz" "dist/macos/$target/"
+            cp "target/packager/$target/"MuxDock_"$version"_*.dmg "dist/macos/$target/"
+          done
+          (cd dist/macos && find . -type f | sort | xargs shasum -a 256) > SHA256SUMS
+          mv SHA256SUMS dist/macos/
+          cat dist/macos/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/macos/*/*.dmg
+            dist/macos/*/MuxDock.app.tar.gz
+            target/helpers/*/muxdock-helper.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-helpers
+          path: target/helpers/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: dist/macos/
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    name: Windows installer and portable package
+    # muxdock.exe embeds the remote helpers built by the macOS job.
+    needs: macos
+    runs-on: windows-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remote-helpers
+          path: target/helpers
+      # Packager.toml runs `cargo xtask release-build`, which embeds the
+      # endpoint and public key and refuses a private key in this mode.
+      - name: Build the MSI
+        shell: pwsh
+        env:
+          MUXDOCK_DETACHED_UPDATER_SIGNING: "1"
+        run: |
+          $env:MUXDOCK_UPDATE_PUBKEY = (Get-Content -Raw packaging/updater/public-key.txt).Trim()
+          cargo packager --release --formats wix
+          if ($LASTEXITCODE -ne 0) { throw "cargo packager failed with exit $LASTEXITCODE" }
+          cargo xtask verify-windows-msi
+          if ($LASTEXITCODE -ne 0) { throw "verify-windows-msi failed with exit $LASTEXITCODE" }
+          $exe = [IO.File]::ReadAllBytes("target/release/muxdock.exe")
+          if (-not [Text.Encoding]::ASCII.GetString($exe).Contains($env:MUXDOCK_UPDATE_PUBKEY)) {
+            throw "muxdock.exe does not embed the updater public key"
+          }
+      # The portable build has updates turned off; the script clears the
+      # updater settings for its own build.
+      - name: Build the portable package
+        shell: pwsh
+        run: ./build_portable_windows.ps1 -Unsigned
+      - name: Collect the packages
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Packager.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist/windows | Out-Null
+          Copy-Item "target/packager/muxdock_${version}_x64_en-US.msi" dist/windows/
+          Copy-Item "target/portable/MuxDock-${version}-windows-x86_64-portable.zip" dist/windows/
+          $sums = Get-ChildItem dist/windows -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  ./$($_.Name)"
+          }
+          [IO.File]::WriteAllText("$PWD/dist/windows/SHA256SUMS", (($sums -join "`n") + "`n"))
+          Get-Content dist/windows/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/windows/*.msi
+            dist/windows/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/windows/
+          if-no-files-found: error
+          retention-days: 30

@@ -63,6 +63,18 @@ Package the helpers again after you change `PROTOCOL_VERSION` in
 `muxdock-helper-proto`. The build refuses a packaged helper that carries a
 different protocol version.
 
+## Release builds
+
+Release packages are built by `.github/workflows/release.yml` when a version
+tag is pushed. The update packages are signed afterwards, off CI, with a key
+that never enters this repository; the public half is
+`packaging/updater/public-key.txt`. To check that a download came from this
+workflow:
+
+```sh
+gh attestation verify MuxDock-<version>-windows-x86_64.msi --repo daiyongji/muxdock
+```
+
 ## Checks
 
 Run these before you open a pull request. CI runs the same checks on Windows
