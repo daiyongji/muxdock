@@ -12082,6 +12082,27 @@ impl MuxDockApp {
     /// this drops the PTY immediately rather than routing it through the
     /// graceful Ctrl+C + `pending_closes` path.
     fn reap_exited_sessions(&mut self) -> Task<Message> {
+        // A held pane whose Live Share viewer pressed Enter relaunches the
+        // same way as Enter on this desktop (ADR-0264).
+        let relaunches: Vec<Task<Message>> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                slot.as_ref()
+                    .filter(|s| s.exit_state.is_some() && s.activity.take_relaunch_request())
+                    .map(|_| Task::done(Message::RelaunchSession(idx)))
+            })
+            .collect();
+        let reaped = self.reap_dead_sessions();
+        if relaunches.is_empty() {
+            reaped
+        } else {
+            Task::batch(relaunches.into_iter().chain([reaped]))
+        }
+    }
+
+    fn reap_dead_sessions(&mut self) -> Task<Message> {
         // Candidates: exited AND not already held (a held session has its
         // exit_state set, so it is skipped on every later tick).
         let dead: Vec<usize> = self
@@ -12126,6 +12147,9 @@ impl MuxDockApp {
                         code,
                         reason: muxdock_core::exit::exit_reason(is_ssh),
                     });
+                    // Input from every path (Live Share viewers too) now
+                    // stops short of the dead PTY; Enter asks for a relaunch.
+                    s.activity.set_held(true);
                     held_any = true;
                     eprintln!(
                         "[muxdock] [{}] holding exited session {idx} (code={code:?})",
@@ -12170,8 +12194,9 @@ impl MuxDockApp {
     }
 
     /// Relaunch a held (exited) agent session in place: build its resume / fresh
-    /// command, spawn a fresh PTY + screen + reader into the SAME arena slot and
-    /// tab, and clear `exit_state`. On spawn failure the pane stays held with a
+    /// command, spawn a fresh PTY + reader into the SAME arena slot and tab
+    /// (keeping the pane's reset terminal runtime and any Live Share, ADR-0264),
+    /// and clear `exit_state`. On spawn failure the pane stays held with a
     /// `RelaunchFailed` footer. Only meaningful for a session that holds an
     /// `exit_state` (the key gate guarantees it), which by construction also
     /// carries `relaunch` (see `should_hold_open`).
@@ -12190,9 +12215,18 @@ impl MuxDockApp {
                     .ok()
                     .map(|a| a.captured_session().id.clone())
                     .filter(|id| !id.is_empty());
-                Some((relaunch, captured_id, s.dock_target.clone()))
+                Some((
+                    relaunch,
+                    captured_id,
+                    s.dock_target.clone(),
+                    Arc::clone(&s.terminal_runtime),
+                    Arc::clone(&s.writer),
+                    Arc::clone(&s.activity),
+                ))
             });
-        let Some((relaunch, captured_id, dock_target)) = prep else {
+        let Some((relaunch, captured_id, dock_target, terminal_runtime, writer_arc, activity)) =
+            prep
+        else {
             return Task::none();
         };
 
@@ -12204,9 +12238,19 @@ impl MuxDockApp {
         );
         let tool_kind = muxdock_core::tool::ToolKind::from(relaunch.tool.clone());
         let label = format!("{} session", tool_kind.display_name());
-        let grid = self.estimated_grid_for_spawn();
+        // The pane keeps its screen, so start the PTY at that grid: a later
+        // resize to the same size would never reach the new process.
+        let screen = terminal_runtime.screen();
+        let grid = {
+            let size = screen.lock_or_recover().size();
+            if size.cols == 0 || size.rows == 0 {
+                self.estimated_grid_for_spawn()
+            } else {
+                PtySize::new(size.cols, size.rows)
+            }
+        };
 
-        let (writer, pty, screen, _name, cwd, program) =
+        let (writer, pty, _fresh_screen, _name, cwd, program) =
             match spawn_with_command(&cmd, label.clone(), grid) {
                 Ok(v) => v,
                 Err(e) => {
@@ -12222,24 +12266,27 @@ impl MuxDockApp {
                     return Task::none();
                 }
             };
-        self.apply_screen_config(
-            &screen,
-            muxdock_core::tool::ToolKind::from(relaunch.tool.clone()),
-        );
+        // The pane keeps its terminal runtime, screen, writer slot and activity
+        // (ADR-0264). A Live Share of this pane holds those, so the share and
+        // its viewers follow the relaunch instead of ending with the old
+        // process. The runtime drops the old reader's late bytes from here on,
+        // and its reset clears the old grid and modes on this host and on
+        // every viewer alike.
+        terminal_runtime.begin_relaunch();
+        *writer_arc.lock_or_recover() = writer;
+        activity.reset_for_relaunch();
+        self.apply_screen_config(&screen, tool_kind);
 
-        // A fresh adapter so the (possibly still-blocked Windows) old reader
-        // thread can never write into the new session's adapter/screen. Match
-        // by reference so `relaunch` is not partially moved (it is cloned into
+        // A fresh adapter and exit flag so the (possibly still-blocked Windows)
+        // old reader thread can never touch the new process's state. Match by
+        // reference so `relaunch` is not partially moved (it is cloned into
         // the new session below).
         let adapter = Arc::new(Mutex::new(match &relaunch.tool {
             AgentTool::ClaudeCode => AgentAdapter::for_kind(AgentKind::ClaudeCode),
             AgentTool::OpenCode => AgentAdapter::for_kind(AgentKind::OpenCode),
             AgentTool::Codex => AgentAdapter::Shell,
         }));
-        let writer_arc = Arc::new(Mutex::new(writer));
         let exited = Arc::new(AtomicBool::new(false));
-        let activity = Arc::new(session::SessionActivity::default());
-        let terminal_runtime = TerminalRuntime::new(Arc::clone(&screen));
         spawn_reader_thread(
             &pty,
             Arc::clone(&terminal_runtime),
@@ -12256,6 +12303,15 @@ impl MuxDockApp {
             .get(idx)
             .and_then(Option::as_ref)
             .and_then(|s| s.session_entry_id.clone());
+        // The share moves to the relaunched session; dropping it with the old
+        // one would end the room for every viewer.
+        let (live_share, live_share_connecting) = self
+            .sessions
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .map_or((None, false), |s| {
+                (s.live_share.take(), s.live_share_connecting)
+            });
         let mut new_session = TerminalSession {
             screen,
             terminal_runtime,
@@ -12275,8 +12331,8 @@ impl MuxDockApp {
             activity,
             exit_state: None,
             relaunch: Some(relaunch),
-            live_share: None,
-            live_share_connecting: false,
+            live_share,
+            live_share_connecting,
             join_share: None,
             project_share: None,
         };

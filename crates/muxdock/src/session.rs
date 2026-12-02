@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,9 +70,37 @@ pub struct SessionActivity {
     /// Hold this before the screen and PTY writer; never hold the screen while
     /// acquiring the writer (DSR replies also use the writer).
     pub capacity_retry: Mutex<muxdock_core::agent_dock::capacity_retry::CodexCapacityRetryState>,
+    /// The child exited and MuxDock holds the pane (`TerminalSession::exit_state`).
+    /// User input then never reaches the dead PTY (ADR-0264).
+    held: AtomicBool,
+    /// A Live Share viewer pressed Enter while held. The app takes the request
+    /// on its next wake and relaunches the pane.
+    relaunch_requested: AtomicBool,
 }
 
 impl SessionActivity {
+    /// Mark the pane held (child exited) or live again. Leaving the held state
+    /// drops a relaunch request that was not served.
+    pub fn set_held(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+        if !held {
+            self.relaunch_requested.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Take the relaunch request left by input that arrived while held.
+    pub fn take_relaunch_request(&self) -> bool {
+        self.relaunch_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Fit the state to a fresh process relaunched in the same pane.
+    pub fn reset_for_relaunch(&self) {
+        self.waiting.store(false, Ordering::SeqCst);
+        *self.capacity_retry.lock_or_recover() =
+            muxdock_core::agent_dock::capacity_retry::CodexCapacityRetryState::default();
+        self.set_held(false);
+    }
+
     /// Clear the "needs input" state. Called when the user sends input to
     /// the session (keystroke or paste).
     pub fn note_user_input(&self) {
@@ -88,6 +116,10 @@ impl SessionActivity {
         writer: &Mutex<Box<dyn Write + Send>>,
         bytes: &[u8],
     ) -> std::io::Result<()> {
+        if self.held.load(Ordering::SeqCst) {
+            // The child is gone, so nothing may reach its PTY (ADR-0264).
+            return Ok(());
+        }
         let mut retry = self.capacity_retry.lock_or_recover();
         let (marker_visible, win32) = {
             let screen = screen.lock_or_recover();
@@ -105,6 +137,23 @@ impl SessionActivity {
         writer.flush()?;
         self.note_user_input();
         Ok(())
+    }
+
+    /// Input typed by a Live Share viewer. The same as [`Self::write_user_input`],
+    /// except that Enter on a held pane asks the app to relaunch it, like Enter
+    /// on the desktop (ADR-0264). Automated writers (peer messages, attachment
+    /// references) use `write_user_input` and never relaunch a pane.
+    pub fn write_viewer_input(
+        &self,
+        screen: &Mutex<ScreenBuffer>,
+        writer: &Mutex<Box<dyn Write + Send>>,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        if self.held.load(Ordering::SeqCst) && muxdock_core::vt::input::submits_enter(bytes) {
+            self.relaunch_requested.store(true, Ordering::SeqCst);
+            crate::redraw_signal::notify();
+        }
+        self.write_user_input(screen, writer, bytes)
     }
 
     /// Validate and write one automatic phase under the same lock as user
@@ -520,7 +569,14 @@ pub struct TerminalRuntime {
     /// any byte boundary without changing the terminal parser's byte stream.
     session_link_input: Mutex<Vec<u8>>,
     session_link_notifier: Mutex<Option<Arc<dyn Fn(SessionLinkFrame) + Send + Sync>>>,
+    /// The PTY reader whose output this runtime takes. A relaunch in the same
+    /// pane moves it on, so the old reader's late bytes are dropped (ADR-0264).
+    reader_epoch: AtomicU64,
 }
+
+/// CAN ends any sequence the dead process left half-written, then RIS resets
+/// the grid, modes, title and scrollback for the relaunched one.
+const RELAUNCH_RESET: &[u8] = b"\x18\x1bc";
 
 impl TerminalRuntime {
     #[must_use]
@@ -545,6 +601,7 @@ impl TerminalRuntime {
             screen_semantics: Mutex::new(None),
             session_link_input: Mutex::new(Vec::new()),
             session_link_notifier: Mutex::new(None),
+            reader_epoch: AtomicU64::new(0),
         })
     }
 
@@ -583,6 +640,7 @@ impl TerminalRuntime {
                 screen_semantics: Mutex::new(None),
                 session_link_input: Mutex::new(Vec::new()),
                 session_link_notifier: Mutex::new(None),
+                reader_epoch: AtomicU64::new(0),
             }),
         ))
     }
@@ -810,22 +868,60 @@ impl TerminalRuntime {
 
     fn feed_output_classified(&self, bytes: &[u8]) -> FeedChange {
         let mut relay = self.relay.lock_or_recover();
+        let change = self.feed_output_locked(&mut relay, bytes);
+        drop(relay);
+        change
+    }
+
+    /// Parse output and pass it to a host share. The caller holds the relay
+    /// lock, which orders every feed against snapshot cuts and relaunches.
+    fn feed_output_locked(&self, relay: &mut HostRelayState, bytes: &[u8]) -> FeedChange {
         let change = self.parse_output_classified(bytes);
         if relay.sender.is_none() {
             relay.pending_output.clear();
             if relay.active && relay.failure.is_some() {
                 let _ = relay.sequencer.next_output();
             }
-            drop(relay);
             return change;
         }
         relay.pending_output.extend_from_slice(bytes);
         let now = Instant::now();
         if !relay.holds_output(now) {
-            flush_host_output_locked(&mut relay, now);
+            flush_host_output_locked(relay, now);
         }
-        drop(relay);
         change
+    }
+
+    /// The reader generation a newly spawned PTY reader takes output under.
+    pub(crate) fn reader_epoch(&self) -> u64 {
+        self.reader_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Feed output read by the reader of `epoch`. `None` once a relaunch has
+    /// handed the runtime to a newer PTY: the old reader keeps draining its
+    /// pipe so the dead PTY can close, but its bytes are dropped. The check
+    /// runs under the relay lock, so no byte lands after the relaunch reset.
+    fn feed_reader_output_classified(&self, epoch: u64, bytes: &[u8]) -> Option<FeedChange> {
+        let mut relay = self.relay.lock_or_recover();
+        if self.reader_epoch.load(Ordering::SeqCst) != epoch {
+            return None;
+        }
+        let change = self.feed_output_locked(&mut relay, bytes);
+        drop(relay);
+        Some(change)
+    }
+
+    /// Hand this runtime to a process relaunched in the same pane (ADR-0264).
+    /// Output from earlier readers is dropped from now on, and a full reset
+    /// clears what the dead process left. The reset is parsed like output, so
+    /// Live Share viewers apply it too and a share of the pane continues on
+    /// the same terminal stream without a new snapshot.
+    pub(crate) fn begin_relaunch(&self) {
+        let mut relay = self.relay.lock_or_recover();
+        self.reader_epoch.fetch_add(1, Ordering::SeqCst);
+        self.session_link_input.lock_or_recover().clear();
+        let _change = self.feed_output_locked(&mut relay, RELAUNCH_RESET);
+        drop(relay);
     }
 
     /// Send output held back by coalescing (ADR-0258). The host task calls this
@@ -1352,6 +1448,7 @@ pub fn spawn_reader_thread(
         }
     }
 
+    let epoch = terminal_runtime.reader_epoch();
     let mut reader = pty.reader();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -1361,7 +1458,10 @@ pub fn spawn_reader_thread(
                 Ok(0) => {
                     eprintln!("[muxdock] reader EOF after {total} bytes — child exited");
                     if let Some(hint) = disconnect_hint.as_deref() {
-                        terminal_runtime.feed_output(format!("\r\n{hint}\r\n").as_bytes());
+                        let _ = terminal_runtime.feed_reader_output_classified(
+                            epoch,
+                            format!("\r\n{hint}\r\n").as_bytes(),
+                        );
                     }
                     // Flag the dead child and wake the UI one final time so
                     // it can reap the session (the per-read notify() below
@@ -1373,7 +1473,12 @@ pub fn spawn_reader_thread(
                 Ok(n) => {
                     let bytes = &buf[..n];
                     total += n as u64;
-                    let change = terminal_runtime.feed_output_classified(bytes);
+                    // A relaunch moved the pane to a newer PTY: keep
+                    // draining this one, but its bytes go nowhere.
+                    let Some(change) = terminal_runtime.feed_reader_output_classified(epoch, bytes)
+                    else {
+                        continue;
+                    };
                     let adapter_semantic_changed = adapter
                         .lock()
                         .is_ok_and(|mut adapter| parse_adapter_semantics(&mut adapter, bytes));
@@ -1899,6 +2004,111 @@ mod tests {
                 _ => panic!("expected output after the snapshot cut"),
             }
         }
+    }
+
+    #[test]
+    fn held_pane_input_never_reaches_the_pty_and_enter_asks_for_a_relaunch() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        })));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer: Mutex<Box<dyn Write + Send>> =
+            Mutex::new(Box::new(InputCapture(Arc::clone(&output))));
+        let activity = SessionActivity::default();
+        activity.set_held(true);
+
+        activity
+            .write_viewer_input(&screen, &writer, b"abc")
+            .unwrap();
+        assert!(!activity.take_relaunch_request(), "other keys are dropped");
+        // A peer message or attachment reference never relaunches a pane.
+        activity
+            .write_user_input(&screen, &writer, b"note\r")
+            .unwrap();
+        assert!(!activity.take_relaunch_request());
+        // A Windows-console viewer sends Enter as a DEC 9001 record pair.
+        activity
+            .write_viewer_input(
+                &screen,
+                &writer,
+                b"\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_",
+            )
+            .unwrap();
+        assert!(activity.take_relaunch_request());
+        assert!(!activity.take_relaunch_request(), "a request is taken once");
+        assert!(
+            output.lock().unwrap().is_empty(),
+            "the dead PTY got nothing"
+        );
+
+        activity
+            .write_viewer_input(&screen, &writer, b"\r")
+            .unwrap();
+        activity.reset_for_relaunch();
+        assert!(
+            !activity.take_relaunch_request(),
+            "a relaunch drops a request it already served"
+        );
+        activity.write_user_input(&screen, &writer, b"x").unwrap();
+        assert_eq!(*output.lock().unwrap(), b"x");
+    }
+
+    #[test]
+    fn relaunch_resets_the_shared_stream_and_drops_the_old_readers_bytes() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        })));
+        let runtime = TerminalRuntime::new(Arc::clone(&screen));
+        runtime.set_host_output_coalesce_window(Duration::ZERO);
+        let (sender, mut receiver) = mpsc::channel(8);
+        let _generation = runtime.attach_host_share(sender).unwrap();
+
+        let old = runtime.reader_epoch();
+        let dead = b"\x1b[?1049h\x1b[?1h\x1b]0;old\x07dead";
+        assert!(runtime.feed_reader_output_classified(old, dead).is_some());
+        runtime.begin_relaunch();
+        let new = runtime.reader_epoch();
+        assert_ne!(new, old);
+        assert!(
+            runtime
+                .feed_reader_output_classified(old, b"late")
+                .is_none(),
+            "the old reader's bytes are dropped"
+        );
+        assert!(
+            runtime
+                .feed_reader_output_classified(new, b"fresh")
+                .is_some()
+        );
+
+        // A share of the pane sees one ordered stream: the dead output, the
+        // reset, then the relaunched process. No snapshot is needed.
+        let frames: Vec<(u64, Vec<u8>)> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|frame| match frame {
+                HostTerminalOutbound::Output {
+                    terminal_seq,
+                    bytes,
+                    ..
+                } => (terminal_seq.get(), bytes),
+                _ => panic!("expected host output"),
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                (1, dead.to_vec()),
+                (2, RELAUNCH_RESET.to_vec()),
+                (3, b"fresh".to_vec())
+            ]
+        );
+
+        let screen = screen.lock().unwrap();
+        assert!(!screen.on_alt_screen(), "the reset leaves the alt screen");
+        assert!(!screen.modes().cursor_keys_application);
+        assert!(screen.title().is_empty());
+        assert_eq!(screen.row_text(0).trim_end(), "fresh");
     }
 
     fn coalescing_runtime() -> (

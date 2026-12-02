@@ -1,12 +1,23 @@
 # MuxDock
 
+English | [简体中文](README.zh-CN.md)
+
 An agent-native terminal for Windows and macOS.
 
 MuxDock runs coding agents such as Claude Code, Codex and OpenCode next to
 ordinary shells. It knows which agent is working, which project it belongs to,
 how much context is left, and whether remote sessions are healthy.
 
-![MuxDock on Windows: the Agent Dock on the left; Claude Code, Codex and a test run in split panes](.github/screenshot.png)
+![MuxDock with two Claude Code sessions and a test run: the Agent Dock shows which session is still running, and clicking a card opens that session](.github/demo.gif)
+
+## Why MuxDock
+
+Run three or four coding agents at once in an ordinary terminal and you spend
+your time cycling through tabs. Which one finished? Which one is waiting for
+approval? Which one is about to run out of context? Is the one on the remote
+host still alive? MuxDock reads each agent's own session state and puts the
+answer on a card, for local and SSH sessions alike, so you can see where all
+the work stands without opening a tab.
 
 ## Features
 
@@ -22,6 +33,8 @@ how much context is left, and whether remote sessions are healthy.
 - **Native rendering**: a GPU terminal built with iced and wgpu, not an
   Electron shell.
 
+![MuxDock on Windows: the Agent Dock on the left; Claude Code, Codex and a test run in split panes](.github/screenshot.png)
+
 ## Platforms
 
 | Platform | Support |
@@ -32,8 +45,12 @@ how much context is left, and whether remote sessions are healthy.
 
 ## Status
 
-MuxDock is in preview (0.1.x). Installers and release notes are published at
-<https://www.muxdock.com>.
+MuxDock is in preview (0.1.x). Download the Windows `.msi` or portable `.zip`,
+or the macOS `.dmg` (Apple silicon or Intel), from
+<https://www.muxdock.com/download>. Release notes are at
+<https://www.muxdock.com/changelog>. The Windows builds are not code-signed yet,
+so Smart App Control on Windows 11 may block the first start; the download page
+explains what to do.
 
 ## Build
 

@@ -4986,7 +4986,7 @@ fn handle_binary(
             context.terminal.note_remote_input();
             context
                 .activity
-                .write_user_input(&context.terminal.screen(), &context.writer, &bytes)
+                .write_viewer_input(&context.terminal.screen(), &context.writer, &bytes)
                 .map_err(|error| format!("host PTY input failed: {error}"))?;
             Ok(HostBinaryAction::None)
         }
@@ -8115,6 +8115,131 @@ mod tests {
             joined.controller.display().phase,
             JoinSharePhase::Ended(reason) if reason == "sharing stopped"
         ));
+    }
+
+    /// ADR-0264: Enter from a viewer of a held pane asks the host to relaunch,
+    /// and the relaunch keeps the share. The viewer sees the reset and the new
+    /// process on the same stream, and its input reaches the new PTY.
+    #[tokio::test]
+    async fn viewer_enter_relaunches_a_held_pane_and_the_share_follows() {
+        let broker = TestBroker::start().await;
+        let host_screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        })));
+        let host_terminal = TerminalRuntime::new(Arc::clone(&host_screen));
+        host_terminal.feed_output(b"\x1b[?1hold-process");
+        let dead_input = Arc::new(Mutex::new(Vec::new()));
+        let host_writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(CaptureWriter {
+                bytes: Arc::clone(&dead_input),
+            })));
+        let activity = Arc::new(SessionActivity::default());
+        let host = start_host_share(
+            HostShareConfig::loopback(&broker.endpoint).unwrap(),
+            Arc::clone(&host_terminal),
+            Arc::clone(&host_writer),
+            Arc::clone(&activity),
+            HostShareSessionInfo {
+                title: "Shared SSH session".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+        )
+        .await
+        .unwrap();
+        let joined = join_live_share(
+            BrokerUrlPolicy::LoopbackDevelopment,
+            host.invite_text().unwrap(),
+        )
+        .await
+        .unwrap();
+        wait_for_active_viewer(&host).await;
+        assert!(terminal_visible_text(&joined.terminal).contains("old-process"));
+        assert!(
+            joined
+                .terminal
+                .screen()
+                .lock()
+                .unwrap()
+                .modes()
+                .cursor_keys_application
+        );
+
+        // The child exits and the host holds the pane.
+        activity.set_held(true);
+        {
+            let mut writer = joined.writer.lock().unwrap();
+            writer.write_all(b"typed").unwrap();
+            writer.write_all(b"\r").unwrap();
+            writer.flush().unwrap();
+        }
+        timeout(TEST_TIMEOUT, async {
+            while !activity.take_relaunch_request() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            dead_input.lock().unwrap().is_empty(),
+            "a held pane's PTY gets nothing"
+        );
+
+        // The app relaunches in place the way `relaunch_session` does.
+        host_terminal.begin_relaunch();
+        let live_input = Arc::new(Mutex::new(Vec::new()));
+        *host_writer.lock().unwrap() = Box::new(CaptureWriter {
+            bytes: Arc::clone(&live_input),
+        });
+        activity.reset_for_relaunch();
+        host_terminal.feed_output(b"new-process");
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let text = terminal_visible_text(&joined.terminal);
+                if text.contains("new-process") && !text.contains("old-process") {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            terminal_visible_text(&joined.terminal),
+            terminal_visible_text(&host_terminal),
+            "the viewer mirrors the reset host grid"
+        );
+        assert!(
+            !joined
+                .terminal
+                .screen()
+                .lock()
+                .unwrap()
+                .modes()
+                .cursor_keys_application,
+            "the reset reached the viewer's modes"
+        );
+        assert!(matches!(host.display().phase, HostSharePhase::Active));
+        assert!(matches!(
+            joined.controller.display().phase,
+            JoinSharePhase::Active
+        ));
+
+        {
+            let mut writer = joined.writer.lock().unwrap();
+            writer.write_all(b"after\r").unwrap();
+            writer.flush().unwrap();
+        }
+        timeout(TEST_TIMEOUT, async {
+            while *live_input.lock().unwrap() != b"after\r" {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(dead_input.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

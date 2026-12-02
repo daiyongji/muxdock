@@ -106,6 +106,75 @@ pub fn named_key_bytes(
     }
 }
 
+/// True when terminal input carries an Enter key press: a bare CR or LF, a
+/// DEC 9001 `VK_RETURN` key-down record, or a kitty-protocol `CSI 13 u`.
+/// Text inside a bracketed paste is not a key press.
+///
+/// A held (exited) pane uses this to turn a remote viewer's Enter into the
+/// same relaunch as a local Enter (ADR-0264).
+#[must_use]
+pub fn submits_enter(bytes: &[u8]) -> bool {
+    const PASTE_START: &[u8] = b"\x1b[200~";
+    const PASTE_END: &[u8] = b"\x1b[201~";
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let rest = &bytes[i..];
+        if rest.starts_with(PASTE_START) {
+            let body = &rest[PASTE_START.len()..];
+            let Some(end) = body
+                .windows(PASTE_END.len())
+                .position(|window| window == PASTE_END)
+            else {
+                return false;
+            };
+            i += PASTE_START.len() + end + PASTE_END.len();
+            continue;
+        }
+        match byte {
+            b'\r' | b'\n' => return true,
+            0x1b if rest.get(1) == Some(&b'[') => {
+                let params = &rest[2..];
+                let Some(len) = params
+                    .iter()
+                    .position(|value| (0x40..=0x7e).contains(value))
+                else {
+                    return false;
+                };
+                if csi_is_enter_press(&params[..len], params[len]) {
+                    return true;
+                }
+                i += 2 + len + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// One CSI sequence (parameters, final byte) that encodes an Enter press.
+fn csi_is_enter_press(params: &[u8], final_byte: u8) -> bool {
+    let Ok(params) = std::str::from_utf8(params) else {
+        return false;
+    };
+    let mut fields = params.split(';');
+    match final_byte {
+        // DEC 9001: Vk;Scan;Unicode;Down;State;Repeat
+        b'_' => {
+            let virtual_key = fields.next();
+            let _scan_code = fields.next();
+            let unicode = fields.next();
+            let key_down = fields.next();
+            key_down == Some("1") && (virtual_key == Some("13") || unicode == Some("13"))
+        }
+        // Kitty keyboard protocol: 13[;modifiers[:event]]u, 3 = release.
+        b'u' => {
+            fields.next().and_then(|key| key.split(':').next()) == Some("13")
+                && !fields.next().is_some_and(|mods| mods.ends_with(":3"))
+        }
+        _ => false,
+    }
+}
+
 fn win32_key_pair(vk: u16, scan: u16, character: u16, controls: u8) -> Vec<u8> {
     format!(
         "\x1b[{vk};{scan};{character};1;{controls};1_\x1b[{vk};{scan};{character};0;{controls};1_"
@@ -145,5 +214,40 @@ mod tests {
             b"\x1b[1;6D"
         );
         assert!(named_key_bytes("/resume", false, false, 0).is_none());
+    }
+
+    #[test]
+    fn enter_presses_are_recognised_in_every_input_mode() {
+        assert!(submits_enter(b"\r"));
+        assert!(submits_enter(b"\n"));
+        assert!(submits_enter(b"abc\r"));
+        assert!(submits_enter(b"\x1b\r"), "Alt+Enter");
+        assert!(submits_enter(
+            &named_key_bytes("enter", true, false, 0).unwrap()
+        ));
+        assert!(submits_enter(b"\x1b[13u"));
+        assert!(submits_enter(b"\x1b[13;5u"));
+    }
+
+    #[test]
+    fn other_input_is_not_an_enter_press() {
+        assert!(!submits_enter(b""));
+        assert!(!submits_enter(b"abc"));
+        assert!(!submits_enter(b"\x1b[A"));
+        assert!(!submits_enter(
+            &named_key_bytes("arrow-up", true, false, 0).unwrap()
+        ));
+        assert!(!submits_enter(&escape_bytes(true, 0)));
+        // Key-up half of the Win32 Enter pair alone.
+        assert!(!submits_enter(b"\x1b[13;28;13;0;0;1_"));
+        assert!(!submits_enter(b"\x1b[13;1:3u"), "kitty release");
+        assert!(!submits_enter(b"\x1b[1"), "truncated CSI");
+    }
+
+    #[test]
+    fn a_bracketed_paste_is_not_an_enter_press() {
+        assert!(!submits_enter(b"\x1b[200~line one\rline two\x1b[201~"));
+        assert!(submits_enter(b"\x1b[200~text\x1b[201~\r"));
+        assert!(!submits_enter(b"\x1b[200~unterminated\r"));
     }
 }
