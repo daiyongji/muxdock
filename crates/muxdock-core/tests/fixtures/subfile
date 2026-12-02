@@ -1,0 +1,3 @@
+Host subalias
+    HostName sub.example.com
+    User s

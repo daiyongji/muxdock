@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
+    <meta name="theme-color" content="#0c111b">
+    <title>MuxDock Live Remote</title>
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <main class="shell preview-shell">
+      <header class="topbar preview-topbar">
+        <div class="brand-lockup">
+          <div class="mark" aria-hidden="true">M</div>
+          <div class="preview-brand-copy">
+            <p class="eyebrow">MUXDOCK</p>
+            <h1>Live Remote</h1>
+          </div>
+        </div>
+
+        <div class="preview-session-summary" aria-label="Current Live Remote session">
+          <span class="session-chip">SESSION</span>
+          <strong id="session-title">Opening shared terminal…</strong>
+          <span id="session-meta">Protocol v7 · end-to-end encrypted · host-authoritative terminal</span>
+        </div>
+
+        <div class="preview-controls">
+          <div class="connection" data-testid="connection-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-text">Starting WebAssembly…</span>
+          </div>
+          <button id="reconnect" class="secondary-button" type="button">Reconnect</button>
+        </div>
+      </header>
+
+      <section class="workspace" aria-label="MuxDock Live Remote browser session">
+        <details id="agent-telemetry" class="agent-telemetry pending" aria-label="Encrypted Agent Dock telemetry">
+          <summary id="agent-summary" class="telemetry-summary">
+            <strong class="summary-tool" data-telemetry-source="agent-tool">Waiting for Host</strong>
+            <span class="summary-location" data-telemetry-source="agent-location"></span>
+            <strong class="summary-model" data-telemetry-source="agent-model">—</strong>
+            <span class="summary-effort" data-telemetry-source="agent-effort">—</span>
+            <span class="summary-context">上下文 <strong data-telemetry-source="agent-context-value">—</strong></span>
+            <span class="summary-quota">5h <strong data-telemetry-source="agent-quota-five">—</strong> · 周 <strong data-telemetry-source="agent-quota-week">—</strong></span>
+            <span class="summary-action">详情 <span class="summary-chevron" aria-hidden="true">⌄</span></span>
+          </summary>
+          <div class="telemetry-details">
+          <header class="agent-identity">
+            <span id="agent-tool-mark" class="agent-tool-mark" aria-hidden="true">AI</span>
+            <div class="agent-identity-copy">
+              <p class="section-label">AGENT TELEMETRY</p>
+              <strong id="agent-tool">Waiting for Host</strong>
+              <p id="agent-location">Encrypted Agent Dock metadata will appear here.</p>
+            </div>
+            <span class="telemetry-e2ee">E2EE DATA</span>
+          </header>
+
+          <div class="agent-metrics">
+            <article class="telemetry-metric model-metric">
+              <span class="metric-label">Model</span>
+              <strong id="agent-model" class="metric-value">—</strong>
+            </article>
+            <article class="telemetry-metric effort-metric">
+              <span class="metric-label">Effort</span>
+              <strong id="agent-effort" class="metric-value">—</strong>
+            </article>
+            <article class="telemetry-metric context-metric">
+              <div class="metric-heading">
+                <span class="metric-label">Context</span>
+                <strong id="agent-context-value" class="metric-number">—</strong>
+              </div>
+              <div id="agent-context-meter" class="telemetry-meter context-meter" role="progressbar" aria-label="Context used" aria-valuemin="0" aria-valuemax="100">
+                <i></i>
+              </div>
+              <small id="agent-context-detail" class="metric-detail">Not reported</small>
+            </article>
+            <article class="telemetry-metric quota-metric">
+              <span class="metric-label">Subscription quota</span>
+              <div class="quota-grid">
+                <div class="quota-item">
+                  <div class="metric-heading">
+                    <span>5h</span>
+                    <strong id="agent-quota-five">—</strong>
+                  </div>
+                  <div id="agent-quota-five-meter" class="telemetry-meter quota-five-meter" role="progressbar" aria-label="Five-hour quota used" aria-valuemin="0" aria-valuemax="100">
+                    <i></i>
+                  </div>
+                  <small id="agent-quota-five-reset">Not reported</small>
+                </div>
+                <div class="quota-item">
+                  <div class="metric-heading">
+                    <span>Week</span>
+                    <strong id="agent-quota-week">—</strong>
+                  </div>
+                  <div id="agent-quota-week-meter" class="telemetry-meter quota-week-meter" role="progressbar" aria-label="Weekly quota used" aria-valuemin="0" aria-valuemax="100">
+                    <i></i>
+                  </div>
+                  <small id="agent-quota-week-reset">Not reported</small>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <div id="agent-git" class="agent-git" hidden>
+            <span aria-hidden="true">⑂</span>
+            <span id="agent-git-value"></span>
+          </div>
+          </div>
+        </details>
+
+        <div class="terminal-card">
+          <div class="terminal-toolbar">
+            <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span id="terminal-size">canonical grid</span>
+            <span class="e2ee-pill">E2EE</span>
+          </div>
+          <div id="terminal-viewport" class="terminal-viewport" data-testid="terminal-viewport" tabindex="-1">
+            <div id="terminal-history-before" class="terminal-history-spacer" aria-hidden="true"></div>
+            <pre id="terminal" aria-live="polite" data-testid="terminal-output">Loading secure terminal core…</pre>
+            <div id="terminal-history-after" class="terminal-history-spacer" aria-hidden="true"></div>
+          </div>
+
+          <div id="upload-status" class="upload-status" role="status" aria-live="polite" hidden>
+            <span id="upload-label"></span>
+            <progress id="upload-progress" max="1" value="0" hidden></progress>
+            <button id="dismiss-upload" type="button" aria-label="收起上传提示" hidden>×</button>
+          </div>
+          <div id="composer-status" class="composer-status" role="status" hidden></div>
+          <div id="terminal-command-controls" class="terminal-command-controls" aria-label="在终端里编辑" hidden>
+            <span>终端编辑</span>
+            <button type="button" data-key="arrow-up" aria-label="上一项">↑</button>
+            <button type="button" data-key="arrow-down" aria-label="下一项">↓</button>
+            <button type="button" data-key="arrow-left" aria-label="光标左移">←</button>
+            <button type="button" data-key="arrow-right" aria-label="光标右移">→</button>
+            <button type="button" data-key="backspace" aria-label="删除光标前一个字">⌫</button>
+            <button type="button" data-key="tab">Tab</button>
+            <button type="button" data-key="escape">Esc</button>
+            <button type="button" data-terminal-text="1">1</button>
+            <button type="button" data-terminal-text="2">2</button>
+            <button type="button" data-terminal-text="3">3</button>
+            <button id="terminal-command-finish" type="button">消息草稿</button>
+          </div>
+          <div id="composer-actions" class="composer-actions" hidden>
+            <button type="button" data-compose-review="edit">核对后恢复编辑</button>
+            <button type="button" data-compose-review="new">已核对，写新消息</button>
+          </div>
+          <div class="terminal-composer">
+            <details id="terminal-tools" class="terminal-tools">
+              <summary aria-label="附件、提交记录和终端控制" title="附件、提交记录和终端控制">＋<span id="recovery-indicator" class="recovery-indicator" aria-hidden="true" hidden></span></summary>
+              <div class="terminal-tools-panel">
+                <p id="voice-help" class="preview-note"></p>
+                <button id="voice-retry" type="button" hidden>重试网页语音</button>
+                <button id="terminal-command-start" type="button" disabled>在终端里编辑 · 方向键／确认</button>
+                <div class="attachment-actions">
+                  <button id="attach-file" data-attach="file" type="button" disabled><svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>File</button>
+                  <button id="attach-photo" data-attach="photo" type="button" disabled><svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.75"/><path d="m21 16-5-5L5 20"/></svg>Photo</button>
+                </div>
+                <details class="recovery-group">
+                  <summary id="submission-summary">提交记录 · 本标签页最近 20 条</summary>
+                  <p class="preview-note">“已提交”不代表终端已收到。请查看终端后手动标记“已核对”；原文可恢复，不会自动重发。记录仅保留在本标签页。</p>
+                  <div id="submission-list" class="recovery-list"></div>
+                </details>
+                <details class="recovery-group">
+                  <summary>上传记录</summary>
+                  <div id="upload-history" class="recovery-list"></div>
+                </details>
+                <details class="recovery-group terminal-key-group">
+                  <summary>终端控制（高级）</summary>
+                <div class="mobile-keys" aria-label="Terminal shortcut keys">
+                  <button type="button" data-key="escape" title="作用于远端菜单。为避免回退会话，禁止连续发送。">终端 Esc</button>
+                  <button type="button" data-key="terminal-enter">终端回车</button>
+                  <button type="button" data-key="tab">Tab</button>
+                  <button type="button" data-key="ctrl-c">Ctrl-C</button>
+                  <button type="button" data-key="arrow-left" aria-label="Arrow left">←</button>
+                  <button type="button" data-key="arrow-up" aria-label="Arrow up">↑</button>
+                  <button type="button" data-key="arrow-right" aria-label="Arrow right">→</button>
+                  <button type="button" data-key="ctrl-l">Ctrl-L</button>
+                  <button type="button" data-key="arrow-down" aria-label="Arrow down">↓</button>
+                  <button type="button" data-key="backspace" aria-label="Backspace">⌫</button>
+                  <button class="history-key" type="button" data-history="older" aria-label="Older terminal history" disabled>PgUp</button>
+                  <button class="history-key" type="button" data-history="newer" aria-label="Newer terminal history" disabled>PgDn</button>
+                  <button class="history-key" type="button" data-history="live" aria-label="Return to live terminal output" disabled>Live</button>
+                </div>
+                <p class="preview-note">Enter 提交草稿，Shift+Enter 换行。终端 Esc 仅在草稿为空时可用，每次文本提交后最多发一次，避免回退会话。Ctrl-C 可能退出程序。</p>
+                </details>
+              </div>
+            </details>
+            <button id="paste-input" class="paste-input" type="button" aria-label="粘贴剪贴板里的文字" title="把剪贴板里的文字放进草稿" hidden><svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="2.5" width="8" height="4" rx="1"/><path d="M16 4.5h2a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2h2"/></svg></button>
+            <button id="voice-input" class="voice-input" type="button" aria-label="语音输入，不打开输入法" aria-pressed="false" title="浏览器语音识别，结果只填入草稿" hidden><svg class="composer-icon voice-mic-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg><svg class="composer-icon voice-stop-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg></button>
+            <div class="desktop-attachments attachment-actions">
+              <button data-attach="file" type="button" aria-label="上传文件" title="上传文件" disabled><svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg></button>
+              <button data-attach="photo" type="button" aria-label="上传图片" title="上传图片" disabled><svg class="composer-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.75"/><path d="m21 16-5-5L5 20"/></svg></button>
+            </div>
+            <label class="input-shell" for="terminal-input">
+              <textarea id="terminal-input" data-testid="terminal-input" aria-label="Message to the shared terminal" rows="1" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" disabled placeholder="Connecting…"></textarea>
+            </label>
+            <button class="enter-key" type="button" data-key="enter" aria-label="Send Enter" disabled>Enter ↵</button>
+            <input id="file-input" type="file" multiple hidden>
+            <input id="photo-input" type="file" accept="image/*" multiple hidden>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,18 @@
+[package]
+name = "muxdock-project-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util = "0.3.33"
+muxdock-project-proto = { path = "../muxdock-project-proto" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1"
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+zeroize = "1.9.0"

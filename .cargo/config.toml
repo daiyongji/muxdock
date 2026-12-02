@@ -1,0 +1,26 @@
+[alias]
+xtask = "run --release -p xtask --"
+
+# --- dev build speed (Windows) ---
+# rust-lld links several times faster than MSVC link.exe on incremental
+# rebuilds; it ships with the toolchain (no extra install).
+# Link the MSVC CRT statically so Windows artifacts do not require a separately
+# installed Visual C++ Redistributable before MuxDock can start (ADR-0026).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+rustflags = [
+    # Select wgpu's EGL/ANGLE implementation instead of the AMD WGL/OpenGL
+    # driver. ANGLE itself is packaged app-local and explicitly requests D3D11.
+    "--cfg",
+    "windows_angle",
+    "-C",
+    "linker-flavor=lld-link",
+    "-C",
+    "target-feature=+crt-static",
+]
+
+# Executable compatibility gate for the browser Live Share core (ADR-0066).
+# Install the version matching Cargo.lock with `cargo install
+# wasm-bindgen-cli --version 0.2.127 --locked`.
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"

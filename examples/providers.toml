@@ -1,0 +1,42 @@
+# Example LLM provider definitions for muxdock.
+# Copy to %APPDATA%\muxdock\providers.toml and fill in your API keys.
+# API keys are stored in the OS keyring, not in this file.
+# Use the provider panel (Ctrl+B → "L" icon) to set keys.
+
+[[provider]]
+id = "anthropic-official"
+name = "Anthropic (Official)"
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]
+default_model = "claude-sonnet-4-6"
+balance_unit = ""
+
+[[provider]]
+id = "openai-official"
+name = "OpenAI (Official)"
+kind = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+models = ["gpt-4o", "o3", "o4-mini"]
+default_model = "gpt-4o"
+balance_unit = "$"
+balance_endpoint = "https://api.openai.com/v1/dashboard/billing/usage"
+
+[[provider]]
+id = "relay-example"
+name = "Example Relay Service"
+kind = "openai-compatible"
+base_url = "https://api.example-relay.com/v1"
+models = ["claude-sonnet-4-6", "claude-opus-4-7", "gpt-4o"]
+default_model = "claude-sonnet-4-6"
+balance_unit = "points"
+balance_endpoint = "https://api.example-relay.com/v1/billing/balance"
+
+[[provider]]
+id = "local-ollama"
+name = "Ollama (local)"
+kind = "openai-compatible"
+base_url = "http://localhost:11434/v1"
+models = ["llama3", "codellama", "deepseek-coder"]
+default_model = "llama3"
+balance_unit = ""

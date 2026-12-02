@@ -1,0 +1,56 @@
+[package]
+name = "muxdock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
+muxdock-core = { path = "../muxdock-core" }
+muxdock-platform = { path = "../muxdock-platform" }
+muxdock-render = { path = "../muxdock-render" }
+muxdock-theme = { path = "../muxdock-theme" }
+muxdock-ui = { path = "../muxdock-ui" }
+muxdock-preview = { path = "../muxdock-preview" }
+muxdock-orchestrator-web = { path = "../muxdock-orchestrator-web" }
+muxdock-helper-proto = { path = "../muxdock-helper-proto" }
+muxdock-share-proto = { path = "../muxdock-share-proto" }
+muxdock-project-proto = { path = "../muxdock-project-proto" }
+muxdock-project-client = { path = "../muxdock-project-client" }
+muxdock-broker = { path = "../muxdock-broker" }
+flate2 = "1"
+futures-util = "0.3.33"
+iced = { version = "0.14", features = ["canvas", "tokio", "wgpu", "svg"] }
+iced_winit = { version = "0.14", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Match iced 0.14's SVG backend so the application does not ship a second
+# resvg/usvg/tiny-skia stack solely for its window icon.
+resvg = { version = "0.50", default-features = false }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+toml = "1.1.4"
+url = "2.5.8"
+zeroize = "1"
+serde_json = "1.0.151"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.23.1"
+
+[build-dependencies]
+muxdock-helper-proto = { path = "../muxdock-helper-proto" }
+flate2 = "1"
+# Keep the build-time icon renderer on the same audited SVG stack as runtime.
+resvg = { version = "0.50", default-features = false }
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+muxdock-broker = { path = "../muxdock-broker" }

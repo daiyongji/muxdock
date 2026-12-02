@@ -1,0 +1,8 @@
+Host prod-*
+    HostName ignored
+
+Host bad?host
+    HostName also-ignored
+
+Host realhost
+    HostName r.example.com

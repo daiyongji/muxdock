@@ -1,0 +1,18 @@
+# The same Broker binary serves existing /ws and new /projects/v1/ws routes.
+[server]
+listen = "127.0.0.1:8787"
+public_ws_url = "wss://relay.example.com/ws"
+# The Caddy example overwrites X-Forwarded-For with the client address, so the
+# per-client rate limits and caps see each client. Set this to false only when
+# clients reach the Broker without a proxy that overwrites the header.
+trust_proxy_headers = true
+# Optional: keep Live Share rooms across a broker restart (ADR-0254). The
+# directory must be writable by the broker, for example through systemd's
+# StateDirectory=muxdock-broker.
+# state_path = "/var/lib/muxdock-broker/rooms.json"
+
+# Optional: per-client caps (defaults shown). One client is one IPv4 address or
+# one IPv6 /64. Loopback clients are never capped.
+# [limits]
+# max_connections_per_source = 32
+# max_rooms_per_source = 8

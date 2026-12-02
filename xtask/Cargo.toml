@@ -1,0 +1,22 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = "1"
+muxdock-helper-proto = { path = "../crates/muxdock-helper-proto" }
+muxdock-platform = { path = "../crates/muxdock-platform" }
+resvg = { version = "0.50", default-features = false }
+semver = "1"
+serde_json = "1"
+sha2 = "0.11"
+toml_edit = "0.25.13"
+roxmltree = "0.21.1"
+url = "2"

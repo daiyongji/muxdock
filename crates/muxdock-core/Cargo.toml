@@ -1,0 +1,27 @@
+[package]
+name = "muxdock-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+muxdock-share-proto = { path = "../muxdock-share-proto" }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1.1.4", default-features = false, features = ["parse", "serde"] }
+dirs = "7"
+rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json", "form", "blocking"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+default = ["opencode", "balance"]
+json = ["dep:serde_json"]
+opencode = ["dep:rusqlite", "json"]
+balance = ["dep:reqwest", "json"]
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

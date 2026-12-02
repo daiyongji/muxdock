@@ -1,0 +1,12 @@
+# example config
+Host prod
+    HostName prod.example.com
+    User deploy
+    Port 2222
+
+Host edge
+    HostName 10.0.0.5
+    User root
+
+Host *
+    ServerAliveInterval 30

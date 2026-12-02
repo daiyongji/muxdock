@@ -1,0 +1,26 @@
+{
+  "version": "0.1.0",
+  "publishedAt": "2026-08-25T00:00:00Z",
+  "channel": "stable",
+  "notesUrl": "https://www.muxdock.com/releases/v0.1.0/notes/",
+  "artifacts": {
+    "windows-x86_64": {
+      "url": "https://www.muxdock.com/releases/v0.1.0/MuxDock-0.1.0-windows-x86_64.msi",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 73400320,
+      "signature": "signed"
+    },
+    "macos-aarch64": {
+      "url": "https://www.muxdock.com/releases/v0.1.0/MuxDock-0.1.0-macos-aarch64.dmg",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "size": 83886080,
+      "signature": "signed"
+    },
+    "macos-x86_64": {
+      "url": "https://www.muxdock.com/releases/v0.1.0/MuxDock-0.1.0-macos-x86_64.dmg",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "size": 87031808,
+      "signature": "signed"
+    }
+  }
+}

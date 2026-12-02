@@ -1,0 +1,70 @@
+name = "muxdock"
+product-name = "MuxDock"
+version = "0.1.36"
+identifier = "com.muxdock.app"
+publisher = "MuxDock"
+description = "Agent-native terminal for Claude Code, Codex, and OpenCode."
+category = "DeveloperTool"
+out-dir = "target/packager"
+binaries-dir = "target/release"
+before-packaging-command = "cargo xtask release-build"
+icons = ["assets/app-icon.icns"]
+resources = [
+  "assets/fonts/LICENSE-JetBrainsMono.txt",
+  "assets/fonts/LICENSE-SymbolsNerdFont.txt",
+  { src = "target/release/libEGL.dll", target = "libEGL.dll" },
+  { src = "target/release/libGLESv2.dll", target = "libGLESv2.dll" },
+  { src = "packaging/windows/angle/LICENSE.txt", target = "licenses/ANGLE.txt" },
+  { src = "LICENSE", target = "licenses/MuxDock.txt" },
+  { src = "packaging/licenses/ThirdPartyNotices.txt", target = "licenses/ThirdPartyNotices.txt" },
+]
+
+[[binaries]]
+path = "muxdock"
+main = true
+
+[windows]
+allow-downgrades = false
+
+[wix]
+custom-action-refs = ["MuxDockWindows10LinkAnchor"]
+fragments = ['''
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <Property Id="MUXDOCK_WINDOWS_BUILD" Secure="yes">
+      <RegistrySearch Id="MuxDockWindowsBuild"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber"
+                      Type="raw"
+                      Win64="yes" />
+    </Property>
+    <Condition Message="MuxDock requires 64-bit Windows 10 version 21H2 (build 19044) or later.">
+      Installed OR (VersionNT64 AND MUXDOCK_WINDOWS_BUILD &gt;= 19044)
+    </Condition>
+    <!-- Referenced from the generated Product so WiX links this fragment. -->
+    <CustomAction Id="MuxDockWindows10LinkAnchor"
+                  Property="MUXDOCK_WINDOWS10_LINK_ANCHOR"
+                  Value="1" />
+    <!-- No "Launch MuxDock" on the exit dialog. Windows Installer enforces
+         redirection trust on itself and children inherit it, so a MuxDock
+         it starts cannot traverse user-created junctions (OS error 448) in
+         any terminal. Clearing the text hides the default template's
+         checkbox; 0 keeps Finish from running its LaunchApplication. -->
+    <CustomAction Id="MuxDockHideLaunchCheckbox"
+                  Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+                  Value="[MUXDOCK_UNSET_PROPERTY]" />
+    <CustomAction Id="MuxDockSkipLaunchOnFinish"
+                  Property="WIXUI_EXITDIALOGOPTIONALCHECKBOX"
+                  Value="0" />
+    <InstallUISequence>
+      <Custom Action="MuxDockHideLaunchCheckbox" After="CostFinalize" />
+      <Custom Action="MuxDockSkipLaunchOnFinish" After="MuxDockHideLaunchCheckbox" />
+    </InstallUISequence>
+  </Fragment>
+</Wix>
+''']
+
+[macos]
+minimum-system-version = "12.0"

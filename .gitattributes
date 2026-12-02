@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.{cmd,bat,ps1} text eol=crlf
+*.{sln,vcxproj,vcxproj.filters,vcxproj.user} text eol=crlf
+
+*.{png,jpg,jpeg,gif,ico,icns,woff,woff2,ttf,otf,pdf} binary
+
+# Unified-diff blank context lines are a required single space.
+vendor/patches/*.diff whitespace=-blank-at-eol
+
+# Recorded VT streams contain meaningful CR/LF and trailing cell spaces.
+crates/muxdock-ui/tests/fixtures/*.ansi binary

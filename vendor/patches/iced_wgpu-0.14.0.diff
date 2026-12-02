@@ -1,0 +1,52 @@
+diff --git a/pristine/iced_wgpu-0.14.0/src/lib.rs b/vendor/iced_wgpu-0.14.0/src/lib.rs
+index ec103cf..cd3dd71 100644
+--- a/pristine/iced_wgpu-0.14.0/src/lib.rs
++++ b/vendor/iced_wgpu-0.14.0/src/lib.rs
+@@ -938,7 +938,15 @@ impl renderer::Headless for Renderer {
+         let (device, queue) = adapter
+             .request_device(&wgpu::DeviceDescriptor {
+                 label: Some("iced_wgpu [headless]"),
+-                required_features: wgpu::Features::empty(),
++                // doyen patch (N15): request DUAL_SOURCE_BLENDING when supported.
++                required_features: if adapter
++                    .features()
++                    .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
++                {
++                    wgpu::Features::DUAL_SOURCE_BLENDING
++                } else {
++                    wgpu::Features::empty()
++                },
+                 required_limits: wgpu::Limits {
+                     max_bind_groups: 2,
+                     ..wgpu::Limits::default()
+diff --git a/pristine/iced_wgpu-0.14.0/src/window/compositor.rs b/vendor/iced_wgpu-0.14.0/src/window/compositor.rs
+index f612c80..bf96f68 100644
+--- a/pristine/iced_wgpu-0.14.0/src/window/compositor.rs
++++ b/vendor/iced_wgpu-0.14.0/src/window/compositor.rs
+@@ -160,13 +160,25 @@ impl Compositor {
+ 
+         let mut errors = Vec::new();
+ 
++        // doyen patch (N15): request DUAL_SOURCE_BLENDING when the adapter
++        // supports it, so the terminal cell shader can use dual-source
++        // ClearType blending. Falls back to empty (grayscale path) otherwise.
++        let extra_features = if adapter
++            .features()
++            .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
++        {
++            wgpu::Features::DUAL_SOURCE_BLENDING
++        } else {
++            wgpu::Features::empty()
++        };
++
+         for required_limits in limits {
+             let result = adapter
+                 .request_device(&wgpu::DeviceDescriptor {
+                     label: Some(
+                         "iced_wgpu::window::compositor device descriptor",
+                     ),
+-                    required_features: wgpu::Features::empty(),
++                    required_features: extra_features,
+                     required_limits: required_limits.clone(),
+                     memory_hints: wgpu::MemoryHints::MemoryUsage,
+                     trace: wgpu::Trace::Off,

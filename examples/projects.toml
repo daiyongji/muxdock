@@ -1,0 +1,21 @@
+# Example projects.toml for muxdock Project View.
+# Place at %APPDATA%\muxdock\projects.toml (Windows)
+# or ~/.config/muxdock/projects.toml (macOS/Linux).
+
+[[project]]
+name = "muxdock"
+path = "D:\\git\\muxdock"
+target = "local"
+
+# [[project]]
+# name = "remote-app"
+# path = "/home/user/app"
+# target = "wsl"
+# distro = "Ubuntu"
+
+# [[project]]
+# name = "server"
+# path = "/opt/app"
+# target = "ssh"
+# host = "prod"      # ~/.ssh/config Host alias or hostname
+# user = ""          # optional; leave empty when host already includes user

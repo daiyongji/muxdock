@@ -1,0 +1,24 @@
+[package]
+name = "muxdock-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+muxdock-core = { path = "../muxdock-core" }
+muxdock-theme = { path = "../muxdock-theme" }
+muxdock-render = { path = "../muxdock-render" }
+muxdock-platform = { path = "../muxdock-platform" }
+iced = { version = "0.14", features = ["canvas", "tokio", "wgpu", "advanced", "svg"] }
+iced_wgpu = { version = "0.14", default-features = false }
+regex = "1"
+
+[dev-dependencies]
+# Keep in lockstep with the resvg version iced 0.14 resolves (currently 0.45.1)
+# so the parse test validates against the same backend iced's wgpu renderer uses.
+resvg = "0.50"
+

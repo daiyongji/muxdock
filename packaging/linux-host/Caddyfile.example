@@ -1,0 +1,16 @@
+# Replace this hostname; the Broker remains bound to loopback.
+# Merge /projects into an existing site without removing its other viewer routes.
+# Each proxy overwrites X-Forwarded-For with the client address, which the
+# Broker trusts (trust_proxy_headers in broker.example.toml).
+relay.example.com {
+    @shared_projects path /projects /projects/*
+    reverse_proxy @shared_projects 127.0.0.1:8787 {
+        header_up X-Forwarded-For {remote_host}
+    }
+
+    # Preserve single-session Live Share when this Broker also serves it.
+    reverse_proxy /ws 127.0.0.1:8787 {
+        header_up X-Forwarded-For {remote_host}
+    }
+    reverse_proxy /healthz 127.0.0.1:8787
+}

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <title>共享工程 · MuxDock</title>
+  <link rel="stylesheet" href="/projects/style.css">
+  <script type="module" src="/projects/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/projects" aria-label="MuxDock 共享工程"><span class="brand-mark">M</span><span>MuxDock<small>共享工程</small></span></a>
+      <div class="sidebar-heading">工作空间</div>
+      <nav id="project-nav" aria-label="已加入的工程"></nav>
+      <button id="join-another" class="sidebar-add" type="button">＋ 加入工程</button>
+      <div class="sidebar-bottom"><span class="secure-dot"></span><span id="device-status">正在准备设备身份</span><br><span class="muted-light">关闭页面后，服务器上的会话继续运行。</span></div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> <strong id="breadcrumb-title">共享工程</strong></div><div class="connection-area"><span id="connection" class="connection" role="status">尚未连接</span><button id="reconnect" class="button small quiet" type="button" hidden>重新连接</button></div></header>
+      <main id="main" tabindex="-1">
+        <div id="notice" class="notice" role="status" hidden></div>
+        <div id="uncertain" hidden></div>
+        <section id="welcome" class="welcome">
+          <div class="eyebrow">团队工作，从一个工程开始</div>
+          <h1>一起开发，各自管理会话。</h1>
+          <p class="lead">打开工程邀请，即可创建自己的 AI 会话，查看队友进展。无需注册账号。</p>
+          <form id="invite-form" class="panel welcome-card">
+            <label for="invite-input">工程邀请链接</label>
+            <textarea id="invite-input" rows="3" placeholder="粘贴管理员分享的完整邀请链接" required autocomplete="off" spellcheck="false"></textarea>
+            <button class="button primary" type="submit">打开邀请 <span aria-hidden="true">→</span></button>
+          </form>
+          <form id="nickname-form" class="panel welcome-card" hidden>
+            <div class="eyebrow">准备加入</div><h2>让队友知道你是谁</h2>
+            <p class="subtle">昵称用于展示。本浏览器的设备身份决定会话归属。</p>
+            <label for="nickname">你的昵称</label><input id="nickname" maxlength="32" autocomplete="nickname" placeholder="例如：小林" required>
+            <button class="button primary" type="submit">加入工程</button>
+          </form>
+          <div class="welcome-features"><div><span>01</span><strong>主机持续运行</strong><p>离线后，Agent 继续执行任务。</p></div><div><span>02</span><strong>会话彼此可见</strong><p>了解谁在做什么，按需协作。</p></div><div><span>03</span><strong>各自管理</strong><p>管理自己的会话，也可以申请协助。</p></div></div>
+        </section>
+        <section id="dashboard" hidden>
+          <div class="page-heading"><div><div id="project-kicker" class="eyebrow">共享工程</div><h1 id="project-title">工程</h1><p id="project-description" class="subtle"></p></div><div id="heading-actions" class="actions"></div></div>
+          <div id="summary" class="summary-grid"></div>
+          <div id="tabs" class="tabs" role="tablist" aria-label="工程内容"></div>
+          <section id="content" aria-live="polite"></section>
+        </section>
+      </main>
+      <footer>MuxDock · 工程共享 <span>会话集中运行在工程主机上</span></footer>
+    </div>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <noscript><div class="notice error">需要启用 JavaScript 才能连接共享工程。</div></noscript>
+</body>
+</html>

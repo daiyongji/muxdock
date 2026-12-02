@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+exclude = [
+    "vendor/iced_winit-0.14.1",
+    "vendor/iced_wgpu-0.14.0",
+    "vendor/cryoglyph-0.1.0",
+    "vendor/wgpu-hal-30.0.2",
+]
+
+[workspace.package]
+version = "0.1.36"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["MuxDock contributors"]
+repository = "https://github.com/daiyongji/muxdock"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "allow"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+# nursery lint, fires on every getter / constructor that *could* be const.
+# v1 has no const-context callers; revisit when we actually need const APIs
+# (likely N3 colour tables / N7 perf hot paths).
+missing_const_for_fn = "allow"
+# New in clippy 1.100. It rewrites the tests' `assert!(x.is_empty())` idiom
+# (170+ sites) as `assert_eq!(x, [])`, which often fails type inference
+# because serde_json adds `PartialEq<Value>` impls for primitives (ADR-0232).
+assert_is_empty = "allow"
+# New nursery lint in clippy 1.100. It fires inside serde's derive output for
+# field-less structs and variants (`enum __Field {}`), where an item-level allow
+# does not reach (ADR-0232).
+empty_enums = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+opt-level = 0
+# line-tables-only keeps file/line in panic backtraces but skips full variable
+# debuginfo — cuts a large slice off Windows link time. Use `debug = true` (or
+# a debugger-focused profile) if you need to step through variables.
+debug = "line-tables-only"
+
+[patch.crates-io]
+iced_winit = { path = "vendor/iced_winit-0.14.1" }
+# iced 0.14 and cryoglyph 0.1 predate wgpu 30. These local ports keep the
+# renderer on one wgpu version while preserving MuxDock's existing patches.
+iced_wgpu = { path = "vendor/iced_wgpu-0.14.0" }
+cryoglyph = { path = "vendor/cryoglyph-0.1.0" }
+# wgpu's merged Windows ANGLE support is not in 30.0.2; ADR-0075 pins the
+# narrow wgpu-hal backport until a published wgpu release contains it.
+wgpu-hal = { path = "vendor/wgpu-hal-30.0.2" }

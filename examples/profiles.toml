@@ -1,0 +1,102 @@
+# Default profiles shipped with muxdock. See docs/PRD.md §6.2 for the full schema.
+
+[[profile]]
+name  = "PowerShell (local)"
+icon  = "🟦"
+color = "#0078D4"
+
+[profile.target]
+type = "local"
+cwd  = "~"
+
+[profile.agent]
+kind = "shell"
+
+[profile.shell]
+program = "pwsh"
+args    = ["-NoLogo"]
+
+# ---------------------------------------------------------------------------
+
+[[profile]]
+name  = "Claude Code (local)"
+icon  = "🟧"
+color = "#D97706"
+
+[profile.target]
+type = "local"
+cwd  = "~/code"
+
+[profile.agent]
+kind        = "claude-code"
+args        = ["--model", "sonnet"]
+auto_resume = true
+
+# ---------------------------------------------------------------------------
+
+[[profile]]
+name  = "Claude Code (WSL: Ubuntu)"
+icon  = "🐧"
+color = "#E95420"
+
+[profile.target]
+type   = "wsl"
+distro = "Ubuntu-24.04"
+cwd    = "~/code"
+
+[profile.agent]
+kind        = "claude-code"
+auto_resume = true
+
+# ---------------------------------------------------------------------------
+
+# SSH profiles use system OpenSSH and do not auto-attach tmux.
+# To use tmux, make it explicit in your remote shell/profile command.
+
+[[profile]]
+name  = "Claude Code (SSH: prod)"
+icon  = "🌐"
+color = "#059669"
+
+[profile.target]
+type          = "ssh"
+host          = "prod"             # alias from ~/.ssh/config
+cwd           = "/srv/app"
+forward_agent = true
+
+[profile.agent]
+kind        = "claude-code"
+auto_resume = true
+
+# ---------------------------------------------------------------------------
+
+[[profile]]
+name  = "Shell (SSH: laptop LAN)"
+icon  = "🖧"
+color = "#14B8A6"
+
+[profile.target]
+type = "ssh"
+host = "carol@192.0.2.10"
+cwd  = "~"
+
+[profile.agent]
+kind = "shell"
+
+# ---------------------------------------------------------------------------
+
+[[profile]]
+name  = "OpenCode (sandbox)"
+icon  = "🧪"
+color = "#7C3AED"
+
+[profile.target]
+type = "local"
+cwd  = "~/code/sandbox"
+
+[profile.agent]
+kind = "opencode"
+
+[profile.startup]
+preflight = ["git pull --ff-only"]
+splits    = [{ dir = "right", size = 0.35, run = "git status -sb" }]

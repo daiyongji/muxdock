@@ -1,0 +1,1736 @@
+diff --git a/pristine/iced_winit-0.14.1/src/clipboard.rs b/vendor/iced_winit-0.14.1/src/clipboard.rs
+index b1463fd..77172bf 100644
+--- a/pristine/iced_winit-0.14.1/src/clipboard.rs
++++ b/vendor/iced_winit-0.14.1/src/clipboard.rs
+@@ -31,8 +31,7 @@ impl Clipboard {
+         // the `Arc<Window>` together with `State`, and enum variant fields
+         // get dropped in declaration order.
+         #[allow(unsafe_code)]
+-        let clipboard =
+-            unsafe { window_clipboard::Clipboard::connect(&window) };
++        let clipboard = unsafe { window_clipboard::Clipboard::connect(&window) };
+ 
+         let state = match clipboard {
+             Ok(clipboard) => State::Connected { clipboard, window },
+@@ -67,9 +66,7 @@ impl Clipboard {
+             State::Connected { clipboard, .. } => {
+                 let result = match kind {
+                     Kind::Standard => clipboard.write(contents),
+-                    Kind::Primary => {
+-                        clipboard.write_primary(contents).unwrap_or(Ok(()))
+-                    }
++                    Kind::Primary => clipboard.write_primary(contents).unwrap_or(Ok(())),
+                 };
+ 
+                 match result {
+diff --git a/pristine/iced_winit-0.14.1/src/conversion.rs b/vendor/iced_winit-0.14.1/src/conversion.rs
+index 54260e1..3ba3acd 100644
+--- a/pristine/iced_winit-0.14.1/src/conversion.rs
++++ b/vendor/iced_winit-0.14.1/src/conversion.rs
+@@ -55,9 +55,7 @@ pub fn window_attributes(
+         .with_window_level(window_level(settings.level))
+         .with_visible(settings.visible);
+ 
+-    if let Some(position) =
+-        position(primary_monitor.as_ref(), settings.size, settings.position)
+-    {
++    if let Some(position) = position(primary_monitor.as_ref(), settings.size, settings.position) {
+         attributes = attributes.with_position(position);
+     }
+ 
+@@ -92,34 +90,22 @@ pub fn window_attributes(
+     #[cfg(target_os = "windows")]
+     {
+         use window::settings::platform;
+-        use winit::platform::windows::{
+-            CornerPreference, WindowAttributesExtWindows,
+-        };
++        use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+ 
+-        attributes = attributes
+-            .with_drag_and_drop(settings.platform_specific.drag_and_drop);
++        attributes = attributes.with_drag_and_drop(settings.platform_specific.drag_and_drop);
+ 
+-        attributes = attributes
+-            .with_skip_taskbar(settings.platform_specific.skip_taskbar);
++        attributes = attributes.with_skip_taskbar(settings.platform_specific.skip_taskbar);
+ 
+-        attributes = attributes.with_undecorated_shadow(
+-            settings.platform_specific.undecorated_shadow,
+-        );
++        attributes =
++            attributes.with_undecorated_shadow(settings.platform_specific.undecorated_shadow);
+ 
+-        attributes = attributes.with_corner_preference(
+-            match settings.platform_specific.corner_preference {
+-                platform::CornerPreference::Default => {
+-                    CornerPreference::Default
+-                }
+-                platform::CornerPreference::DoNotRound => {
+-                    CornerPreference::DoNotRound
+-                }
++        attributes =
++            attributes.with_corner_preference(match settings.platform_specific.corner_preference {
++                platform::CornerPreference::Default => CornerPreference::Default,
++                platform::CornerPreference::DoNotRound => CornerPreference::DoNotRound,
+                 platform::CornerPreference::Round => CornerPreference::Round,
+-                platform::CornerPreference::RoundSmall => {
+-                    CornerPreference::RoundSmall
+-                }
+-            },
+-        );
++                platform::CornerPreference::RoundSmall => CornerPreference::RoundSmall,
++            });
+     }
+ 
+     #[cfg(target_os = "macos")]
+@@ -128,12 +114,8 @@ pub fn window_attributes(
+ 
+         attributes = attributes
+             .with_title_hidden(settings.platform_specific.title_hidden)
+-            .with_titlebar_transparent(
+-                settings.platform_specific.titlebar_transparent,
+-            )
+-            .with_fullsize_content_view(
+-                settings.platform_specific.fullsize_content_view,
+-            );
++            .with_titlebar_transparent(settings.platform_specific.titlebar_transparent)
++            .with_fullsize_content_view(settings.platform_specific.fullsize_content_view);
+     }
+ 
+     #[cfg(target_os = "linux")]
+@@ -143,9 +125,7 @@ pub fn window_attributes(
+             use winit::platform::x11::WindowAttributesExtX11;
+ 
+             attributes = attributes
+-                .with_override_redirect(
+-                    settings.platform_specific.override_redirect,
+-                )
++                .with_override_redirect(settings.platform_specific.override_redirect)
+                 .with_name(
+                     &settings.platform_specific.application_id,
+                     &settings.platform_specific.application_id,
+@@ -183,9 +163,7 @@ pub fn window_event(
+                 height: logical_size.height,
+             })))
+         }
+-        WindowEvent::CloseRequested => {
+-            Some(Event::Window(window::Event::CloseRequested))
+-        }
++        WindowEvent::CloseRequested => Some(Event::Window(window::Event::CloseRequested)),
+         WindowEvent::CursorMoved { position, .. } => {
+             let position = position.to_logical::<f64>(f64::from(scale_factor));
+ 
+@@ -193,22 +171,14 @@ pub fn window_event(
+                 position: Point::new(position.x as f32, position.y as f32),
+             }))
+         }
+-        WindowEvent::CursorEntered { .. } => {
+-            Some(Event::Mouse(mouse::Event::CursorEntered))
+-        }
+-        WindowEvent::CursorLeft { .. } => {
+-            Some(Event::Mouse(mouse::Event::CursorLeft))
+-        }
++        WindowEvent::CursorEntered { .. } => Some(Event::Mouse(mouse::Event::CursorEntered)),
++        WindowEvent::CursorLeft { .. } => Some(Event::Mouse(mouse::Event::CursorLeft)),
+         WindowEvent::MouseInput { button, state, .. } => {
+             let button = mouse_button(button);
+ 
+             Some(Event::Mouse(match state {
+-                winit::event::ElementState::Pressed => {
+-                    mouse::Event::ButtonPressed(button)
+-                }
+-                winit::event::ElementState::Released => {
+-                    mouse::Event::ButtonReleased(button)
+-                }
++                winit::event::ElementState::Pressed => mouse::Event::ButtonPressed(button),
++                winit::event::ElementState::Released => mouse::Event::ButtonReleased(button),
+             }))
+         }
+         WindowEvent::MouseWheel { delta, .. } => match delta {
+@@ -260,7 +230,8 @@ pub fn window_event(
+                     // TODO: Fix inconsistent API on Wasm
+                     event.text
+                 }
+-            }.filter(|text| !text.as_str().chars().any(is_private_use));
++            }
++            .filter(|text| !text.as_str().chars().any(is_private_use));
+ 
+             let winit::event::KeyEvent {
+                 state,
+@@ -277,52 +248,39 @@ pub fn window_event(
+             let modifiers = self::modifiers(modifiers);
+ 
+             let location = match location {
+-                winit::keyboard::KeyLocation::Standard => {
+-                    keyboard::Location::Standard
+-                }
++                winit::keyboard::KeyLocation::Standard => keyboard::Location::Standard,
+                 winit::keyboard::KeyLocation::Left => keyboard::Location::Left,
+-                winit::keyboard::KeyLocation::Right => {
+-                    keyboard::Location::Right
+-                }
+-                winit::keyboard::KeyLocation::Numpad => {
+-                    keyboard::Location::Numpad
+-                }
++                winit::keyboard::KeyLocation::Right => keyboard::Location::Right,
++                winit::keyboard::KeyLocation::Numpad => keyboard::Location::Numpad,
+             };
+ 
+             match state {
+-                winit::event::ElementState::Pressed => {
+-                    keyboard::Event::KeyPressed {
+-                        key,
+-                        modified_key,
+-                        physical_key,
+-                        modifiers,
+-                        location,
+-                        text,
+-                        repeat,
+-                    }
+-                }
+-                winit::event::ElementState::Released => {
+-                    keyboard::Event::KeyReleased {
+-                        key,
+-                        modified_key,
+-                        physical_key,
+-                        modifiers,
+-                        location,
+-                    }
+-                }
++                winit::event::ElementState::Pressed => keyboard::Event::KeyPressed {
++                    key,
++                    modified_key,
++                    physical_key,
++                    modifiers,
++                    location,
++                    text,
++                    repeat,
++                },
++                winit::event::ElementState::Released => keyboard::Event::KeyReleased {
++                    key,
++                    modified_key,
++                    physical_key,
++                    modifiers,
++                    location,
++                },
+             }
+         })),
+-        WindowEvent::ModifiersChanged(new_modifiers) => {
+-            Some(Event::Keyboard(keyboard::Event::ModifiersChanged(
+-                self::modifiers(new_modifiers.state()),
+-            )))
+-        }
++        WindowEvent::ModifiersChanged(new_modifiers) => Some(Event::Keyboard(
++            keyboard::Event::ModifiersChanged(self::modifiers(new_modifiers.state())),
++        )),
+         WindowEvent::Ime(event) => Some(Event::InputMethod(match event {
+             Ime::Enabled => input_method::Event::Opened,
+-            Ime::Preedit(content, size) => input_method::Event::Preedit(
+-                content,
+-                size.map(|(start, end)| start..end),
+-            ),
++            Ime::Preedit(content, size) => {
++                input_method::Event::Preedit(content, size.map(|(start, end)| start..end))
++            }
+             Ime::Commit(content) => input_method::Event::Commit(content),
+             Ime::Disabled => input_method::Event::Closed,
+         })),
+@@ -337,15 +295,10 @@ pub fn window_event(
+         WindowEvent::DroppedFile(path) => {
+             Some(Event::Window(window::Event::FileDropped(path.clone())))
+         }
+-        WindowEvent::HoveredFileCancelled => {
+-            Some(Event::Window(window::Event::FilesHoveredLeft))
+-        }
+-        WindowEvent::Touch(touch) => {
+-            Some(Event::Touch(touch_event(touch, scale_factor)))
+-        }
++        WindowEvent::HoveredFileCancelled => Some(Event::Window(window::Event::FilesHoveredLeft)),
++        WindowEvent::Touch(touch) => Some(Event::Touch(touch_event(touch, scale_factor))),
+         WindowEvent::Moved(position) => {
+-            let winit::dpi::LogicalPosition { x, y } =
+-                position.to_logical(f64::from(scale_factor));
++            let winit::dpi::LogicalPosition { x, y } = position.to_logical(f64::from(scale_factor));
+ 
+             Some(Event::Window(window::Event::Moved(Point::new(x, y))))
+         }
+@@ -362,9 +315,7 @@ pub fn window_event(
+ pub fn window_level(level: window::Level) -> winit::window::WindowLevel {
+     match level {
+         window::Level::Normal => winit::window::WindowLevel::Normal,
+-        window::Level::AlwaysOnBottom => {
+-            winit::window::WindowLevel::AlwaysOnBottom
+-        }
++        window::Level::AlwaysOnBottom => winit::window::WindowLevel::AlwaysOnBottom,
+         window::Level::AlwaysOnTop => winit::window::WindowLevel::AlwaysOnTop,
+     }
+ }
+@@ -392,17 +343,13 @@ pub fn position(
+                 let resolution: winit::dpi::LogicalSize<f32> =
+                     monitor.size().to_logical(monitor.scale_factor());
+ 
+-                let position = to_position(
+-                    size,
+-                    Size::new(resolution.width, resolution.height),
+-                );
++                let position = to_position(size, Size::new(resolution.width, resolution.height));
+ 
+-                let centered: winit::dpi::PhysicalPosition<i32> =
+-                    winit::dpi::LogicalPosition {
+-                        x: position.x,
+-                        y: position.y,
+-                    }
+-                    .to_physical(monitor.scale_factor());
++                let centered: winit::dpi::PhysicalPosition<i32> = winit::dpi::LogicalPosition {
++                    x: position.x,
++                    y: position.y,
++                }
++                .to_physical(monitor.scale_factor());
+ 
+                 Some(winit::dpi::Position::Physical(
+                     winit::dpi::PhysicalPosition {
+@@ -421,12 +368,11 @@ pub fn position(
+                 let resolution: winit::dpi::LogicalSize<f64> =
+                     monitor.size().to_logical(monitor.scale_factor());
+ 
+-                let centered: winit::dpi::PhysicalPosition<i32> =
+-                    winit::dpi::LogicalPosition {
+-                        x: (resolution.width - f64::from(size.width)) / 2.0,
+-                        y: (resolution.height - f64::from(size.height)) / 2.0,
+-                    }
+-                    .to_physical(monitor.scale_factor());
++                let centered: winit::dpi::PhysicalPosition<i32> = winit::dpi::LogicalPosition {
++                    x: (resolution.width - f64::from(size.width)) / 2.0,
++                    y: (resolution.height - f64::from(size.height)) / 2.0,
++                }
++                .to_physical(monitor.scale_factor());
+ 
+                 Some(winit::dpi::Position::Physical(
+                     winit::dpi::PhysicalPosition {
+@@ -450,9 +396,7 @@ pub fn fullscreen(
+ ) -> Option<winit::window::Fullscreen> {
+     match mode {
+         window::Mode::Windowed | window::Mode::Hidden => None,
+-        window::Mode::Fullscreen => {
+-            Some(winit::window::Fullscreen::Borderless(monitor))
+-        }
++        window::Mode::Fullscreen => Some(winit::window::Fullscreen::Borderless(monitor)),
+     }
+ }
+ 
+@@ -498,18 +442,14 @@ pub fn window_theme(mode: theme::Mode) -> Option<winit::window::Theme> {
+ /// Converts a [`mouse::Interaction`] into a [`winit`] cursor icon.
+ ///
+ /// [`winit`]: https://github.com/rust-windowing/winit
+-pub fn mouse_interaction(
+-    interaction: mouse::Interaction,
+-) -> Option<winit::window::CursorIcon> {
++pub fn mouse_interaction(interaction: mouse::Interaction) -> Option<winit::window::CursorIcon> {
+     use mouse::Interaction;
+ 
+     let icon = match interaction {
+         Interaction::Hidden => {
+             return None;
+         }
+-        Interaction::None | Interaction::Idle => {
+-            winit::window::CursorIcon::Default
+-        }
++        Interaction::None | Interaction::Idle => winit::window::CursorIcon::Default,
+         Interaction::ContextMenu => winit::window::CursorIcon::ContextMenu,
+         Interaction::Help => winit::window::CursorIcon::Help,
+         Interaction::Pointer => winit::window::CursorIcon::Pointer,
+@@ -525,16 +465,10 @@ pub fn mouse_interaction(
+         Interaction::NotAllowed => winit::window::CursorIcon::NotAllowed,
+         Interaction::Grab => winit::window::CursorIcon::Grab,
+         Interaction::Grabbing => winit::window::CursorIcon::Grabbing,
+-        Interaction::ResizingHorizontally => {
+-            winit::window::CursorIcon::EwResize
+-        }
++        Interaction::ResizingHorizontally => winit::window::CursorIcon::EwResize,
+         Interaction::ResizingVertically => winit::window::CursorIcon::NsResize,
+-        Interaction::ResizingDiagonallyUp => {
+-            winit::window::CursorIcon::NeswResize
+-        }
+-        Interaction::ResizingDiagonallyDown => {
+-            winit::window::CursorIcon::NwseResize
+-        }
++        Interaction::ResizingDiagonallyUp => winit::window::CursorIcon::NeswResize,
++        Interaction::ResizingDiagonallyDown => winit::window::CursorIcon::NwseResize,
+         Interaction::ResizingColumn => winit::window::CursorIcon::ColResize,
+         Interaction::ResizingRow => winit::window::CursorIcon::RowResize,
+         Interaction::AllScroll => winit::window::CursorIcon::AllScroll,
+@@ -565,9 +499,7 @@ pub fn mouse_button(mouse_button: winit::event::MouseButton) -> mouse::Button {
+ ///
+ /// [`winit`]: https://github.com/rust-windowing/winit
+ /// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
+-pub fn modifiers(
+-    modifiers: winit::keyboard::ModifiersState,
+-) -> keyboard::Modifiers {
++pub fn modifiers(modifiers: winit::keyboard::ModifiersState) -> keyboard::Modifiers {
+     let mut result = keyboard::Modifiers::empty();
+ 
+     result.set(keyboard::Modifiers::SHIFT, modifiers.shift_key());
+@@ -579,10 +511,7 @@ pub fn modifiers(
+ }
+ 
+ /// Converts a physical cursor position into a logical `Point`.
+-pub fn cursor_position(
+-    position: winit::dpi::PhysicalPosition<f64>,
+-    scale_factor: f32,
+-) -> Point {
++pub fn cursor_position(position: winit::dpi::PhysicalPosition<f64>, scale_factor: f32) -> Point {
+     let logical_position = position.to_logical(f64::from(scale_factor));
+ 
+     Point::new(logical_position.x, logical_position.y)
+@@ -592,31 +521,19 @@ pub fn cursor_position(
+ ///
+ /// [`winit`]: https://github.com/rust-windowing/winit
+ /// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
+-pub fn touch_event(
+-    touch: winit::event::Touch,
+-    scale_factor: f32,
+-) -> touch::Event {
++pub fn touch_event(touch: winit::event::Touch, scale_factor: f32) -> touch::Event {
+     let id = touch::Finger(touch.id);
+     let position = {
+-        let location =
+-            touch.location.to_logical::<f64>(f64::from(scale_factor));
++        let location = touch.location.to_logical::<f64>(f64::from(scale_factor));
+ 
+         Point::new(location.x as f32, location.y as f32)
+     };
+ 
+     match touch.phase {
+-        winit::event::TouchPhase::Started => {
+-            touch::Event::FingerPressed { id, position }
+-        }
+-        winit::event::TouchPhase::Moved => {
+-            touch::Event::FingerMoved { id, position }
+-        }
+-        winit::event::TouchPhase::Ended => {
+-            touch::Event::FingerLifted { id, position }
+-        }
+-        winit::event::TouchPhase::Cancelled => {
+-            touch::Event::FingerLost { id, position }
+-        }
++        winit::event::TouchPhase::Started => touch::Event::FingerPressed { id, position },
++        winit::event::TouchPhase::Moved => touch::Event::FingerMoved { id, position },
++        winit::event::TouchPhase::Ended => touch::Event::FingerLifted { id, position },
++        winit::event::TouchPhase::Cancelled => touch::Event::FingerLost { id, position },
+     }
+ }
+ 
+@@ -630,321 +547,315 @@ pub fn key(key: winit::keyboard::Key) -> keyboard::Key {
+ 
+     match key {
+         winit::keyboard::Key::Character(c) => keyboard::Key::Character(c),
+-        winit::keyboard::Key::Named(named_key) => {
+-            keyboard::Key::Named(match named_key {
+-                NamedKey::Alt => Named::Alt,
+-                NamedKey::AltGraph => Named::AltGraph,
+-                NamedKey::CapsLock => Named::CapsLock,
+-                NamedKey::Control => Named::Control,
+-                NamedKey::Fn => Named::Fn,
+-                NamedKey::FnLock => Named::FnLock,
+-                NamedKey::NumLock => Named::NumLock,
+-                NamedKey::ScrollLock => Named::ScrollLock,
+-                NamedKey::Shift => Named::Shift,
+-                NamedKey::Symbol => Named::Symbol,
+-                NamedKey::SymbolLock => Named::SymbolLock,
+-                NamedKey::Meta => Named::Meta,
+-                NamedKey::Hyper => Named::Hyper,
+-                NamedKey::Super => Named::Super,
+-                NamedKey::Enter => Named::Enter,
+-                NamedKey::Tab => Named::Tab,
+-                NamedKey::Space => Named::Space,
+-                NamedKey::ArrowDown => Named::ArrowDown,
+-                NamedKey::ArrowLeft => Named::ArrowLeft,
+-                NamedKey::ArrowRight => Named::ArrowRight,
+-                NamedKey::ArrowUp => Named::ArrowUp,
+-                NamedKey::End => Named::End,
+-                NamedKey::Home => Named::Home,
+-                NamedKey::PageDown => Named::PageDown,
+-                NamedKey::PageUp => Named::PageUp,
+-                NamedKey::Backspace => Named::Backspace,
+-                NamedKey::Clear => Named::Clear,
+-                NamedKey::Copy => Named::Copy,
+-                NamedKey::CrSel => Named::CrSel,
+-                NamedKey::Cut => Named::Cut,
+-                NamedKey::Delete => Named::Delete,
+-                NamedKey::EraseEof => Named::EraseEof,
+-                NamedKey::ExSel => Named::ExSel,
+-                NamedKey::Insert => Named::Insert,
+-                NamedKey::Paste => Named::Paste,
+-                NamedKey::Redo => Named::Redo,
+-                NamedKey::Undo => Named::Undo,
+-                NamedKey::Accept => Named::Accept,
+-                NamedKey::Again => Named::Again,
+-                NamedKey::Attn => Named::Attn,
+-                NamedKey::Cancel => Named::Cancel,
+-                NamedKey::ContextMenu => Named::ContextMenu,
+-                NamedKey::Escape => Named::Escape,
+-                NamedKey::Execute => Named::Execute,
+-                NamedKey::Find => Named::Find,
+-                NamedKey::Help => Named::Help,
+-                NamedKey::Pause => Named::Pause,
+-                NamedKey::Play => Named::Play,
+-                NamedKey::Props => Named::Props,
+-                NamedKey::Select => Named::Select,
+-                NamedKey::ZoomIn => Named::ZoomIn,
+-                NamedKey::ZoomOut => Named::ZoomOut,
+-                NamedKey::BrightnessDown => Named::BrightnessDown,
+-                NamedKey::BrightnessUp => Named::BrightnessUp,
+-                NamedKey::Eject => Named::Eject,
+-                NamedKey::LogOff => Named::LogOff,
+-                NamedKey::Power => Named::Power,
+-                NamedKey::PowerOff => Named::PowerOff,
+-                NamedKey::PrintScreen => Named::PrintScreen,
+-                NamedKey::Hibernate => Named::Hibernate,
+-                NamedKey::Standby => Named::Standby,
+-                NamedKey::WakeUp => Named::WakeUp,
+-                NamedKey::AllCandidates => Named::AllCandidates,
+-                NamedKey::Alphanumeric => Named::Alphanumeric,
+-                NamedKey::CodeInput => Named::CodeInput,
+-                NamedKey::Compose => Named::Compose,
+-                NamedKey::Convert => Named::Convert,
+-                NamedKey::FinalMode => Named::FinalMode,
+-                NamedKey::GroupFirst => Named::GroupFirst,
+-                NamedKey::GroupLast => Named::GroupLast,
+-                NamedKey::GroupNext => Named::GroupNext,
+-                NamedKey::GroupPrevious => Named::GroupPrevious,
+-                NamedKey::ModeChange => Named::ModeChange,
+-                NamedKey::NextCandidate => Named::NextCandidate,
+-                NamedKey::NonConvert => Named::NonConvert,
+-                NamedKey::PreviousCandidate => Named::PreviousCandidate,
+-                NamedKey::Process => Named::Process,
+-                NamedKey::SingleCandidate => Named::SingleCandidate,
+-                NamedKey::HangulMode => Named::HangulMode,
+-                NamedKey::HanjaMode => Named::HanjaMode,
+-                NamedKey::JunjaMode => Named::JunjaMode,
+-                NamedKey::Eisu => Named::Eisu,
+-                NamedKey::Hankaku => Named::Hankaku,
+-                NamedKey::Hiragana => Named::Hiragana,
+-                NamedKey::HiraganaKatakana => Named::HiraganaKatakana,
+-                NamedKey::KanaMode => Named::KanaMode,
+-                NamedKey::KanjiMode => Named::KanjiMode,
+-                NamedKey::Katakana => Named::Katakana,
+-                NamedKey::Romaji => Named::Romaji,
+-                NamedKey::Zenkaku => Named::Zenkaku,
+-                NamedKey::ZenkakuHankaku => Named::ZenkakuHankaku,
+-                NamedKey::Soft1 => Named::Soft1,
+-                NamedKey::Soft2 => Named::Soft2,
+-                NamedKey::Soft3 => Named::Soft3,
+-                NamedKey::Soft4 => Named::Soft4,
+-                NamedKey::ChannelDown => Named::ChannelDown,
+-                NamedKey::ChannelUp => Named::ChannelUp,
+-                NamedKey::Close => Named::Close,
+-                NamedKey::MailForward => Named::MailForward,
+-                NamedKey::MailReply => Named::MailReply,
+-                NamedKey::MailSend => Named::MailSend,
+-                NamedKey::MediaClose => Named::MediaClose,
+-                NamedKey::MediaFastForward => Named::MediaFastForward,
+-                NamedKey::MediaPause => Named::MediaPause,
+-                NamedKey::MediaPlay => Named::MediaPlay,
+-                NamedKey::MediaPlayPause => Named::MediaPlayPause,
+-                NamedKey::MediaRecord => Named::MediaRecord,
+-                NamedKey::MediaRewind => Named::MediaRewind,
+-                NamedKey::MediaStop => Named::MediaStop,
+-                NamedKey::MediaTrackNext => Named::MediaTrackNext,
+-                NamedKey::MediaTrackPrevious => Named::MediaTrackPrevious,
+-                NamedKey::New => Named::New,
+-                NamedKey::Open => Named::Open,
+-                NamedKey::Print => Named::Print,
+-                NamedKey::Save => Named::Save,
+-                NamedKey::SpellCheck => Named::SpellCheck,
+-                NamedKey::Key11 => Named::Key11,
+-                NamedKey::Key12 => Named::Key12,
+-                NamedKey::AudioBalanceLeft => Named::AudioBalanceLeft,
+-                NamedKey::AudioBalanceRight => Named::AudioBalanceRight,
+-                NamedKey::AudioBassBoostDown => Named::AudioBassBoostDown,
+-                NamedKey::AudioBassBoostToggle => Named::AudioBassBoostToggle,
+-                NamedKey::AudioBassBoostUp => Named::AudioBassBoostUp,
+-                NamedKey::AudioFaderFront => Named::AudioFaderFront,
+-                NamedKey::AudioFaderRear => Named::AudioFaderRear,
+-                NamedKey::AudioSurroundModeNext => Named::AudioSurroundModeNext,
+-                NamedKey::AudioTrebleDown => Named::AudioTrebleDown,
+-                NamedKey::AudioTrebleUp => Named::AudioTrebleUp,
+-                NamedKey::AudioVolumeDown => Named::AudioVolumeDown,
+-                NamedKey::AudioVolumeUp => Named::AudioVolumeUp,
+-                NamedKey::AudioVolumeMute => Named::AudioVolumeMute,
+-                NamedKey::MicrophoneToggle => Named::MicrophoneToggle,
+-                NamedKey::MicrophoneVolumeDown => Named::MicrophoneVolumeDown,
+-                NamedKey::MicrophoneVolumeUp => Named::MicrophoneVolumeUp,
+-                NamedKey::MicrophoneVolumeMute => Named::MicrophoneVolumeMute,
+-                NamedKey::SpeechCorrectionList => Named::SpeechCorrectionList,
+-                NamedKey::SpeechInputToggle => Named::SpeechInputToggle,
+-                NamedKey::LaunchApplication1 => Named::LaunchApplication1,
+-                NamedKey::LaunchApplication2 => Named::LaunchApplication2,
+-                NamedKey::LaunchCalendar => Named::LaunchCalendar,
+-                NamedKey::LaunchContacts => Named::LaunchContacts,
+-                NamedKey::LaunchMail => Named::LaunchMail,
+-                NamedKey::LaunchMediaPlayer => Named::LaunchMediaPlayer,
+-                NamedKey::LaunchMusicPlayer => Named::LaunchMusicPlayer,
+-                NamedKey::LaunchPhone => Named::LaunchPhone,
+-                NamedKey::LaunchScreenSaver => Named::LaunchScreenSaver,
+-                NamedKey::LaunchSpreadsheet => Named::LaunchSpreadsheet,
+-                NamedKey::LaunchWebBrowser => Named::LaunchWebBrowser,
+-                NamedKey::LaunchWebCam => Named::LaunchWebCam,
+-                NamedKey::LaunchWordProcessor => Named::LaunchWordProcessor,
+-                NamedKey::BrowserBack => Named::BrowserBack,
+-                NamedKey::BrowserFavorites => Named::BrowserFavorites,
+-                NamedKey::BrowserForward => Named::BrowserForward,
+-                NamedKey::BrowserHome => Named::BrowserHome,
+-                NamedKey::BrowserRefresh => Named::BrowserRefresh,
+-                NamedKey::BrowserSearch => Named::BrowserSearch,
+-                NamedKey::BrowserStop => Named::BrowserStop,
+-                NamedKey::AppSwitch => Named::AppSwitch,
+-                NamedKey::Call => Named::Call,
+-                NamedKey::Camera => Named::Camera,
+-                NamedKey::CameraFocus => Named::CameraFocus,
+-                NamedKey::EndCall => Named::EndCall,
+-                NamedKey::GoBack => Named::GoBack,
+-                NamedKey::GoHome => Named::GoHome,
+-                NamedKey::HeadsetHook => Named::HeadsetHook,
+-                NamedKey::LastNumberRedial => Named::LastNumberRedial,
+-                NamedKey::Notification => Named::Notification,
+-                NamedKey::MannerMode => Named::MannerMode,
+-                NamedKey::VoiceDial => Named::VoiceDial,
+-                NamedKey::TV => Named::TV,
+-                NamedKey::TV3DMode => Named::TV3DMode,
+-                NamedKey::TVAntennaCable => Named::TVAntennaCable,
+-                NamedKey::TVAudioDescription => Named::TVAudioDescription,
+-                NamedKey::TVAudioDescriptionMixDown => {
+-                    Named::TVAudioDescriptionMixDown
+-                }
+-                NamedKey::TVAudioDescriptionMixUp => {
+-                    Named::TVAudioDescriptionMixUp
+-                }
+-                NamedKey::TVContentsMenu => Named::TVContentsMenu,
+-                NamedKey::TVDataService => Named::TVDataService,
+-                NamedKey::TVInput => Named::TVInput,
+-                NamedKey::TVInputComponent1 => Named::TVInputComponent1,
+-                NamedKey::TVInputComponent2 => Named::TVInputComponent2,
+-                NamedKey::TVInputComposite1 => Named::TVInputComposite1,
+-                NamedKey::TVInputComposite2 => Named::TVInputComposite2,
+-                NamedKey::TVInputHDMI1 => Named::TVInputHDMI1,
+-                NamedKey::TVInputHDMI2 => Named::TVInputHDMI2,
+-                NamedKey::TVInputHDMI3 => Named::TVInputHDMI3,
+-                NamedKey::TVInputHDMI4 => Named::TVInputHDMI4,
+-                NamedKey::TVInputVGA1 => Named::TVInputVGA1,
+-                NamedKey::TVMediaContext => Named::TVMediaContext,
+-                NamedKey::TVNetwork => Named::TVNetwork,
+-                NamedKey::TVNumberEntry => Named::TVNumberEntry,
+-                NamedKey::TVPower => Named::TVPower,
+-                NamedKey::TVRadioService => Named::TVRadioService,
+-                NamedKey::TVSatellite => Named::TVSatellite,
+-                NamedKey::TVSatelliteBS => Named::TVSatelliteBS,
+-                NamedKey::TVSatelliteCS => Named::TVSatelliteCS,
+-                NamedKey::TVSatelliteToggle => Named::TVSatelliteToggle,
+-                NamedKey::TVTerrestrialAnalog => Named::TVTerrestrialAnalog,
+-                NamedKey::TVTerrestrialDigital => Named::TVTerrestrialDigital,
+-                NamedKey::TVTimer => Named::TVTimer,
+-                NamedKey::AVRInput => Named::AVRInput,
+-                NamedKey::AVRPower => Named::AVRPower,
+-                NamedKey::ColorF0Red => Named::ColorF0Red,
+-                NamedKey::ColorF1Green => Named::ColorF1Green,
+-                NamedKey::ColorF2Yellow => Named::ColorF2Yellow,
+-                NamedKey::ColorF3Blue => Named::ColorF3Blue,
+-                NamedKey::ColorF4Grey => Named::ColorF4Grey,
+-                NamedKey::ColorF5Brown => Named::ColorF5Brown,
+-                NamedKey::ClosedCaptionToggle => Named::ClosedCaptionToggle,
+-                NamedKey::Dimmer => Named::Dimmer,
+-                NamedKey::DisplaySwap => Named::DisplaySwap,
+-                NamedKey::DVR => Named::DVR,
+-                NamedKey::Exit => Named::Exit,
+-                NamedKey::FavoriteClear0 => Named::FavoriteClear0,
+-                NamedKey::FavoriteClear1 => Named::FavoriteClear1,
+-                NamedKey::FavoriteClear2 => Named::FavoriteClear2,
+-                NamedKey::FavoriteClear3 => Named::FavoriteClear3,
+-                NamedKey::FavoriteRecall0 => Named::FavoriteRecall0,
+-                NamedKey::FavoriteRecall1 => Named::FavoriteRecall1,
+-                NamedKey::FavoriteRecall2 => Named::FavoriteRecall2,
+-                NamedKey::FavoriteRecall3 => Named::FavoriteRecall3,
+-                NamedKey::FavoriteStore0 => Named::FavoriteStore0,
+-                NamedKey::FavoriteStore1 => Named::FavoriteStore1,
+-                NamedKey::FavoriteStore2 => Named::FavoriteStore2,
+-                NamedKey::FavoriteStore3 => Named::FavoriteStore3,
+-                NamedKey::Guide => Named::Guide,
+-                NamedKey::GuideNextDay => Named::GuideNextDay,
+-                NamedKey::GuidePreviousDay => Named::GuidePreviousDay,
+-                NamedKey::Info => Named::Info,
+-                NamedKey::InstantReplay => Named::InstantReplay,
+-                NamedKey::Link => Named::Link,
+-                NamedKey::ListProgram => Named::ListProgram,
+-                NamedKey::LiveContent => Named::LiveContent,
+-                NamedKey::Lock => Named::Lock,
+-                NamedKey::MediaApps => Named::MediaApps,
+-                NamedKey::MediaAudioTrack => Named::MediaAudioTrack,
+-                NamedKey::MediaLast => Named::MediaLast,
+-                NamedKey::MediaSkipBackward => Named::MediaSkipBackward,
+-                NamedKey::MediaSkipForward => Named::MediaSkipForward,
+-                NamedKey::MediaStepBackward => Named::MediaStepBackward,
+-                NamedKey::MediaStepForward => Named::MediaStepForward,
+-                NamedKey::MediaTopMenu => Named::MediaTopMenu,
+-                NamedKey::NavigateIn => Named::NavigateIn,
+-                NamedKey::NavigateNext => Named::NavigateNext,
+-                NamedKey::NavigateOut => Named::NavigateOut,
+-                NamedKey::NavigatePrevious => Named::NavigatePrevious,
+-                NamedKey::NextFavoriteChannel => Named::NextFavoriteChannel,
+-                NamedKey::NextUserProfile => Named::NextUserProfile,
+-                NamedKey::OnDemand => Named::OnDemand,
+-                NamedKey::Pairing => Named::Pairing,
+-                NamedKey::PinPDown => Named::PinPDown,
+-                NamedKey::PinPMove => Named::PinPMove,
+-                NamedKey::PinPToggle => Named::PinPToggle,
+-                NamedKey::PinPUp => Named::PinPUp,
+-                NamedKey::PlaySpeedDown => Named::PlaySpeedDown,
+-                NamedKey::PlaySpeedReset => Named::PlaySpeedReset,
+-                NamedKey::PlaySpeedUp => Named::PlaySpeedUp,
+-                NamedKey::RandomToggle => Named::RandomToggle,
+-                NamedKey::RcLowBattery => Named::RcLowBattery,
+-                NamedKey::RecordSpeedNext => Named::RecordSpeedNext,
+-                NamedKey::RfBypass => Named::RfBypass,
+-                NamedKey::ScanChannelsToggle => Named::ScanChannelsToggle,
+-                NamedKey::ScreenModeNext => Named::ScreenModeNext,
+-                NamedKey::Settings => Named::Settings,
+-                NamedKey::SplitScreenToggle => Named::SplitScreenToggle,
+-                NamedKey::STBInput => Named::STBInput,
+-                NamedKey::STBPower => Named::STBPower,
+-                NamedKey::Subtitle => Named::Subtitle,
+-                NamedKey::Teletext => Named::Teletext,
+-                NamedKey::VideoModeNext => Named::VideoModeNext,
+-                NamedKey::Wink => Named::Wink,
+-                NamedKey::ZoomToggle => Named::ZoomToggle,
+-                NamedKey::F1 => Named::F1,
+-                NamedKey::F2 => Named::F2,
+-                NamedKey::F3 => Named::F3,
+-                NamedKey::F4 => Named::F4,
+-                NamedKey::F5 => Named::F5,
+-                NamedKey::F6 => Named::F6,
+-                NamedKey::F7 => Named::F7,
+-                NamedKey::F8 => Named::F8,
+-                NamedKey::F9 => Named::F9,
+-                NamedKey::F10 => Named::F10,
+-                NamedKey::F11 => Named::F11,
+-                NamedKey::F12 => Named::F12,
+-                NamedKey::F13 => Named::F13,
+-                NamedKey::F14 => Named::F14,
+-                NamedKey::F15 => Named::F15,
+-                NamedKey::F16 => Named::F16,
+-                NamedKey::F17 => Named::F17,
+-                NamedKey::F18 => Named::F18,
+-                NamedKey::F19 => Named::F19,
+-                NamedKey::F20 => Named::F20,
+-                NamedKey::F21 => Named::F21,
+-                NamedKey::F22 => Named::F22,
+-                NamedKey::F23 => Named::F23,
+-                NamedKey::F24 => Named::F24,
+-                NamedKey::F25 => Named::F25,
+-                NamedKey::F26 => Named::F26,
+-                NamedKey::F27 => Named::F27,
+-                NamedKey::F28 => Named::F28,
+-                NamedKey::F29 => Named::F29,
+-                NamedKey::F30 => Named::F30,
+-                NamedKey::F31 => Named::F31,
+-                NamedKey::F32 => Named::F32,
+-                NamedKey::F33 => Named::F33,
+-                NamedKey::F34 => Named::F34,
+-                NamedKey::F35 => Named::F35,
+-                _ => return keyboard::Key::Unidentified,
+-            })
+-        }
++        winit::keyboard::Key::Named(named_key) => keyboard::Key::Named(match named_key {
++            NamedKey::Alt => Named::Alt,
++            NamedKey::AltGraph => Named::AltGraph,
++            NamedKey::CapsLock => Named::CapsLock,
++            NamedKey::Control => Named::Control,
++            NamedKey::Fn => Named::Fn,
++            NamedKey::FnLock => Named::FnLock,
++            NamedKey::NumLock => Named::NumLock,
++            NamedKey::ScrollLock => Named::ScrollLock,
++            NamedKey::Shift => Named::Shift,
++            NamedKey::Symbol => Named::Symbol,
++            NamedKey::SymbolLock => Named::SymbolLock,
++            NamedKey::Meta => Named::Meta,
++            NamedKey::Hyper => Named::Hyper,
++            NamedKey::Super => Named::Super,
++            NamedKey::Enter => Named::Enter,
++            NamedKey::Tab => Named::Tab,
++            NamedKey::Space => Named::Space,
++            NamedKey::ArrowDown => Named::ArrowDown,
++            NamedKey::ArrowLeft => Named::ArrowLeft,
++            NamedKey::ArrowRight => Named::ArrowRight,
++            NamedKey::ArrowUp => Named::ArrowUp,
++            NamedKey::End => Named::End,
++            NamedKey::Home => Named::Home,
++            NamedKey::PageDown => Named::PageDown,
++            NamedKey::PageUp => Named::PageUp,
++            NamedKey::Backspace => Named::Backspace,
++            NamedKey::Clear => Named::Clear,
++            NamedKey::Copy => Named::Copy,
++            NamedKey::CrSel => Named::CrSel,
++            NamedKey::Cut => Named::Cut,
++            NamedKey::Delete => Named::Delete,
++            NamedKey::EraseEof => Named::EraseEof,
++            NamedKey::ExSel => Named::ExSel,
++            NamedKey::Insert => Named::Insert,
++            NamedKey::Paste => Named::Paste,
++            NamedKey::Redo => Named::Redo,
++            NamedKey::Undo => Named::Undo,
++            NamedKey::Accept => Named::Accept,
++            NamedKey::Again => Named::Again,
++            NamedKey::Attn => Named::Attn,
++            NamedKey::Cancel => Named::Cancel,
++            NamedKey::ContextMenu => Named::ContextMenu,
++            NamedKey::Escape => Named::Escape,
++            NamedKey::Execute => Named::Execute,
++            NamedKey::Find => Named::Find,
++            NamedKey::Help => Named::Help,
++            NamedKey::Pause => Named::Pause,
++            NamedKey::Play => Named::Play,
++            NamedKey::Props => Named::Props,
++            NamedKey::Select => Named::Select,
++            NamedKey::ZoomIn => Named::ZoomIn,
++            NamedKey::ZoomOut => Named::ZoomOut,
++            NamedKey::BrightnessDown => Named::BrightnessDown,
++            NamedKey::BrightnessUp => Named::BrightnessUp,
++            NamedKey::Eject => Named::Eject,
++            NamedKey::LogOff => Named::LogOff,
++            NamedKey::Power => Named::Power,
++            NamedKey::PowerOff => Named::PowerOff,
++            NamedKey::PrintScreen => Named::PrintScreen,
++            NamedKey::Hibernate => Named::Hibernate,
++            NamedKey::Standby => Named::Standby,
++            NamedKey::WakeUp => Named::WakeUp,
++            NamedKey::AllCandidates => Named::AllCandidates,
++            NamedKey::Alphanumeric => Named::Alphanumeric,
++            NamedKey::CodeInput => Named::CodeInput,
++            NamedKey::Compose => Named::Compose,
++            NamedKey::Convert => Named::Convert,
++            NamedKey::FinalMode => Named::FinalMode,
++            NamedKey::GroupFirst => Named::GroupFirst,
++            NamedKey::GroupLast => Named::GroupLast,
++            NamedKey::GroupNext => Named::GroupNext,
++            NamedKey::GroupPrevious => Named::GroupPrevious,
++            NamedKey::ModeChange => Named::ModeChange,
++            NamedKey::NextCandidate => Named::NextCandidate,
++            NamedKey::NonConvert => Named::NonConvert,
++            NamedKey::PreviousCandidate => Named::PreviousCandidate,
++            NamedKey::Process => Named::Process,
++            NamedKey::SingleCandidate => Named::SingleCandidate,
++            NamedKey::HangulMode => Named::HangulMode,
++            NamedKey::HanjaMode => Named::HanjaMode,
++            NamedKey::JunjaMode => Named::JunjaMode,
++            NamedKey::Eisu => Named::Eisu,
++            NamedKey::Hankaku => Named::Hankaku,
++            NamedKey::Hiragana => Named::Hiragana,
++            NamedKey::HiraganaKatakana => Named::HiraganaKatakana,
++            NamedKey::KanaMode => Named::KanaMode,
++            NamedKey::KanjiMode => Named::KanjiMode,
++            NamedKey::Katakana => Named::Katakana,
++            NamedKey::Romaji => Named::Romaji,
++            NamedKey::Zenkaku => Named::Zenkaku,
++            NamedKey::ZenkakuHankaku => Named::ZenkakuHankaku,
++            NamedKey::Soft1 => Named::Soft1,
++            NamedKey::Soft2 => Named::Soft2,
++            NamedKey::Soft3 => Named::Soft3,
++            NamedKey::Soft4 => Named::Soft4,
++            NamedKey::ChannelDown => Named::ChannelDown,
++            NamedKey::ChannelUp => Named::ChannelUp,
++            NamedKey::Close => Named::Close,
++            NamedKey::MailForward => Named::MailForward,
++            NamedKey::MailReply => Named::MailReply,
++            NamedKey::MailSend => Named::MailSend,
++            NamedKey::MediaClose => Named::MediaClose,
++            NamedKey::MediaFastForward => Named::MediaFastForward,
++            NamedKey::MediaPause => Named::MediaPause,
++            NamedKey::MediaPlay => Named::MediaPlay,
++            NamedKey::MediaPlayPause => Named::MediaPlayPause,
++            NamedKey::MediaRecord => Named::MediaRecord,
++            NamedKey::MediaRewind => Named::MediaRewind,
++            NamedKey::MediaStop => Named::MediaStop,
++            NamedKey::MediaTrackNext => Named::MediaTrackNext,
++            NamedKey::MediaTrackPrevious => Named::MediaTrackPrevious,
++            NamedKey::New => Named::New,
++            NamedKey::Open => Named::Open,
++            NamedKey::Print => Named::Print,
++            NamedKey::Save => Named::Save,
++            NamedKey::SpellCheck => Named::SpellCheck,
++            NamedKey::Key11 => Named::Key11,
++            NamedKey::Key12 => Named::Key12,
++            NamedKey::AudioBalanceLeft => Named::AudioBalanceLeft,
++            NamedKey::AudioBalanceRight => Named::AudioBalanceRight,
++            NamedKey::AudioBassBoostDown => Named::AudioBassBoostDown,
++            NamedKey::AudioBassBoostToggle => Named::AudioBassBoostToggle,
++            NamedKey::AudioBassBoostUp => Named::AudioBassBoostUp,
++            NamedKey::AudioFaderFront => Named::AudioFaderFront,
++            NamedKey::AudioFaderRear => Named::AudioFaderRear,
++            NamedKey::AudioSurroundModeNext => Named::AudioSurroundModeNext,
++            NamedKey::AudioTrebleDown => Named::AudioTrebleDown,
++            NamedKey::AudioTrebleUp => Named::AudioTrebleUp,
++            NamedKey::AudioVolumeDown => Named::AudioVolumeDown,
++            NamedKey::AudioVolumeUp => Named::AudioVolumeUp,
++            NamedKey::AudioVolumeMute => Named::AudioVolumeMute,
++            NamedKey::MicrophoneToggle => Named::MicrophoneToggle,
++            NamedKey::MicrophoneVolumeDown => Named::MicrophoneVolumeDown,
++            NamedKey::MicrophoneVolumeUp => Named::MicrophoneVolumeUp,
++            NamedKey::MicrophoneVolumeMute => Named::MicrophoneVolumeMute,
++            NamedKey::SpeechCorrectionList => Named::SpeechCorrectionList,
++            NamedKey::SpeechInputToggle => Named::SpeechInputToggle,
++            NamedKey::LaunchApplication1 => Named::LaunchApplication1,
++            NamedKey::LaunchApplication2 => Named::LaunchApplication2,
++            NamedKey::LaunchCalendar => Named::LaunchCalendar,
++            NamedKey::LaunchContacts => Named::LaunchContacts,
++            NamedKey::LaunchMail => Named::LaunchMail,
++            NamedKey::LaunchMediaPlayer => Named::LaunchMediaPlayer,
++            NamedKey::LaunchMusicPlayer => Named::LaunchMusicPlayer,
++            NamedKey::LaunchPhone => Named::LaunchPhone,
++            NamedKey::LaunchScreenSaver => Named::LaunchScreenSaver,
++            NamedKey::LaunchSpreadsheet => Named::LaunchSpreadsheet,
++            NamedKey::LaunchWebBrowser => Named::LaunchWebBrowser,
++            NamedKey::LaunchWebCam => Named::LaunchWebCam,
++            NamedKey::LaunchWordProcessor => Named::LaunchWordProcessor,
++            NamedKey::BrowserBack => Named::BrowserBack,
++            NamedKey::BrowserFavorites => Named::BrowserFavorites,
++            NamedKey::BrowserForward => Named::BrowserForward,
++            NamedKey::BrowserHome => Named::BrowserHome,
++            NamedKey::BrowserRefresh => Named::BrowserRefresh,
++            NamedKey::BrowserSearch => Named::BrowserSearch,
++            NamedKey::BrowserStop => Named::BrowserStop,
++            NamedKey::AppSwitch => Named::AppSwitch,
++            NamedKey::Call => Named::Call,
++            NamedKey::Camera => Named::Camera,
++            NamedKey::CameraFocus => Named::CameraFocus,
++            NamedKey::EndCall => Named::EndCall,
++            NamedKey::GoBack => Named::GoBack,
++            NamedKey::GoHome => Named::GoHome,
++            NamedKey::HeadsetHook => Named::HeadsetHook,
++            NamedKey::LastNumberRedial => Named::LastNumberRedial,
++            NamedKey::Notification => Named::Notification,
++            NamedKey::MannerMode => Named::MannerMode,
++            NamedKey::VoiceDial => Named::VoiceDial,
++            NamedKey::TV => Named::TV,
++            NamedKey::TV3DMode => Named::TV3DMode,
++            NamedKey::TVAntennaCable => Named::TVAntennaCable,
++            NamedKey::TVAudioDescription => Named::TVAudioDescription,
++            NamedKey::TVAudioDescriptionMixDown => Named::TVAudioDescriptionMixDown,
++            NamedKey::TVAudioDescriptionMixUp => Named::TVAudioDescriptionMixUp,
++            NamedKey::TVContentsMenu => Named::TVContentsMenu,
++            NamedKey::TVDataService => Named::TVDataService,
++            NamedKey::TVInput => Named::TVInput,
++            NamedKey::TVInputComponent1 => Named::TVInputComponent1,
++            NamedKey::TVInputComponent2 => Named::TVInputComponent2,
++            NamedKey::TVInputComposite1 => Named::TVInputComposite1,
++            NamedKey::TVInputComposite2 => Named::TVInputComposite2,
++            NamedKey::TVInputHDMI1 => Named::TVInputHDMI1,
++            NamedKey::TVInputHDMI2 => Named::TVInputHDMI2,
++            NamedKey::TVInputHDMI3 => Named::TVInputHDMI3,
++            NamedKey::TVInputHDMI4 => Named::TVInputHDMI4,
++            NamedKey::TVInputVGA1 => Named::TVInputVGA1,
++            NamedKey::TVMediaContext => Named::TVMediaContext,
++            NamedKey::TVNetwork => Named::TVNetwork,
++            NamedKey::TVNumberEntry => Named::TVNumberEntry,
++            NamedKey::TVPower => Named::TVPower,
++            NamedKey::TVRadioService => Named::TVRadioService,
++            NamedKey::TVSatellite => Named::TVSatellite,
++            NamedKey::TVSatelliteBS => Named::TVSatelliteBS,
++            NamedKey::TVSatelliteCS => Named::TVSatelliteCS,
++            NamedKey::TVSatelliteToggle => Named::TVSatelliteToggle,
++            NamedKey::TVTerrestrialAnalog => Named::TVTerrestrialAnalog,
++            NamedKey::TVTerrestrialDigital => Named::TVTerrestrialDigital,
++            NamedKey::TVTimer => Named::TVTimer,
++            NamedKey::AVRInput => Named::AVRInput,
++            NamedKey::AVRPower => Named::AVRPower,
++            NamedKey::ColorF0Red => Named::ColorF0Red,
++            NamedKey::ColorF1Green => Named::ColorF1Green,
++            NamedKey::ColorF2Yellow => Named::ColorF2Yellow,
++            NamedKey::ColorF3Blue => Named::ColorF3Blue,
++            NamedKey::ColorF4Grey => Named::ColorF4Grey,
++            NamedKey::ColorF5Brown => Named::ColorF5Brown,
++            NamedKey::ClosedCaptionToggle => Named::ClosedCaptionToggle,
++            NamedKey::Dimmer => Named::Dimmer,
++            NamedKey::DisplaySwap => Named::DisplaySwap,
++            NamedKey::DVR => Named::DVR,
++            NamedKey::Exit => Named::Exit,
++            NamedKey::FavoriteClear0 => Named::FavoriteClear0,
++            NamedKey::FavoriteClear1 => Named::FavoriteClear1,
++            NamedKey::FavoriteClear2 => Named::FavoriteClear2,
++            NamedKey::FavoriteClear3 => Named::FavoriteClear3,
++            NamedKey::FavoriteRecall0 => Named::FavoriteRecall0,
++            NamedKey::FavoriteRecall1 => Named::FavoriteRecall1,
++            NamedKey::FavoriteRecall2 => Named::FavoriteRecall2,
++            NamedKey::FavoriteRecall3 => Named::FavoriteRecall3,
++            NamedKey::FavoriteStore0 => Named::FavoriteStore0,
++            NamedKey::FavoriteStore1 => Named::FavoriteStore1,
++            NamedKey::FavoriteStore2 => Named::FavoriteStore2,
++            NamedKey::FavoriteStore3 => Named::FavoriteStore3,
++            NamedKey::Guide => Named::Guide,
++            NamedKey::GuideNextDay => Named::GuideNextDay,
++            NamedKey::GuidePreviousDay => Named::GuidePreviousDay,
++            NamedKey::Info => Named::Info,
++            NamedKey::InstantReplay => Named::InstantReplay,
++            NamedKey::Link => Named::Link,
++            NamedKey::ListProgram => Named::ListProgram,
++            NamedKey::LiveContent => Named::LiveContent,
++            NamedKey::Lock => Named::Lock,
++            NamedKey::MediaApps => Named::MediaApps,
++            NamedKey::MediaAudioTrack => Named::MediaAudioTrack,
++            NamedKey::MediaLast => Named::MediaLast,
++            NamedKey::MediaSkipBackward => Named::MediaSkipBackward,
++            NamedKey::MediaSkipForward => Named::MediaSkipForward,
++            NamedKey::MediaStepBackward => Named::MediaStepBackward,
++            NamedKey::MediaStepForward => Named::MediaStepForward,
++            NamedKey::MediaTopMenu => Named::MediaTopMenu,
++            NamedKey::NavigateIn => Named::NavigateIn,
++            NamedKey::NavigateNext => Named::NavigateNext,
++            NamedKey::NavigateOut => Named::NavigateOut,
++            NamedKey::NavigatePrevious => Named::NavigatePrevious,
++            NamedKey::NextFavoriteChannel => Named::NextFavoriteChannel,
++            NamedKey::NextUserProfile => Named::NextUserProfile,
++            NamedKey::OnDemand => Named::OnDemand,
++            NamedKey::Pairing => Named::Pairing,
++            NamedKey::PinPDown => Named::PinPDown,
++            NamedKey::PinPMove => Named::PinPMove,
++            NamedKey::PinPToggle => Named::PinPToggle,
++            NamedKey::PinPUp => Named::PinPUp,
++            NamedKey::PlaySpeedDown => Named::PlaySpeedDown,
++            NamedKey::PlaySpeedReset => Named::PlaySpeedReset,
++            NamedKey::PlaySpeedUp => Named::PlaySpeedUp,
++            NamedKey::RandomToggle => Named::RandomToggle,
++            NamedKey::RcLowBattery => Named::RcLowBattery,
++            NamedKey::RecordSpeedNext => Named::RecordSpeedNext,
++            NamedKey::RfBypass => Named::RfBypass,
++            NamedKey::ScanChannelsToggle => Named::ScanChannelsToggle,
++            NamedKey::ScreenModeNext => Named::ScreenModeNext,
++            NamedKey::Settings => Named::Settings,
++            NamedKey::SplitScreenToggle => Named::SplitScreenToggle,
++            NamedKey::STBInput => Named::STBInput,
++            NamedKey::STBPower => Named::STBPower,
++            NamedKey::Subtitle => Named::Subtitle,
++            NamedKey::Teletext => Named::Teletext,
++            NamedKey::VideoModeNext => Named::VideoModeNext,
++            NamedKey::Wink => Named::Wink,
++            NamedKey::ZoomToggle => Named::ZoomToggle,
++            NamedKey::F1 => Named::F1,
++            NamedKey::F2 => Named::F2,
++            NamedKey::F3 => Named::F3,
++            NamedKey::F4 => Named::F4,
++            NamedKey::F5 => Named::F5,
++            NamedKey::F6 => Named::F6,
++            NamedKey::F7 => Named::F7,
++            NamedKey::F8 => Named::F8,
++            NamedKey::F9 => Named::F9,
++            NamedKey::F10 => Named::F10,
++            NamedKey::F11 => Named::F11,
++            NamedKey::F12 => Named::F12,
++            NamedKey::F13 => Named::F13,
++            NamedKey::F14 => Named::F14,
++            NamedKey::F15 => Named::F15,
++            NamedKey::F16 => Named::F16,
++            NamedKey::F17 => Named::F17,
++            NamedKey::F18 => Named::F18,
++            NamedKey::F19 => Named::F19,
++            NamedKey::F20 => Named::F20,
++            NamedKey::F21 => Named::F21,
++            NamedKey::F22 => Named::F22,
++            NamedKey::F23 => Named::F23,
++            NamedKey::F24 => Named::F24,
++            NamedKey::F25 => Named::F25,
++            NamedKey::F26 => Named::F26,
++            NamedKey::F27 => Named::F27,
++            NamedKey::F28 => Named::F28,
++            NamedKey::F29 => Named::F29,
++            NamedKey::F30 => Named::F30,
++            NamedKey::F31 => Named::F31,
++            NamedKey::F32 => Named::F32,
++            NamedKey::F33 => Named::F33,
++            NamedKey::F34 => Named::F34,
++            NamedKey::F35 => Named::F35,
++            _ => return keyboard::Key::Unidentified,
++        }),
+         _ => keyboard::Key::Unidentified,
+     }
+ }
+@@ -953,15 +864,13 @@ pub fn key(key: winit::keyboard::Key) -> keyboard::Key {
+ ///
+ /// [`winit`]: https://github.com/rust-windowing/winit
+ /// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
+-pub fn physical_key(
+-    physical_key: winit::keyboard::PhysicalKey,
+-) -> keyboard::key::Physical {
++pub fn physical_key(physical_key: winit::keyboard::PhysicalKey) -> keyboard::key::Physical {
+     match physical_key {
+-        winit::keyboard::PhysicalKey::Code(code) => key_code(code)
+-            .map(keyboard::key::Physical::Code)
+-            .unwrap_or(keyboard::key::Physical::Unidentified(
+-                keyboard::key::NativeCode::Unidentified,
+-            )),
++        winit::keyboard::PhysicalKey::Code(code) => {
++            key_code(code).map(keyboard::key::Physical::Code).unwrap_or(
++                keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
++            )
++        }
+         winit::keyboard::PhysicalKey::Unidentified(code) => {
+             keyboard::key::Physical::Unidentified(native_key_code(code))
+         }
+@@ -972,9 +881,7 @@ pub fn physical_key(
+ ///
+ /// [`winit`]: https://github.com/rust-windowing/winit
+ /// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
+-pub fn key_code(
+-    key_code: winit::keyboard::KeyCode,
+-) -> Option<keyboard::key::Code> {
++pub fn key_code(key_code: winit::keyboard::KeyCode) -> Option<keyboard::key::Code> {
+     use winit::keyboard::KeyCode;
+ 
+     Some(match key_code {
+@@ -1086,9 +993,7 @@ pub fn key_code(
+         KeyCode::NumpadMemoryClear => keyboard::key::Code::NumpadMemoryClear,
+         KeyCode::NumpadMemoryRecall => keyboard::key::Code::NumpadMemoryRecall,
+         KeyCode::NumpadMemoryStore => keyboard::key::Code::NumpadMemoryStore,
+-        KeyCode::NumpadMemorySubtract => {
+-            keyboard::key::Code::NumpadMemorySubtract
+-        }
++        KeyCode::NumpadMemorySubtract => keyboard::key::Code::NumpadMemorySubtract,
+         KeyCode::NumpadMultiply => keyboard::key::Code::NumpadMultiply,
+         KeyCode::NumpadParenLeft => keyboard::key::Code::NumpadParenLeft,
+         KeyCode::NumpadParenRight => keyboard::key::Code::NumpadParenRight,
+@@ -1189,13 +1094,9 @@ pub fn native_key_code(
+ 
+     match native_key_code {
+         NativeKeyCode::Unidentified => keyboard::key::NativeCode::Unidentified,
+-        NativeKeyCode::Android(code) => {
+-            keyboard::key::NativeCode::Android(code)
+-        }
++        NativeKeyCode::Android(code) => keyboard::key::NativeCode::Android(code),
+         NativeKeyCode::MacOS(code) => keyboard::key::NativeCode::MacOS(code),
+-        NativeKeyCode::Windows(code) => {
+-            keyboard::key::NativeCode::Windows(code)
+-        }
++        NativeKeyCode::Windows(code) => keyboard::key::NativeCode::Windows(code),
+         NativeKeyCode::Xkb(code) => keyboard::key::NativeCode::Xkb(code),
+     }
+ }
+@@ -1203,40 +1104,24 @@ pub fn native_key_code(
+ /// Converts some [`UserAttention`] into its `winit` counterpart.
+ ///
+ /// [`UserAttention`]: window::UserAttention
+-pub fn user_attention(
+-    user_attention: window::UserAttention,
+-) -> winit::window::UserAttentionType {
++pub fn user_attention(user_attention: window::UserAttention) -> winit::window::UserAttentionType {
+     match user_attention {
+-        window::UserAttention::Critical => {
+-            winit::window::UserAttentionType::Critical
+-        }
+-        window::UserAttention::Informational => {
+-            winit::window::UserAttentionType::Informational
+-        }
++        window::UserAttention::Critical => winit::window::UserAttentionType::Critical,
++        window::UserAttention::Informational => winit::window::UserAttentionType::Informational,
+     }
+ }
+ 
+ /// Converts some [`window::Direction`] into a [`winit::window::ResizeDirection`].
+-pub fn resize_direction(
+-    resize_direction: window::Direction,
+-) -> winit::window::ResizeDirection {
++pub fn resize_direction(resize_direction: window::Direction) -> winit::window::ResizeDirection {
+     match resize_direction {
+         window::Direction::North => winit::window::ResizeDirection::North,
+         window::Direction::South => winit::window::ResizeDirection::South,
+         window::Direction::East => winit::window::ResizeDirection::East,
+         window::Direction::West => winit::window::ResizeDirection::West,
+-        window::Direction::NorthEast => {
+-            winit::window::ResizeDirection::NorthEast
+-        }
+-        window::Direction::NorthWest => {
+-            winit::window::ResizeDirection::NorthWest
+-        }
+-        window::Direction::SouthEast => {
+-            winit::window::ResizeDirection::SouthEast
+-        }
+-        window::Direction::SouthWest => {
+-            winit::window::ResizeDirection::SouthWest
+-        }
++        window::Direction::NorthEast => winit::window::ResizeDirection::NorthEast,
++        window::Direction::NorthWest => winit::window::ResizeDirection::NorthWest,
++        window::Direction::SouthEast => winit::window::ResizeDirection::SouthEast,
++        window::Direction::SouthWest => winit::window::ResizeDirection::SouthWest,
+     }
+ }
+ 
+@@ -1250,9 +1135,7 @@ pub fn icon(icon: window::Icon) -> Option<winit::window::Icon> {
+ }
+ 
+ /// Converts some [`input_method::Purpose`] into its `winit` counterpart.
+-pub fn ime_purpose(
+-    purpose: input_method::Purpose,
+-) -> winit::window::ImePurpose {
++pub fn ime_purpose(purpose: input_method::Purpose) -> winit::window::ImePurpose {
+     match purpose {
+         input_method::Purpose::Normal => winit::window::ImePurpose::Normal,
+         input_method::Purpose::Secure => winit::window::ImePurpose::Password,
+diff --git a/pristine/iced_winit-0.14.1/src/lib.rs b/vendor/iced_winit-0.14.1/src/lib.rs
+index fe3269c..c5a8862 100644
+--- a/pristine/iced_winit-0.14.1/src/lib.rs
++++ b/vendor/iced_winit-0.14.1/src/lib.rs
+@@ -36,6 +36,10 @@ mod window;
+ pub use clipboard::Clipboard;
+ pub use error::Error;
+ pub use proxy::Proxy;
++pub use window::{
++    WindowFrameLifecycleEvent, WindowFrameLifecycleHook, WindowOcclusionQuery,
++    set_window_frame_lifecycle_hook, set_window_occlusion_query,
++};
+ 
+ use crate::core::mouse;
+ use crate::core::renderer;
+@@ -64,6 +68,10 @@ use std::mem::ManuallyDrop;
+ use std::slice;
+ use std::sync::Arc;
+ 
++// muxdock (ADR-0190): let winit/Windows own per-monitor frame sizing.
++// Reapplying a cached pixel size through buffered DPI events can replay old
++// dimensions; application-side DPI observations are generation-checked instead.
++
+ /// Runs a [`Program`] with the provided settings.
+ pub fn run<P>(program: P) -> Result<(), Error>
+ where
+@@ -278,8 +286,8 @@ where
+                 let poll = self.instance.as_mut().poll(&mut self.context);
+ 
+                 match poll {
+-                    task::Poll::Pending => match self.receiver.try_next() {
+-                        Ok(Some(control)) => match control {
++                    task::Poll::Pending => match self.receiver.try_recv() {
++                        Ok(control) => match control {
+                             Control::ChangeFlow(flow) => {
+                                 use winit::event_loop::ControlFlow;
+ 
+@@ -559,8 +567,8 @@ async fn run_instance<P>(
+ 
+     'next_event: loop {
+         // Empty the queue if possible
+-        let event = if let Ok(event) = event_receiver.try_next() {
+-            event
++        let event = if let Ok(event) = event_receiver.try_recv() {
++            Some(event)
+         } else {
+             event_receiver.next().await
+         };
+@@ -717,7 +725,7 @@ async fn run_instance<P>(
+                 match event {
+                     event::Event::NewEvents(event::StartCause::Init) => {
+                         for (_id, window) in window_manager.iter_mut() {
+-                            window.raw.request_redraw();
++                            window.request_redraw_now();
+                         }
+                     }
+                     event::Event::NewEvents(
+@@ -726,11 +734,11 @@ async fn run_instance<P>(
+                         let now = Instant::now();
+ 
+                         for (_id, window) in window_manager.iter_mut() {
+-                            if let Some(redraw_at) = window.redraw_at
+-                                && redraw_at <= now
+-                            {
+-                                window.raw.request_redraw();
+-                                window.redraw_at = None;
++                            if window::take_due_redraw(
++                                &mut window.redraw_at,
++                                now,
++                            ) {
++                                window.request_redraw_now();
+                             }
+                         }
+ 
+@@ -768,6 +776,61 @@ async fn run_instance<P>(
+                         event: event::WindowEvent::RedrawRequested,
+                         ..
+                     } => {
++                        let Some((_id, can_redraw)) = window_manager
++                            .get_mut_alias(id)
++                            .map(|(id, window)| (id, window.can_redraw()))
++                        else {
++                            continue;
++                        };
++
++                        if !can_redraw {
++                            // Keep draining subscription messages while a
++                            // minimized window cannot redraw. Rendering
++                            // cannot proceed, but timers may keep producing
++                            // messages that otherwise accumulate until restore.
++                            if !messages.is_empty() {
++                                let caches: FxHashMap<_, _> =
++                                    ManuallyDrop::into_inner(user_interfaces)
++                                        .into_iter()
++                                        .map(|(id, interface)| {
++                                            (id, interface.into_cache())
++                                        })
++                                        .collect();
++
++                                let actions = update(
++                                    &mut program,
++                                    &mut runtime,
++                                    &mut messages,
++                                );
++
++                                user_interfaces =
++                                    ManuallyDrop::new(build_user_interfaces(
++                                        &program,
++                                        &mut window_manager,
++                                        caches,
++                                    ));
++
++                                for action in actions {
++                                    run_action(
++                                        action,
++                                        &program,
++                                        &mut runtime,
++                                        &mut compositor,
++                                        &mut events,
++                                        &mut messages,
++                                        &mut clipboard,
++                                        &mut control_sender,
++                                        &mut user_interfaces,
++                                        &mut window_manager,
++                                        &mut ui_caches,
++                                        &mut is_window_opening,
++                                        &mut system_theme,
++                                    );
++                                }
++                            }
++                            continue;
++                        }
++
+                         let Some(mut current_compositor) = compositor.as_mut()
+                         else {
+                             continue;
+@@ -782,11 +845,6 @@ async fn run_instance<P>(
+                         let physical_size = window.state.physical_size();
+                         let mut logical_size = window.state.logical_size();
+ 
+-                        if physical_size.width == 0 || physical_size.height == 0
+-                        {
+-                            continue;
+-                        }
+-
+                         // Window was resized between redraws
+                         if window.surface_version
+                             != window.state.surface_version()
+@@ -907,7 +965,7 @@ async fn run_instance<P>(
+                                         continue;
+                                     }
+ 
+-                                    window.raw.request_redraw();
++                                    window.request_redraw_now();
+                                 }
+ 
+                                 let Some(next_compositor) = compositor.as_mut()
+@@ -947,6 +1005,11 @@ async fn run_instance<P>(
+                         };
+                         interact_span.finish();
+ 
++                        // muxdock patch (ADR-0094): identify the exact render
++                        // cycle before widget draw/renderer prepare. The
++                        // matching Presented event is emitted only after the
++                        // compositor accepts this frame below.
++                        let frame_serial = window::begin_window_frame(id);
+                         let draw_span = debug::draw(id);
+                         interface.draw(
+                             &mut window.renderer,
+@@ -987,6 +1050,9 @@ async fn run_instance<P>(
+                             || window.raw.pre_present_notify(),
+                         ) {
+                             Ok(()) => {
++                                if let Some(serial) = frame_serial {
++                                    window::window_frame_presented(id, serial);
++                                }
+                                 present_span.finish();
+                             }
+                             Err(error) => match error {
+@@ -1017,7 +1083,7 @@ async fn run_instance<P>(
+                                         );
+                                     }
+ 
+-                                    window.raw.request_redraw();
++                                    window.request_redraw_now();
+                                 }
+                                 _ => {
+                                     present_span.finish();
+@@ -1031,7 +1097,7 @@ async fn run_instance<P>(
+                                     for (_id, window) in
+                                         window_manager.iter_mut()
+                                     {
+-                                        window.raw.request_redraw();
++                                        window.request_redraw_now();
+                                     }
+                                 }
+                             },
+@@ -1063,8 +1129,15 @@ async fn run_instance<P>(
+                         };
+ 
+                         match window_event {
+-                            winit::event::WindowEvent::Resized(_) => {
+-                                window.raw.request_redraw();
++                            winit::event::WindowEvent::Resized(size) => {
++                                if size.width > 0
++                                    && size.height > 0
++                                    && !window.raw.is_minimized().unwrap_or(false)
++                                {
++                                    window.raw.request_redraw();
++                                } else {
++                                    window.redraw_at = None;
++                                }
+                             }
+                             winit::event::WindowEvent::ThemeChanged(theme) => {
+                                 let mode = conversion::theme_mode(theme);
+@@ -1251,7 +1324,7 @@ async fn run_instance<P>(
+                             }
+ 
+                             for (_id, window) in window_manager.iter_mut() {
+-                                window.raw.request_redraw();
++                                window.request_redraw_now();
+                             }
+                         }
+ 
+@@ -1681,7 +1754,7 @@ fn run_action<'a, P, C>(
+             }
+             window::Action::RedrawAll => {
+                 for (_id, window) in window_manager.iter_mut() {
+-                    window.raw.request_redraw();
++                    window.request_redraw_now();
+                 }
+             }
+             window::Action::RelayoutAll => {
+@@ -1696,7 +1769,7 @@ fn run_action<'a, P, C>(
+                         );
+                     }
+ 
+-                    window.raw.request_redraw();
++                    window.request_redraw_now();
+                 }
+             }
+         },
+@@ -1802,7 +1875,7 @@ fn run_action<'a, P, C>(
+                     ),
+                 );
+ 
+-                window.raw.request_redraw();
++                window.request_redraw_now();
+             }
+         }
+         Action::Exit => {
+diff --git a/pristine/iced_winit-0.14.1/src/proxy.rs b/vendor/iced_winit-0.14.1/src/proxy.rs
+index 5a56659..4d667f9 100644
+--- a/pristine/iced_winit-0.14.1/src/proxy.rs
++++ b/vendor/iced_winit-0.14.1/src/proxy.rs
+@@ -101,24 +101,15 @@ impl<T: 'static> Proxy<T> {
+ impl<T: 'static> Sink<Action<T>> for Proxy<T> {
+     type Error = mpsc::SendError;
+ 
+-    fn poll_ready(
+-        mut self: Pin<&mut Self>,
+-        cx: &mut Context<'_>,
+-    ) -> Poll<Result<(), Self::Error>> {
++    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+         self.sender.poll_ready(cx)
+     }
+ 
+-    fn start_send(
+-        mut self: Pin<&mut Self>,
+-        action: Action<T>,
+-    ) -> Result<(), Self::Error> {
++    fn start_send(mut self: Pin<&mut Self>, action: Action<T>) -> Result<(), Self::Error> {
+         self.sender.start_send(action)
+     }
+ 
+-    fn poll_flush(
+-        mut self: Pin<&mut Self>,
+-        cx: &mut Context<'_>,
+-    ) -> Poll<Result<(), Self::Error>> {
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+         match self.sender.poll_ready(cx) {
+             Poll::Ready(Err(ref e)) if e.is_disconnected() => {
+                 // If the receiver disconnected, we consider the sink to be flushed.
+diff --git a/pristine/iced_winit-0.14.1/src/window/state.rs b/vendor/iced_winit-0.14.1/src/window/state.rs
+index 8db3669..e262838 100644
+--- a/pristine/iced_winit-0.14.1/src/window/state.rs
++++ b/vendor/iced_winit-0.14.1/src/window/state.rs
+@@ -55,8 +55,7 @@ where
+         let title = program.title(window_id);
+         let scale_factor = program.scale_factor(window_id);
+         let theme = program.theme(window_id);
+-        let theme_mode =
+-            theme.as_ref().map(theme::Base::mode).unwrap_or_default();
++        let theme_mode = theme.as_ref().map(theme::Base::mode).unwrap_or_default();
+         let default_theme = <P::Theme as theme::Base>::default(system_theme);
+         let style = program.style(theme.as_ref().unwrap_or(&default_theme));
+ 
+@@ -106,10 +105,7 @@ where
+     pub fn cursor(&self) -> mouse::Cursor {
+         self.cursor_position
+             .map(|cursor_position| {
+-                conversion::cursor_position(
+-                    cursor_position,
+-                    self.viewport.scale_factor(),
+-                )
++                conversion::cursor_position(cursor_position, self.viewport.scale_factor())
+             })
+             .map(mouse::Cursor::Available)
+             .unwrap_or(mouse::Cursor::Unavailable)
+@@ -135,12 +131,7 @@ where
+         self.style.text_color
+     }
+ 
+-    pub fn update(
+-        &mut self,
+-        program: &program::Instance<P>,
+-        window: &Window,
+-        event: &WindowEvent,
+-    ) {
++    pub fn update(&mut self, program: &program::Instance<P>, window: &Window, event: &WindowEvent) {
+         match event {
+             WindowEvent::Resized(new_size) => {
+                 let size = Size::new(new_size.width, new_size.height);
+@@ -176,9 +167,8 @@ where
+                 self.modifiers = new_modifiers.state();
+             }
+             WindowEvent::ThemeChanged(theme) => {
+-                self.default_theme = <P::Theme as theme::Base>::default(
+-                    conversion::theme_mode(*theme),
+-                );
++                self.default_theme =
++                    <P::Theme as theme::Base>::default(conversion::theme_mode(*theme));
+ 
+                 if self.theme.is_none() {
+                     self.style = program.style(&self.default_theme);
+@@ -233,8 +223,7 @@ where
+                 // Assume the old mode matches the system one
+                 // We will be notified otherwise
+                 if new_mode == theme::Mode::None {
+-                    self.default_theme =
+-                        <P::Theme as theme::Base>::default(self.theme_mode);
++                    self.default_theme = <P::Theme as theme::Base>::default(self.theme_mode);
+ 
+                     if self.theme.is_none() {
+                         self.style = program.style(&self.default_theme);
+diff --git a/pristine/iced_winit-0.14.1/src/window.rs b/vendor/iced_winit-0.14.1/src/window.rs
+index 24d6356..d81d8be 100644
+--- a/pristine/iced_winit-0.14.1/src/window.rs
++++ b/vendor/iced_winit-0.14.1/src/window.rs
+@@ -17,13 +17,169 @@ use crate::core::{
+ };
+ use crate::graphics::Compositor;
+ use crate::program::{self, Program};
+-use crate::runtime::window::raw_window_handle;
++use crate::runtime::window::raw_window_handle::{self, HasWindowHandle as _};
+ 
+ use winit::dpi::{LogicalPosition, LogicalSize};
+ use winit::monitor::MonitorHandle;
+ 
+ use std::collections::BTreeMap;
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
++
++/// A process-wide native query used to suppress presents for fully hidden
++/// windows on platforms where winit does not emit an occlusion event.
++pub type WindowOcclusionQuery = fn(raw_window_handle::RawWindowHandle) -> bool;
++
++static WINDOW_OCCLUSION_QUERY: OnceLock<WindowOcclusionQuery> = OnceLock::new();
++
++/// One boundary in a successfully started window render cycle.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum WindowFrameLifecycleEvent {
++    /// The render cycle is about to enter widget draw and renderer prepare.
++    Begin {
++        /// The process-wide serial assigned to this render cycle.
++        serial: u64,
++    },
++    /// The same render cycle completed a successful compositor present.
++    Presented {
++        /// The serial previously reported by the matching [`Self::Begin`].
++        serial: u64,
++    },
++}
++
++/// A process-wide observer for window frame lifecycle boundaries.
++pub type WindowFrameLifecycleHook = fn(Id, WindowFrameLifecycleEvent);
++
++// muxdock patch (ADR-0094): native terminal fallback needs to prove that its
++// portable replacement was encoded in the exact window frame whose compositor
++// present succeeded. A process-global serial also prevents one window from
++// acknowledging another window's frame.
++static WINDOW_FRAME_LIFECYCLE_HOOK: OnceLock<WindowFrameLifecycleHook> = OnceLock::new();
++static LAST_WINDOW_FRAME_SERIAL: AtomicU64 = AtomicU64::new(0);
++
++/// Install the native full-window occlusion query used by Window::can_redraw.
++///
++/// The callback is fail-open: callers should return false whenever native
++/// visibility cannot be established with confidence.
++pub fn set_window_occlusion_query(
++    query: WindowOcclusionQuery,
++) -> Result<(), WindowOcclusionQuery> {
++    WINDOW_OCCLUSION_QUERY.set(query)
++}
++
++/// Install the optional process-wide window frame lifecycle observer.
++///
++/// The callback can be installed once and is invoked synchronously on the
++/// render thread. It should therefore remain nonblocking. If the serial space
++/// is ever exhausted, lifecycle notifications stop instead of wrapping and
++/// reusing an earlier serial; window rendering itself continues normally.
++pub fn set_window_frame_lifecycle_hook(
++    hook: WindowFrameLifecycleHook,
++) -> Result<(), WindowFrameLifecycleHook> {
++    WINDOW_FRAME_LIFECYCLE_HOOK.set(hook)
++}
++
++fn next_window_frame_serial(counter: &AtomicU64) -> Option<u64> {
++    let previous = counter
++        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
++            serial.checked_add(1)
++        })
++        .ok()?;
++    previous.checked_add(1)
++}
++
++pub(crate) fn begin_window_frame(id: Id) -> Option<u64> {
++    let hook = WINDOW_FRAME_LIFECYCLE_HOOK.get()?;
++    let serial = next_window_frame_serial(&LAST_WINDOW_FRAME_SERIAL)?;
++    hook(id, WindowFrameLifecycleEvent::Begin { serial });
++    Some(serial)
++}
++
++pub(crate) fn window_frame_presented(id: Id, serial: u64) {
++    if let Some(hook) = WINDOW_FRAME_LIFECYCLE_HOOK.get() {
++        hook(id, WindowFrameLifecycleEvent::Presented { serial });
++    }
++}
++
++// muxdock patch (ADR-0115): a widget deadline is a one-shot wake. The next
++// frame may return RedrawRequest::Wait, so expiration must consume it.
++pub(crate) fn take_due_redraw(
++    redraw_at: &mut Option<Instant>,
++    now: Instant,
++) -> bool {
++    redraw_at.take_if(|at| *at <= now).is_some()
++}
++
++#[cfg(test)]
++mod redraw_deadline_tests {
++    use super::*;
++    use std::time::Duration;
++
++    #[test]
++    fn one_shot_redraw_does_not_repeat_while_widgets_wait() {
++        let start = Instant::now();
++        let mut redraw_at = Some(start + Duration::from_millis(100));
++        let mut frames = 0;
++
++        // A tooltip or a stopped caret schedules one frame, then returns
++        // Wait. Later event-loop wakes must not replay its expired timer.
++        for millis in [20, 80, 100, 116, 132, 164, 500] {
++            if take_due_redraw(
++                &mut redraw_at,
++                start + Duration::from_millis(millis),
++            ) {
++                frames += 1;
++            }
++        }
++
++        assert_eq!(frames, 1);
++        assert_eq!(redraw_at, None);
++    }
++
++    #[test]
++    fn another_windows_early_wake_preserves_a_future_deadline() {
++        let now = Instant::now();
++        let later = now + Duration::from_millis(100);
++        let mut redraw_at = Some(later);
++
++        assert!(!take_due_redraw(&mut redraw_at, now));
++        assert_eq!(redraw_at, Some(later));
++    }
++
++    #[test]
++    fn widget_can_rearm_after_each_consumed_deadline() {
++        let start = Instant::now();
++        let mut redraw_at = None;
++        assert!(!take_due_redraw(&mut redraw_at, start));
++
++        for millis in [100, 200, 300] {
++            let deadline = start + Duration::from_millis(millis);
++            redraw_at = Some(deadline);
++            assert!(take_due_redraw(&mut redraw_at, deadline));
++            assert!(!take_due_redraw(
++                &mut redraw_at,
++                deadline + Duration::from_millis(16),
++            ));
++        }
++    }
++}
++
++#[cfg(test)]
++mod frame_lifecycle_tests {
++    use super::*;
++
++    #[test]
++    fn frame_serials_are_monotonic_and_never_wrap() {
++        let counter = AtomicU64::new(0);
++        assert_eq!(next_window_frame_serial(&counter), Some(1));
++        assert_eq!(next_window_frame_serial(&counter), Some(2));
++
++        let exhausted = AtomicU64::new(u64::MAX - 1);
++        assert_eq!(next_window_frame_serial(&exhausted), Some(u64::MAX));
++        assert_eq!(next_window_frame_serial(&exhausted), None);
++        assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
++    }
++}
+ 
+ pub struct WindowManager<P, C>
+ where
+@@ -196,7 +352,40 @@ where
+         self.state.logical_size()
+     }
+ 
++    pub fn can_redraw(&self) -> bool {
++        if self.raw.is_minimized().unwrap_or(false) {
++            return false;
++        }
++
++        let physical_size = self.state.physical_size();
++
++        if physical_size.width == 0 || physical_size.height == 0 {
++            return false;
++        }
++
++        let is_occluded = WINDOW_OCCLUSION_QUERY.get().is_some_and(|query| {
++            self.raw
++                .window_handle()
++                .is_ok_and(|handle| query(handle.as_raw()))
++        });
++
++        !is_occluded
++    }
++
++    pub fn request_redraw_now(&mut self) {
++        if self.can_redraw() {
++            self.raw.request_redraw();
++        } else {
++            self.redraw_at = None;
++        }
++    }
++
+     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
++        if !self.can_redraw() {
++            self.redraw_at = None;
++            return;
++        }
++
+         match redraw_request {
+             RedrawRequest::NextFrame => {
+                 self.raw.request_redraw();

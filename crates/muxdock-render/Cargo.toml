@@ -1,0 +1,44 @@
+[package]
+name = "muxdock-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1.1.4"
+# iced_wgpu exposes wgpu types to the custom terminal shader, so both users
+# must resolve to the same version. The HAL is patched at the workspace root
+# with wgpu's reviewed Windows ANGLE merge (#9422).
+wgpu = "=30.0.2"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+
+[dev-dependencies]
+# Validate the WGSL shaders at `cargo test` time (no GPU needed). Pinned to
+# the same naga the wgpu 30 stack uses so feature support (e.g. the
+# dual_source_blending extension / @blend_src) matches the runtime validator.
+naga = { version = "=30.0.2", features = ["wgsl-in"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+font-kit = "0.14.3"
+pathfinder_geometry = "0.5.1"
+# Installed fallback faces are opened directly through CoreText (ADR-0165);
+# versions match font-kit's so no second copy of the bindings is built.
+core-foundation = "0.9"
+core-graphics = "0.23"
+core-text = "20.1.0"

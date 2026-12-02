@@ -1,0 +1,34 @@
+# The new Manager transport is shared with the existing Worker native tests.
+# A stuck synchronous PTY operation cannot enforce its own observation deadline.
+# On Windows nextest terminates the test's job and descendants; this is only
+# test cleanup, not an all-activity cessation contract for production sessions.
+[[profile.default.overrides]]
+filter = 'test(manager_native_manager)'
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 2, on-timeout = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
+
+# Existing Worker/editor probes already include a 65-second internal watchdog
+# and multiple observation phases. Keep those bounds unchanged; only cap a
+# stalled shared transport outside the test process.
+[[profile.default.overrides]]
+filter = 'test(manager_native_session)'
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 6, on-timeout = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
+
+# Invalid isolated GUI arguments and scope fixtures must exit before opening
+# windows. Explicit collection also runs before normal App initialization.
+# Cap failures outside the owned test/child processes as well.
+[[profile.default.overrides]]
+filter = 'test(isolated_gui_cli) | test(app_scope) | test(manager_collect_cli) | test(manager_collect_stdio)'
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 2, on-timeout = "fail" }
+leak-timeout = { period = "1s", result = "fail" }
+
+# CI (.github/workflows/ci.yml). Tests that start real terminals can fail when
+# a shared runner is busy; retry them instead of failing the run. The
+# overrides above keep their own `retries = 0`.
+[profile.ci]
+retries = 2
+fail-fast = false

@@ -1,0 +1,53 @@
+[package]
+name = "muxdock-web-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+web-lab = []
+
+[[bin]]
+name = "web_lab"
+path = "src/bin/web_lab.rs"
+required-features = ["web-lab"]
+test = false
+bench = false
+
+[dependencies]
+muxdock-core = { path = "../muxdock-core", default-features = false, features = ["json"] }
+muxdock-share-proto = { path = "../muxdock-share-proto" }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `muxdock-share-proto` uses getrandom for IDs and AEAD nonces. Browsers and
+# Node expose that entropy through Web Crypto rather than an OS syscall.
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3.33"
+muxdock-broker = { path = "../muxdock-broker" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+url = "2.5.8"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.80"
+
+[build-dependencies]
+muxdock-core = { path = "../muxdock-core", default-features = false, features = ["json"] }
+muxdock-share-proto = { path = "../muxdock-share-proto" }
+
+[lints]
+workspace = true

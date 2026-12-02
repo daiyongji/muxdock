@@ -1,0 +1,22 @@
+[package]
+name = "muxdock-project-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+base64 = "0.23.1"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+muxdock-share-proto = { path = "../muxdock-share-proto" }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11.0", default-features = false }
+url = "2.5.8"
+zeroize = { version = "1.9.0", features = ["derive"] }

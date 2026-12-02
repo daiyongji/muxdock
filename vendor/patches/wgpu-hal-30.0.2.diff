@@ -1,0 +1,948 @@
+diff --git a/pristine/wgpu-hal-30.0.2/src/gles/egl.rs b/vendor/wgpu-hal-30.0.2/src/gles/egl.rs
+index eeb7369..99da4c2 100644
+--- a/pristine/wgpu-hal-30.0.2/src/gles/egl.rs
++++ b/vendor/wgpu-hal-30.0.2/src/gles/egl.rs
+@@ -19,0 +20,2 @@ const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202;
++const EGL_PLATFORM_ANGLE_TYPE_ANGLE: u32 = 0x3203;
++const EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE: u32 = 0x3208;
+@@ -21,0 +24,2 @@ const EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED: u32 = 0x3451;
++const EGL_EXPERIMENTAL_PRESENT_PATH_ANGLE: u32 = 0x33A4;
++const EGL_EXPERIMENTAL_PRESENT_PATH_FAST_ANGLE: u32 = 0x33A9;
+@@ -25,0 +30,34 @@ const EGL_GL_COLORSPACE_SRGB_KHR: u32 = 0x3089;
++const ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION: &str = "EGL_ANGLE_experimental_present_path";
++const ANGLE_PRESENT_PATH_ENV: &str = "MUXDOCK_ANGLE_PRESENT_PATH";
++
++fn angle_d3d11_display_attributes(
++    validation: bool,
++    requested_present_path: Option<&str>,
++    client_extensions: &str,
++) -> (Vec<khronos_egl::Attrib>, bool) {
++    let fast_requested = requested_present_path == Some("fast");
++    let fast_supported = client_extensions
++        .split_whitespace()
++        .any(|extension| extension == ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION);
++    let fast_enabled = fast_requested && fast_supported;
++
++    let mut attributes = Vec::with_capacity(if fast_enabled { 7 } else { 5 });
++    attributes.extend_from_slice(&[
++        EGL_PLATFORM_ANGLE_TYPE_ANGLE as khronos_egl::Attrib,
++        EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE as khronos_egl::Attrib,
++    ]);
++    if fast_enabled {
++        attributes.extend_from_slice(&[
++            EGL_EXPERIMENTAL_PRESENT_PATH_ANGLE as khronos_egl::Attrib,
++            EGL_EXPERIMENTAL_PRESENT_PATH_FAST_ANGLE as khronos_egl::Attrib,
++        ]);
++    }
++    attributes.extend_from_slice(&[
++        EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED as khronos_egl::Attrib,
++        usize::from(validation),
++        khronos_egl::ATTRIB_NONE,
++    ]);
++
++    (attributes, fast_enabled)
++}
++
+@@ -710,6 +747,0 @@ impl Instance {
+-    pub fn egl_config(&self) -> khronos_egl::Config {
+-        self.inner
+-            .try_lock()
+-            .expect("Could not lock instance. This is most-likely a deadlock.")
+-            .config
+-    }
+@@ -769,0 +802,55 @@ impl crate::Instance for Instance {
++            (Some(Rdh::Windows(_)) | None, Some(egl))
++                if cfg!(windows)
++                    && client_ext_str.contains("EGL_ANGLE_platform_angle")
++                    && client_ext_str.contains("EGL_ANGLE_platform_angle_d3d") =>
++            {
++                log::debug!("Using Angle platform with D3D11");
++                let requested_present_path = std::env::var(ANGLE_PRESENT_PATH_ENV).ok();
++                let (display_attributes, fast_present_path) = angle_d3d11_display_attributes(
++                    desc.flags.contains(wgt::InstanceFlags::VALIDATION),
++                    requested_present_path.as_deref(),
++                    &client_ext_str,
++                );
++                if fast_present_path {
++                    log::info!("Using ANGLE experimental FAST present path");
++                } else if requested_present_path.as_deref() == Some("fast") {
++                    log::warn!(
++                        "ANGLE FAST present path requested, but {ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION} is unavailable; using COPY"
++                    );
++                }
++                let display_result = unsafe {
++                    egl.get_platform_display(
++                        EGL_PLATFORM_ANGLE_ANGLE,
++                        khronos_egl::DEFAULT_DISPLAY,
++                        &display_attributes,
++                    )
++                };
++                let display = if fast_present_path {
++                    match display_result {
++                        Ok(display) => display,
++                        Err(error) => {
++                            log::warn!(
++                                "ANGLE rejected the experimental FAST present path ({error:?}); retrying COPY"
++                            );
++                            let (copy_attributes, _) = angle_d3d11_display_attributes(
++                                desc.flags.contains(wgt::InstanceFlags::VALIDATION),
++                                None,
++                                &client_ext_str,
++                            );
++                            unsafe {
++                                egl.get_platform_display(
++                                    EGL_PLATFORM_ANGLE_ANGLE,
++                                    khronos_egl::DEFAULT_DISPLAY,
++                                    &copy_attributes,
++                                )
++                            }
++                            .map_err(instance_err(
++                                "failed to get Angle D3D11 display after FAST fallback",
++                            ))?
++                        }
++                    }
++                } else {
++                    display_result.map_err(instance_err("failed to get Angle D3D11 display"))?
++                };
++                (display, WindowKind::Unknown)
++            }
+@@ -1086 +1173 @@ pub struct Swapchain {
+-    wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
++    wl_window: Option<*mut ffi::c_void>,
+@@ -1194,4 +1281 @@ impl Surface {
+-    ) -> Option<(
+-        khronos_egl::Surface,
+-        Option<*mut wayland_sys::egl::wl_egl_window>,
+-    )> {
++    ) -> Option<(khronos_egl::Surface, Option<*mut ffi::c_void>)> {
+@@ -1228,0 +1313 @@ impl crate::Surface for Surface {
++                #[cfg(unix)]
+@@ -1233 +1318 @@ impl crate::Surface for Surface {
+-                        window,
++                        window.cast(),
+@@ -1243,0 +1329 @@ impl crate::Surface for Surface {
++                #[cfg_attr(not(unix), expect(unused_mut))]
+@@ -1272 +1358 @@ impl crate::Surface for Surface {
+-                        wl_window = Some(window);
++                        wl_window = Some(window.cast());
+@@ -1430 +1516,2 @@ impl crate::Surface for Surface {
+-            if let Some(window) = wl_window {
++            if let Some(_window) = wl_window {
++                #[cfg(unix)]
+@@ -1434 +1521 @@ impl crate::Surface for Surface {
+-                    window,
++                    _window.cast(),
+@@ -1470,0 +1558,74 @@ impl crate::Surface for Surface {
++
++#[cfg(test)]
++mod tests {
++    use super::{
++        angle_d3d11_display_attributes, ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION,
++        EGL_EXPERIMENTAL_PRESENT_PATH_ANGLE, EGL_EXPERIMENTAL_PRESENT_PATH_FAST_ANGLE,
++        EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED, EGL_PLATFORM_ANGLE_TYPE_ANGLE,
++        EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
++    };
++
++    fn attrib(value: u32) -> khronos_egl::Attrib {
++        value as khronos_egl::Attrib
++    }
++
++    #[test]
++    fn angle_present_path_defaults_and_unknown_values_keep_copy_behavior() {
++        for requested in [None, Some("copy"), Some("FAST"), Some("invalid")] {
++            let (attributes, fast_enabled) = angle_d3d11_display_attributes(
++                false,
++                requested,
++                ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION,
++            );
++            assert!(!fast_enabled);
++            assert_eq!(
++                attributes,
++                vec![
++                    attrib(EGL_PLATFORM_ANGLE_TYPE_ANGLE),
++                    attrib(EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE),
++                    attrib(EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED),
++                    0,
++                    khronos_egl::ATTRIB_NONE,
++                ]
++            );
++        }
++    }
++
++    #[test]
++    fn angle_fast_present_path_requires_the_exact_extension_token() {
++        let (missing, missing_enabled) = angle_d3d11_display_attributes(
++            true,
++            Some("fast"),
++            "EGL_ANGLE_experimental_present_path_suffix",
++        );
++        assert!(!missing_enabled);
++        assert!(!missing.contains(&attrib(EGL_EXPERIMENTAL_PRESENT_PATH_ANGLE)));
++
++        let (attributes, fast_enabled) = angle_d3d11_display_attributes(
++            true,
++            Some("fast"),
++            &format!("before {ANGLE_EXPERIMENTAL_PRESENT_PATH_EXTENSION} after"),
++        );
++        assert!(fast_enabled);
++        assert_eq!(
++            attributes,
++            vec![
++                attrib(EGL_PLATFORM_ANGLE_TYPE_ANGLE),
++                attrib(EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE),
++                attrib(EGL_EXPERIMENTAL_PRESENT_PATH_ANGLE),
++                attrib(EGL_EXPERIMENTAL_PRESENT_PATH_FAST_ANGLE),
++                attrib(EGL_PLATFORM_ANGLE_DEBUG_LAYERS_ENABLED),
++                1,
++                khronos_egl::ATTRIB_NONE,
++            ]
++        );
++        assert_eq!(
++            attributes
++                .iter()
++                .filter(|&&value| value == khronos_egl::ATTRIB_NONE)
++                .count(),
++            1
++        );
++        assert_eq!(attributes.last(), Some(&khronos_egl::ATTRIB_NONE));
++    }
++}
+diff --git a/pristine/wgpu-hal-30.0.2/src/gles/mod.rs b/vendor/wgpu-hal-30.0.2/src/gles/mod.rs
+index 24e26c6..dc502f2 100644
+--- a/pristine/wgpu-hal-30.0.2/src/gles/mod.rs
++++ b/vendor/wgpu-hal-30.0.2/src/gles/mod.rs
+@@ -4 +4,3 @@
+-Designed to work on Linux and Android, with context provided by EGL.
++Designed to work on platforms with context provided by EGL or WGL, including
++Linux and Android via EGL, and Windows via WGL by default or ANGLE/EGL with
++`cfg(windows_angle)`.
+@@ -81,0 +84,4 @@ we don't bother with that combination.
++mod adapter;
++mod command;
++mod conv;
++mod device;
+@@ -83 +89 @@ we don't bother with that combination.
+-#[cfg(not(any(windows, webgl)))]
++#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
+@@ -84,0 +91,3 @@ mod egl;
++#[cfg(all(not(webgl), any(not(windows), windows_angle)))]
++pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
++
+@@ -87,4 +95,0 @@ mod emscripten;
+-#[cfg(webgl)]
+-mod web;
+-#[cfg(windows)]
+-mod wgl;
+@@ -92,4 +96,0 @@ mod wgl;
+-mod adapter;
+-mod command;
+-mod conv;
+-mod device;
+@@ -99,7 +99,0 @@ mod queue;
+-pub use fence::Fence;
+-
+-#[cfg(not(any(windows, webgl)))]
+-pub use self::egl::{AdapterContext, AdapterContextLock};
+-#[cfg(not(any(windows, webgl)))]
+-pub use self::egl::{Instance, Surface};
+-
+@@ -107 +101 @@ pub use self::egl::{Instance, Surface};
+-pub use self::web::AdapterContext;
++mod web;
+@@ -109 +103,6 @@ pub use self::web::AdapterContext;
+-pub use self::web::{Instance, Surface};
++pub use self::web::{AdapterContext, Instance, Surface};
++
++#[cfg(all(windows, not(webgl), not(windows_angle)))]
++mod wgl;
++#[cfg(all(windows, not(webgl), not(windows_angle)))]
++pub use self::wgl::{AdapterContext, AdapterContextLock, Instance, Surface};
+@@ -111,4 +110 @@ pub use self::web::{Instance, Surface};
+-#[cfg(windows)]
+-use self::wgl::AdapterContext;
+-#[cfg(windows)]
+-pub use self::wgl::{Instance, Surface};
++pub use fence::Fence;
+diff --git a/pristine/wgpu-hal-30.0.2/src/vulkan/descriptor.rs b/vendor/wgpu-hal-30.0.2/src/vulkan/descriptor.rs
+index 07df9b8..5961c3c 100644
+--- a/pristine/wgpu-hal-30.0.2/src/vulkan/descriptor.rs
++++ b/vendor/wgpu-hal-30.0.2/src/vulkan/descriptor.rs
+@@ -1,339 +1,339 @@
+-use alloc::vec::Vec;
+-use arrayvec::ArrayVec;
+-use ash::vk;
+-use hashbrown::{HashMap, HashSet};
+-
+-const POOL_MIN_SETS: u32 = 64;
+-const POOL_MAX_SETS: u32 = 512;
+-
+-/// The dynamic counts are tracked separately since dynamic textures/buffers
+-/// have distinct descriptor types compared to their non-dynamic counterparts.
+-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+-pub struct DescriptorCounts {
+-    pub sampler: u32,
+-    pub sampled_image: u32,
+-    pub storage_image: u32,
+-    pub uniform_buffer: u32,
+-    pub uniform_buffer_dynamic: u32,
+-    pub storage_buffer: u32,
+-    pub storage_buffer_dynamic: u32,
+-    pub acceleration_structure: u32,
+-}
+-
+-impl DescriptorCounts {
+-    fn total(&self) -> u32 {
+-        self.sampler
+-            + self.sampled_image
+-            + self.storage_image
+-            + self.uniform_buffer
+-            + self.uniform_buffer_dynamic
+-            + self.storage_buffer
+-            + self.storage_buffer_dynamic
+-            + self.acceleration_structure
+-    }
+-}
+-
+-#[derive(Debug)]
+-pub struct DescriptorSet {
+-    raw: vk::DescriptorSet,
+-    bucket_key: BucketKey,
+-    pool_index: usize,
+-}
+-
+-impl DescriptorSet {
+-    pub fn raw(&self) -> vk::DescriptorSet {
+-        self.raw
+-    }
+-}
+-
+-#[derive(Debug, PartialEq, Eq, Hash)]
+-struct BucketKey {
+-    counts: DescriptorCounts,
+-    update_after_bind: bool,
+-}
+-
+-struct Pool {
+-    raw: vk::DescriptorPool,
+-    capacity: u32,
+-    available: u32,
+-}
+-
+-/// Keeps track of all pools created with this bucket's [`BucketKey`].
+-#[derive(Default)]
+-struct Bucket {
+-    /// We keep track of all descriptor set layouts that might use this bucket.
+-    /// If the set becomes empty, the bucket is destroyed.
+-    layouts: HashSet<vk::DescriptorSetLayout>,
+-    pools: Vec<Pool>,
+-    available_sets: u32,
+-    allocated_sets: u32,
+-}
+-
+-impl Bucket {
+-    fn create_pool(
+-        &mut self,
+-        device: &ash::Device,
+-        key: &BucketKey,
+-        capacity_hint: u32,
+-    ) -> Result<(usize, &mut Pool), crate::DeviceError> {
+-        let index = self.pools.len();
+-        let pool = create_descriptor_pool(device, key, capacity_hint)?;
+-        self.available_sets += pool.capacity;
+-        self.pools.push(pool);
+-        Ok((index, self.pools.last_mut().unwrap()))
+-    }
+-}
+-
+-pub struct DescriptorAllocator {
+-    buckets: HashMap<BucketKey, Bucket>,
+-    max_update_after_bind_descriptors_in_all_pools: u32,
+-    update_after_bind_descriptors_in_all_pools: u32,
+-}
+-
+-impl super::BindGroupLayout {
+-    fn bucket_key(&self) -> BucketKey {
+-        let update_after_bind = self.contains_binding_arrays;
+-        let counts = self.desc_count.clone();
+-        BucketKey {
+-            counts,
+-            update_after_bind,
+-        }
+-    }
+-}
+-
+-impl DescriptorAllocator {
+-    pub fn new(max_update_after_bind_descriptors_in_all_pools: u32) -> Self {
+-        DescriptorAllocator {
+-            buckets: HashMap::default(),
+-            max_update_after_bind_descriptors_in_all_pools,
+-            update_after_bind_descriptors_in_all_pools: 0,
+-        }
+-    }
+-
+-    pub fn register_layout(
+-        &mut self,
+-        device: &ash::Device,
+-        layout: &super::BindGroupLayout,
+-    ) -> Result<(), crate::DeviceError> {
+-        let key = layout.bucket_key();
+-        let bucket = match self.buckets.entry(key) {
+-            hashbrown::hash_map::Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
+-            hashbrown::hash_map::Entry::Vacant(vacant_entry) => {
+-                let mut bucket = Bucket::default();
+-                // Create at least 1 pool upfront instead of doing this when
+-                // creating the first bind group.
+-                bucket.create_pool(device, vacant_entry.key(), POOL_MIN_SETS)?;
+-                vacant_entry.insert(bucket)
+-            }
+-        };
+-
+-        assert!(bucket.layouts.insert(layout.raw));
+-
+-        Ok(())
+-    }
+-
+-    pub fn unregister_layout(&mut self, device: &ash::Device, layout: &super::BindGroupLayout) {
+-        let key = layout.bucket_key();
+-        let bucket = self.buckets.get_mut(&key).unwrap();
+-
+-        assert!(bucket.layouts.remove(&layout.raw));
+-
+-        if bucket.layouts.is_empty() {
+-            // Remove the bucket and destroy any remaining pools.
+-            let bucket = self.buckets.remove(&key).unwrap();
+-            for pool in bucket.pools {
+-                assert_eq!(
+-                    pool.available, pool.capacity,
+-                    "pool is not empty, at least one DescriptorSet has not been freed"
+-                );
+-                unsafe { device.destroy_descriptor_pool(pool.raw, None) };
+-            }
+-        }
+-    }
+-
+-    pub unsafe fn alloc(
+-        &mut self,
+-        device: &ash::Device,
+-        layout: &super::BindGroupLayout,
+-    ) -> Result<DescriptorSet, crate::DeviceError> {
+-        let update_after_bind = layout.contains_binding_arrays;
+-        let total_descriptors = layout.desc_count.total();
+-
+-        if update_after_bind
+-            && self.max_update_after_bind_descriptors_in_all_pools
+-                - self.update_after_bind_descriptors_in_all_pools
+-                < total_descriptors
+-        {
+-            return Err(crate::DeviceError::OutOfMemory);
+-        }
+-
+-        let key = layout.bucket_key();
+-        let bucket = self.buckets.get_mut(&key).unwrap();
+-
+-        // Prefer smaller/older/fuller pools for new allocations to prevent
+-        // fragmentation and possibly fragmentation of hardware resources
+-        // (VK_ERROR_FRAGMENTATION)
+-        let pool = bucket
+-            .pools
+-            .iter_mut()
+-            .enumerate()
+-            .find(|(_, pool)| pool.available != 0);
+-
+-        let (pool_index, pool) = if let Some(pool) = pool {
+-            pool
+-        } else {
+-            let capacity_hint = bucket.allocated_sets;
+-            bucket.create_pool(device, &key, capacity_hint)?
+-        };
+-
+-        let vk_info = vk::DescriptorSetAllocateInfo::default()
+-            .descriptor_pool(pool.raw)
+-            .set_layouts(core::slice::from_ref(&layout.raw));
+-
+-        let raw = match unsafe { device.allocate_descriptor_sets(&vk_info) } {
+-            Ok(sets) => Ok(sets[0]),
+-            // We make sure not to exceed the size of the pool.
+-            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY) => unreachable!(),
+-            // We only allocate from a pool if the nr and type of descriptors
+-            // used by a layout is the same as those specified at pool
+-            // creation time.
+-            //
+-            // > Additionally, if all sets allocated from the pool since it was
+-            // created or most recently reset use the same number of
+-            // descriptors (of each type) and the requested allocation also
+-            // uses that same number of descriptors (of each type),
+-            // then fragmentation must not cause an allocation failure.
+-            //
+-            // from https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorPoolCreateInfo.html#_description
+-            Err(vk::Result::ERROR_FRAGMENTED_POOL) => unreachable!(),
+-            Err(err) => Err(super::map_host_device_oom_err(err)),
+-        }?;
+-
+-        pool.available -= 1;
+-        bucket.available_sets -= 1;
+-        bucket.allocated_sets += 1;
+-        if update_after_bind {
+-            self.update_after_bind_descriptors_in_all_pools += total_descriptors;
+-        }
+-
+-        Ok(DescriptorSet {
+-            raw,
+-            bucket_key: key,
+-            pool_index,
+-        })
+-    }
+-
+-    pub unsafe fn free(&mut self, device: &ash::Device, set: DescriptorSet) {
+-        let bucket = self.buckets.get_mut(&set.bucket_key).unwrap();
+-        let pool = bucket.pools.get_mut(set.pool_index).unwrap();
+-
+-        let result =
+-            unsafe { device.free_descriptor_sets(pool.raw, core::slice::from_ref(&set.raw())) };
+-        if let Err(err) = result {
+-            // vkFreeDescriptorSets is documented to return:
+-            // - VK_ERROR_UNKNOWN
+-            // - VK_ERROR_VALIDATION_FAILED (we shouldn't encounter this one)
+-            // wgpu-hal doesn't currently report errors in destroy functions.
+-            // Panic here for now. It might be ok to ignore the error but the
+-            // proper solution would probably be to lose the device.
+-            panic!("vkFreeDescriptorSets error: {err}, please report this error");
+-        }
+-
+-        pool.available += 1;
+-        bucket.available_sets += 1;
+-        bucket.allocated_sets -= 1;
+-        if set.bucket_key.update_after_bind {
+-            self.update_after_bind_descriptors_in_all_pools -= set.bucket_key.counts.total();
+-        }
+-
+-        // Do not immediately destroy empty pools since they might have
+-        // been recently created.
+-        // Destroy a pool only if it's empty and we have 1/4th its capacity
+-        // in other pools.
+-        // Note that this logic will never destroy the last pool.
+-        let pool = bucket.pools.last().unwrap();
+-        if pool.available == pool.capacity
+-            && bucket.available_sets - pool.capacity > pool.capacity / 4
+-        {
+-            let pool = bucket.pools.pop().unwrap();
+-            unsafe { device.destroy_descriptor_pool(pool.raw, None) };
+-            bucket.available_sets -= pool.capacity;
+-        }
+-    }
+-}
+-
+-impl Drop for DescriptorAllocator {
+-    fn drop(&mut self) {
+-        if !std::thread::panicking() {
+-            assert!(
+-                self.buckets.is_empty(),
+-                "buckets are not empty, at least one BGL has not been unregistered"
+-            )
+-        }
+-    }
+-}
+-
+-fn create_descriptor_pool(
+-    device: &ash::Device,
+-    key: &BucketKey,
+-    capacity_hint: u32,
+-) -> Result<Pool, crate::DeviceError> {
+-    let counts = &key.counts;
+-
+-    const NR_OF_DESCRIPTOR_TYPES: usize = 8;
+-
+-    use vk::DescriptorType as Dt;
+-    let counts: [_; NR_OF_DESCRIPTOR_TYPES] = [
+-        (Dt::SAMPLER, counts.sampler),
+-        (Dt::SAMPLED_IMAGE, counts.sampled_image),
+-        (Dt::STORAGE_IMAGE, counts.storage_image),
+-        (Dt::UNIFORM_BUFFER, counts.uniform_buffer),
+-        (Dt::UNIFORM_BUFFER_DYNAMIC, counts.uniform_buffer_dynamic),
+-        (Dt::STORAGE_BUFFER, counts.storage_buffer),
+-        (Dt::STORAGE_BUFFER_DYNAMIC, counts.storage_buffer_dynamic),
+-        (
+-            Dt::ACCELERATION_STRUCTURE_KHR,
+-            counts.acceleration_structure,
+-        ),
+-    ];
+-
+-    // bounded doubling growth strategy
+-    let mut capacity = capacity_hint
+-        .clamp(POOL_MIN_SETS, POOL_MAX_SETS)
+-        .next_power_of_two();
+-
+-    // Lower capacity to avoid overflowing `count * capacity` calculations
+-    // below. The resulting `capacity` might not be a power of 2 but that's
+-    // ok.
+-    for (_, count) in counts {
+-        capacity = (u32::MAX / count.max(1)).min(capacity);
+-    }
+-
+-    let pool_sizes = counts
+-        .into_iter()
+-        .filter(|&(_, count)| count != 0)
+-        .map(|(ty, count)| vk::DescriptorPoolSize {
+-            ty,
+-            descriptor_count: count * capacity,
+-        })
+-        .collect::<ArrayVec<_, NR_OF_DESCRIPTOR_TYPES>>();
+-
+-    let mut flags = vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET;
+-    if key.update_after_bind {
+-        flags |= vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND;
+-    };
+-
+-    let vk_info = vk::DescriptorPoolCreateInfo::default()
+-        .flags(flags)
+-        .max_sets(capacity)
+-        .pool_sizes(&pool_sizes);
+-
+-    let raw = unsafe { device.create_descriptor_pool(&vk_info, None) }
+-        .map_err(super::map_host_device_oom_and_fragmentation_err)?;
+-
+-    Ok(Pool {
+-        raw,
+-        capacity,
+-        available: capacity,
+-    })
+-}
++use alloc::vec::Vec;
++use arrayvec::ArrayVec;
++use ash::vk;
++use hashbrown::{HashMap, HashSet};
++
++const POOL_MIN_SETS: u32 = 64;
++const POOL_MAX_SETS: u32 = 512;
++
++/// The dynamic counts are tracked separately since dynamic textures/buffers
++/// have distinct descriptor types compared to their non-dynamic counterparts.
++#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
++pub struct DescriptorCounts {
++    pub sampler: u32,
++    pub sampled_image: u32,
++    pub storage_image: u32,
++    pub uniform_buffer: u32,
++    pub uniform_buffer_dynamic: u32,
++    pub storage_buffer: u32,
++    pub storage_buffer_dynamic: u32,
++    pub acceleration_structure: u32,
++}
++
++impl DescriptorCounts {
++    fn total(&self) -> u32 {
++        self.sampler
++            + self.sampled_image
++            + self.storage_image
++            + self.uniform_buffer
++            + self.uniform_buffer_dynamic
++            + self.storage_buffer
++            + self.storage_buffer_dynamic
++            + self.acceleration_structure
++    }
++}
++
++#[derive(Debug)]
++pub struct DescriptorSet {
++    raw: vk::DescriptorSet,
++    bucket_key: BucketKey,
++    pool_index: usize,
++}
++
++impl DescriptorSet {
++    pub fn raw(&self) -> vk::DescriptorSet {
++        self.raw
++    }
++}
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++struct BucketKey {
++    counts: DescriptorCounts,
++    update_after_bind: bool,
++}
++
++struct Pool {
++    raw: vk::DescriptorPool,
++    capacity: u32,
++    available: u32,
++}
++
++/// Keeps track of all pools created with this bucket's [`BucketKey`].
++#[derive(Default)]
++struct Bucket {
++    /// We keep track of all descriptor set layouts that might use this bucket.
++    /// If the set becomes empty, the bucket is destroyed.
++    layouts: HashSet<vk::DescriptorSetLayout>,
++    pools: Vec<Pool>,
++    available_sets: u32,
++    allocated_sets: u32,
++}
++
++impl Bucket {
++    fn create_pool(
++        &mut self,
++        device: &ash::Device,
++        key: &BucketKey,
++        capacity_hint: u32,
++    ) -> Result<(usize, &mut Pool), crate::DeviceError> {
++        let index = self.pools.len();
++        let pool = create_descriptor_pool(device, key, capacity_hint)?;
++        self.available_sets += pool.capacity;
++        self.pools.push(pool);
++        Ok((index, self.pools.last_mut().unwrap()))
++    }
++}
++
++pub struct DescriptorAllocator {
++    buckets: HashMap<BucketKey, Bucket>,
++    max_update_after_bind_descriptors_in_all_pools: u32,
++    update_after_bind_descriptors_in_all_pools: u32,
++}
++
++impl super::BindGroupLayout {
++    fn bucket_key(&self) -> BucketKey {
++        let update_after_bind = self.contains_binding_arrays;
++        let counts = self.desc_count.clone();
++        BucketKey {
++            counts,
++            update_after_bind,
++        }
++    }
++}
++
++impl DescriptorAllocator {
++    pub fn new(max_update_after_bind_descriptors_in_all_pools: u32) -> Self {
++        DescriptorAllocator {
++            buckets: HashMap::default(),
++            max_update_after_bind_descriptors_in_all_pools,
++            update_after_bind_descriptors_in_all_pools: 0,
++        }
++    }
++
++    pub fn register_layout(
++        &mut self,
++        device: &ash::Device,
++        layout: &super::BindGroupLayout,
++    ) -> Result<(), crate::DeviceError> {
++        let key = layout.bucket_key();
++        let bucket = match self.buckets.entry(key) {
++            hashbrown::hash_map::Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
++            hashbrown::hash_map::Entry::Vacant(vacant_entry) => {
++                let mut bucket = Bucket::default();
++                // Create at least 1 pool upfront instead of doing this when
++                // creating the first bind group.
++                bucket.create_pool(device, vacant_entry.key(), POOL_MIN_SETS)?;
++                vacant_entry.insert(bucket)
++            }
++        };
++
++        assert!(bucket.layouts.insert(layout.raw));
++
++        Ok(())
++    }
++
++    pub fn unregister_layout(&mut self, device: &ash::Device, layout: &super::BindGroupLayout) {
++        let key = layout.bucket_key();
++        let bucket = self.buckets.get_mut(&key).unwrap();
++
++        assert!(bucket.layouts.remove(&layout.raw));
++
++        if bucket.layouts.is_empty() {
++            // Remove the bucket and destroy any remaining pools.
++            let bucket = self.buckets.remove(&key).unwrap();
++            for pool in bucket.pools {
++                assert_eq!(
++                    pool.available, pool.capacity,
++                    "pool is not empty, at least one DescriptorSet has not been freed"
++                );
++                unsafe { device.destroy_descriptor_pool(pool.raw, None) };
++            }
++        }
++    }
++
++    pub unsafe fn alloc(
++        &mut self,
++        device: &ash::Device,
++        layout: &super::BindGroupLayout,
++    ) -> Result<DescriptorSet, crate::DeviceError> {
++        let update_after_bind = layout.contains_binding_arrays;
++        let total_descriptors = layout.desc_count.total();
++
++        if update_after_bind
++            && self.max_update_after_bind_descriptors_in_all_pools
++                - self.update_after_bind_descriptors_in_all_pools
++                < total_descriptors
++        {
++            return Err(crate::DeviceError::OutOfMemory);
++        }
++
++        let key = layout.bucket_key();
++        let bucket = self.buckets.get_mut(&key).unwrap();
++
++        // Prefer smaller/older/fuller pools for new allocations to prevent
++        // fragmentation and possibly fragmentation of hardware resources
++        // (VK_ERROR_FRAGMENTATION)
++        let pool = bucket
++            .pools
++            .iter_mut()
++            .enumerate()
++            .find(|(_, pool)| pool.available != 0);
++
++        let (pool_index, pool) = if let Some(pool) = pool {
++            pool
++        } else {
++            let capacity_hint = bucket.allocated_sets;
++            bucket.create_pool(device, &key, capacity_hint)?
++        };
++
++        let vk_info = vk::DescriptorSetAllocateInfo::default()
++            .descriptor_pool(pool.raw)
++            .set_layouts(core::slice::from_ref(&layout.raw));
++
++        let raw = match unsafe { device.allocate_descriptor_sets(&vk_info) } {
++            Ok(sets) => Ok(sets[0]),
++            // We make sure not to exceed the size of the pool.
++            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY) => unreachable!(),
++            // We only allocate from a pool if the nr and type of descriptors
++            // used by a layout is the same as those specified at pool
++            // creation time.
++            //
++            // > Additionally, if all sets allocated from the pool since it was
++            // created or most recently reset use the same number of
++            // descriptors (of each type) and the requested allocation also
++            // uses that same number of descriptors (of each type),
++            // then fragmentation must not cause an allocation failure.
++            //
++            // from https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorPoolCreateInfo.html#_description
++            Err(vk::Result::ERROR_FRAGMENTED_POOL) => unreachable!(),
++            Err(err) => Err(super::map_host_device_oom_err(err)),
++        }?;
++
++        pool.available -= 1;
++        bucket.available_sets -= 1;
++        bucket.allocated_sets += 1;
++        if update_after_bind {
++            self.update_after_bind_descriptors_in_all_pools += total_descriptors;
++        }
++
++        Ok(DescriptorSet {
++            raw,
++            bucket_key: key,
++            pool_index,
++        })
++    }
++
++    pub unsafe fn free(&mut self, device: &ash::Device, set: DescriptorSet) {
++        let bucket = self.buckets.get_mut(&set.bucket_key).unwrap();
++        let pool = bucket.pools.get_mut(set.pool_index).unwrap();
++
++        let result =
++            unsafe { device.free_descriptor_sets(pool.raw, core::slice::from_ref(&set.raw())) };
++        if let Err(err) = result {
++            // vkFreeDescriptorSets is documented to return:
++            // - VK_ERROR_UNKNOWN
++            // - VK_ERROR_VALIDATION_FAILED (we shouldn't encounter this one)
++            // wgpu-hal doesn't currently report errors in destroy functions.
++            // Panic here for now. It might be ok to ignore the error but the
++            // proper solution would probably be to lose the device.
++            panic!("vkFreeDescriptorSets error: {err}, please report this error");
++        }
++
++        pool.available += 1;
++        bucket.available_sets += 1;
++        bucket.allocated_sets -= 1;
++        if set.bucket_key.update_after_bind {
++            self.update_after_bind_descriptors_in_all_pools -= set.bucket_key.counts.total();
++        }
++
++        // Do not immediately destroy empty pools since they might have
++        // been recently created.
++        // Destroy a pool only if it's empty and we have 1/4th its capacity
++        // in other pools.
++        // Note that this logic will never destroy the last pool.
++        let pool = bucket.pools.last().unwrap();
++        if pool.available == pool.capacity
++            && bucket.available_sets - pool.capacity > pool.capacity / 4
++        {
++            let pool = bucket.pools.pop().unwrap();
++            unsafe { device.destroy_descriptor_pool(pool.raw, None) };
++            bucket.available_sets -= pool.capacity;
++        }
++    }
++}
++
++impl Drop for DescriptorAllocator {
++    fn drop(&mut self) {
++        if !std::thread::panicking() {
++            assert!(
++                self.buckets.is_empty(),
++                "buckets are not empty, at least one BGL has not been unregistered"
++            )
++        }
++    }
++}
++
++fn create_descriptor_pool(
++    device: &ash::Device,
++    key: &BucketKey,
++    capacity_hint: u32,
++) -> Result<Pool, crate::DeviceError> {
++    let counts = &key.counts;
++
++    const NR_OF_DESCRIPTOR_TYPES: usize = 8;
++
++    use vk::DescriptorType as Dt;
++    let counts: [_; NR_OF_DESCRIPTOR_TYPES] = [
++        (Dt::SAMPLER, counts.sampler),
++        (Dt::SAMPLED_IMAGE, counts.sampled_image),
++        (Dt::STORAGE_IMAGE, counts.storage_image),
++        (Dt::UNIFORM_BUFFER, counts.uniform_buffer),
++        (Dt::UNIFORM_BUFFER_DYNAMIC, counts.uniform_buffer_dynamic),
++        (Dt::STORAGE_BUFFER, counts.storage_buffer),
++        (Dt::STORAGE_BUFFER_DYNAMIC, counts.storage_buffer_dynamic),
++        (
++            Dt::ACCELERATION_STRUCTURE_KHR,
++            counts.acceleration_structure,
++        ),
++    ];
++
++    // bounded doubling growth strategy
++    let mut capacity = capacity_hint
++        .clamp(POOL_MIN_SETS, POOL_MAX_SETS)
++        .next_power_of_two();
++
++    // Lower capacity to avoid overflowing `count * capacity` calculations
++    // below. The resulting `capacity` might not be a power of 2 but that's
++    // ok.
++    for (_, count) in counts {
++        capacity = (u32::MAX / count.max(1)).min(capacity);
++    }
++
++    let pool_sizes = counts
++        .into_iter()
++        .filter(|&(_, count)| count != 0)
++        .map(|(ty, count)| vk::DescriptorPoolSize {
++            ty,
++            descriptor_count: count * capacity,
++        })
++        .collect::<ArrayVec<_, NR_OF_DESCRIPTOR_TYPES>>();
++
++    let mut flags = vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET;
++    if key.update_after_bind {
++        flags |= vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND;
++    };
++
++    let vk_info = vk::DescriptorPoolCreateInfo::default()
++        .flags(flags)
++        .max_sets(capacity)
++        .pool_sizes(&pool_sizes);
++
++    let raw = unsafe { device.create_descriptor_pool(&vk_info, None) }
++        .map_err(super::map_host_device_oom_and_fragmentation_err)?;
++
++    Ok(Pool {
++        raw,
++        capacity,
++        available: capacity,
++    })
++}

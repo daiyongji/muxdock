@@ -1,0 +1,56 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+/crates/muxdock-web-core/web/pkg/
+
+# IDE
+/.vscode/
+/.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts (legacy CMake — guard against accidental rebuild)
+/build*/
+/cmake-build-*/
+
+# Temporary
+*.swp
+*~
+
+# Temporary per-target packager configs written by build_release_mac.sh; an
+# untracked copy would stamp the release binary as -dirty.
+/Packager.macos.*.toml
+
+# Local config (carried over from C++ era — still apply)
+.env
+.env.local
+*.local.toml
+
+# Per-contributor dev helpers (carried over — vcvars paths etc.)
+*_dev.bat
+*.log
+
+# Claude Code local tooling (per-user, not project state)
+/.agents/
+/.claude/
+/skills-lock.json
+
+# Brainstorming visual companion
+.superpowers/
+
+# Local git worktrees
+/.worktrees/
+
+# N16 drop/paste staging dir — uploaded/staged attachments are transient
+.doyen/
+.muxdock/
+
+# Local scratch / GUI-driver experiments (not project artifacts)
+/clawd_test.txt
+/gen_clawd_test.py
+/drive_doyen.py
+/doyen_clawd_render.png
