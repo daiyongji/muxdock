@@ -57,6 +57,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }},cargo-zigbuild
@@ -66,7 +67,20 @@ jobs:
         run: |
           MUXDOCK_UPDATE_PUBKEY="$(tr -d '\r\n' < packaging/updater/public-key.txt)"
           export MUXDOCK_UPDATE_PUBKEY
-          ./build_release_mac.sh --unsigned --detached-updater-signing
+          bash ./build_release_mac.sh --unsigned --detached-updater-signing
+      # build.rs stamps the commit, with -dirty if the checkout changed.
+      - name: Check the commit stamp
+        run: |
+          commit="$(git rev-parse --short HEAD)"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            binary="target/packager/$target/MuxDock.app/Contents/MacOS/muxdock"
+            LC_ALL=C grep -qF "$commit" "$binary" || { echo "::error::$binary lacks commit $commit"; exit 1; }
+            if LC_ALL=C grep -qF "$commit-dirty" "$binary"; then
+              echo "::error::$binary was built from a dirty checkout"
+              git status --porcelain
+              exit 1
+            fi
+          done
       - name: Collect the packages
         run: |
           version="$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Packager.toml)"
@@ -135,9 +149,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo packager failed with exit $LASTEXITCODE" }
           cargo xtask verify-windows-msi
           if ($LASTEXITCODE -ne 0) { throw "verify-windows-msi failed with exit $LASTEXITCODE" }
-          $exe = [IO.File]::ReadAllBytes("target/release/muxdock.exe")
-          if (-not [Text.Encoding]::ASCII.GetString($exe).Contains($env:MUXDOCK_UPDATE_PUBKEY)) {
+          $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/muxdock.exe"))
+          if (-not $exe.Contains($env:MUXDOCK_UPDATE_PUBKEY)) {
             throw "muxdock.exe does not embed the updater public key"
+          }
+          # build.rs stamps the commit, with -dirty if the checkout changed.
+          $commit = (git rev-parse --short HEAD).Trim()
+          if (-not $exe.Contains($commit) -or $exe.Contains("$commit-dirty")) {
+            git status --porcelain
+            throw "muxdock.exe does not carry the clean commit stamp $commit"
           }
       # The portable build has updates turned off; the script clears the
       # updater settings for its own build.

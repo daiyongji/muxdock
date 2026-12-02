@@ -54,3 +54,6 @@ Thumbs.db
 /gen_clawd_test.py
 /drive_doyen.py
 /doyen_clawd_render.png
+
+# Zig caches from cargo-zigbuild (the release workflow puts them in the checkout).
+.zig-cache/
