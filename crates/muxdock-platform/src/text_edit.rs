@@ -63,6 +63,8 @@ pub fn show_text_edit_context_menu(
     imp::show(state, labels)
 }
 
+// Only the Windows menu reports command ids.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn command_from_id(id: i32) -> Option<TextEditCommand> {
     match id {
         1 => Some(TextEditCommand::Undo),

@@ -625,14 +625,12 @@ mod tests {
         }
 
         fn part_files(bin: &Path) -> Vec<std::path::PathBuf> {
-            std::fs::read_dir(bin)
-                .map(|dir| {
-                    dir.flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
-                        .collect()
-                })
-                .unwrap_or_default()
+            std::fs::read_dir(bin).map_or_default(|dir| {
+                dir.flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+                    .collect()
+            })
         }
 
         #[test]

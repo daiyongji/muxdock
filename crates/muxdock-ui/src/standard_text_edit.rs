@@ -1440,6 +1440,10 @@ mod tests {
 
     #[test]
     fn undo_and_redo_shortcuts_use_physical_latin_keys() {
+        // Ctrl is not the command key on macOS, where the aliases are off.
+        if !windows_text_edit_shortcuts() {
+            return;
+        }
         let ctrl_z = synthetic_character_event('z', key::Code::KeyZ);
         assert_eq!(
             standard_shortcut_for(&ctrl_z, true),
@@ -1470,6 +1474,9 @@ mod tests {
 
     #[test]
     fn windows_clipboard_aliases_are_supported() {
+        if !windows_text_edit_shortcuts() {
+            return;
+        }
         let ctrl_insert = key_event(
             keyboard::Key::Named(key::Named::Insert),
             key::Code::Insert,

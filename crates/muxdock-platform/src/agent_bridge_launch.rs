@@ -434,7 +434,10 @@ mod tests {
             command.env.get(ATTACH_TOKEN_ENV),
             Some(&"secret-token".to_owned())
         );
-        assert!(command.args.iter().any(|arg| arg.contains("\\\\")));
+        // Backslashes in a Windows path must be escaped inside the TOML value.
+        if exe.to_string_lossy().contains('\\') {
+            assert!(command.args.iter().any(|arg| arg.contains("\\\\")));
+        }
         let env_vars = command
             .args
             .windows(2)

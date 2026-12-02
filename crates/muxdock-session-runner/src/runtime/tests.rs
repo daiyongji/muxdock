@@ -160,6 +160,17 @@ impl Drop for Cleanup {
     }
 }
 
+/// A temporary directory whose path has no symlink, which Host state refuses:
+/// macOS's TMPDIR is under the `/var` link. Windows keeps the plain path,
+/// because `canonicalize` adds a `\\?\` prefix there.
+fn real_tempdir() -> io::Result<tempfile::TempDir> {
+    if cfg!(unix) {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    } else {
+        tempfile::tempdir()
+    }
+}
+
 fn config(path: &Path) -> io::Result<RunnerConfig> {
     Ok(RunnerConfig {
         session_id: "session".into(),
@@ -228,7 +239,7 @@ fn wait_output(runtime: &Runtime, needle: &str) -> io::Result<()> {
 #[test]
 #[allow(clippy::too_many_lines)] // One lifecycle preserves and compares the same real PTY.
 fn real_pty_survives_controller_disconnect() -> TestResult {
-    let directory = tempfile::tempdir()?;
+    let directory = real_tempdir()?;
     let mut config = config(directory.path())?;
     config.native_tool = Some(crate::protocol::NativeTool::Codex);
     config.native_session_id = Some("01234567-89ab-cdef-0123-456789abcdef".into());
@@ -365,7 +376,7 @@ fn real_pty_survives_controller_disconnect() -> TestResult {
 
 #[test]
 fn authenticated_ipc_rejects_wrong_secret_and_reconnects() -> TestResult {
-    let directory = tempfile::tempdir()?;
+    let directory = real_tempdir()?;
     let listener = LocalListener::bind(&directory.path().join("ipc.sock"))?;
     let endpoint = listener.endpoint();
     let config = config(directory.path())?;

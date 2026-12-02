@@ -34,7 +34,13 @@ impl Fixture {
     }
 
     fn start_with_barrier(paused: bool) -> Result<(Self, HostService), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
+        // Under macOS's long per-user TMPDIR, state/runs/<run>/runner.sock
+        // passes the 104-byte Unix socket path limit.
+        let directory = if cfg!(unix) {
+            tempfile::tempdir_in("/tmp")?
+        } else {
+            tempfile::tempdir()?
+        };
         let root = directory.path().canonicalize()?;
         let state = root.join("state");
         let project = root.join("project");

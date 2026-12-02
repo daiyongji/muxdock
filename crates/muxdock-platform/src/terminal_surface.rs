@@ -15,6 +15,8 @@ use muxdock_render::{AtlasRect, AtlasUpdates, GlyphAtlas, Quad, Uniforms};
 use raw_window_handle::RawWindowHandle;
 
 const PROBE_ENV: &str = "MUXDOCK_NATIVE_PANE_PROBE";
+// The worker side of the native surface exists only in `windows_impl`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const PROBE_CONTENT_ENV: &str = "MUXDOCK_NATIVE_PANE_PROBE_CONTENT";
 const NATIVE_TERMINAL_ENV: &str = "MUXDOCK_NATIVE_TERMINAL";
 #[cfg(any(windows, test))]
@@ -28,6 +30,7 @@ enum TerminalSurfaceContent {
 }
 
 impl TerminalSurfaceContent {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn parse(value: Option<&OsStr>) -> Result<Self, String> {
         match value {
             None => Ok(Self::Diagnostic),
@@ -87,6 +90,7 @@ struct NativeProbeFailureInjection {
 
 #[cfg(any(windows, test))]
 impl NativeProbeFailureInjection {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn from_environment() -> Result<Self, String> {
         let Some(value) = std::env::var_os(PROBE_FAILPOINT_ENV) else {
             return Ok(Self::default());
@@ -280,6 +284,7 @@ struct OwnedTerminalAtlas {
     width: u32,
     height: u32,
     bytes_per_row: u32,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pixels: Arc<[u8]>,
     // Only the Windows renderer consumes this metadata outside shared tests.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -350,6 +355,7 @@ impl OwnedTerminalAtlas {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct OwnedTerminalFrame {
     sequence: u64,
     permit_generation: u64,
@@ -423,6 +429,7 @@ struct AppliedState {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 enum WorkerOutcome {
     #[default]
     Starting,
@@ -500,6 +507,7 @@ impl SignalState {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct WorkerRequest {
     control: RequestedState,
     frame: Option<Arc<OwnedTerminalFrame>>,
@@ -1013,6 +1021,7 @@ impl ProbeSignal {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn wait_for_request(&self) -> WorkerRequest {
         let mut state = self
             .state
@@ -1036,6 +1045,7 @@ impl ProbeSignal {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn is_current(&self, revision: u64) -> bool {
         let state = self
             .state
@@ -1044,6 +1054,7 @@ impl ProbeSignal {
         !state.requested.shutdown && state.requested.revision == revision
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn is_current_permit(&self, control_revision: u64, permit_generation: u64) -> bool {
         let state = self
             .state
@@ -1055,6 +1066,7 @@ impl ProbeSignal {
             && state.permit_generation == permit_generation
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn acknowledge_if_current(&self, revision: u64, visibility: AppliedVisibility) -> bool {
         let acknowledged = {
             let mut state = self
@@ -1080,6 +1092,7 @@ impl ProbeSignal {
         acknowledged
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn acknowledge_presented_frame_if_current_permit(
         &self,
         control_revision: u64,
@@ -1122,6 +1135,7 @@ impl ProbeSignal {
     /// and must remain pending. Unlike an explicit hide, the logical request
     /// remains visible; when no newer frame exists, `visible_retry` forces the
     /// next same-geometry show to advance control.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn acknowledge_clipped_hidden_if_current(
         &self,
         control_revision: u64,
@@ -1168,6 +1182,7 @@ impl ProbeSignal {
         acknowledged
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn set_worker_outcome(&self, outcome: WorkerOutcome) {
         {
             let mut state = self
@@ -1195,6 +1210,7 @@ struct ProbeControl {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 enum WorkerCompletion {
     NoSurfaceAfterInitFailure(String),
     SurfaceTornDown {
@@ -1206,6 +1222,7 @@ enum WorkerCompletion {
     },
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl WorkerCompletion {
     fn status(&self) -> TerminalSurfaceProbeStatus {
         match self {
