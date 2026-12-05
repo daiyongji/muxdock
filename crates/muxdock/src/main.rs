@@ -46,7 +46,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use iced::keyboard;
-use iced::widget::{button, column, container, mouse_area, row, text, text_input};
+use iced::widget::{column, container, mouse_area, row, text};
 use iced::{
     Color, Element, Event, Length, Padding, Size, Subscription, Task, Theme, event, window,
 };
@@ -63,11 +63,9 @@ use muxdock_core::project_view::{AgentTool, Project, ProjectConfig, SessionEntry
 use muxdock_core::provider::{BalanceInfo, ProviderPool};
 use muxdock_core::scheduled_input::{ScheduledInput, ScheduledInputState};
 use muxdock_core::session::SessionStore;
-use muxdock_core::session_catalog::SessionCatalogEntry;
 use muxdock_core::update::{DownloadProgress, UpdateChannel, UpdateInfo, UpdateState};
 use muxdock_platform::FileMruStore;
 use muxdock_platform::FileScheduledInputStore;
-use muxdock_platform::FileSessionCatalogStore;
 use muxdock_platform::FileSessionStore;
 use muxdock_platform::pty::PtySize;
 use muxdock_platform::{
@@ -105,20 +103,6 @@ mod isolated_gui_cli;
 mod isolated_gui_event_trace;
 mod key_handler;
 mod live_share;
-mod manager_browser;
-mod manager_browser_app;
-mod manager_browser_keyboard;
-mod manager_collect_cli;
-#[cfg(test)]
-mod manager_dispatch_tests;
-mod manager_interactive_app;
-pub mod manager_native;
-mod manager_read_cli;
-mod manager_read_mcp;
-mod manager_session_probe;
-mod manager_setup_app;
-mod manager_setup_keyboard;
-mod manager_setup_model;
 mod pane_ctrl;
 mod prompt_history;
 mod provider_ctrl;
@@ -129,12 +113,14 @@ mod scheduled_input_projects;
 mod scheduled_input_runtime;
 mod session;
 mod session_cache;
-mod session_relay;
+mod session_connect;
 mod shared_project;
 mod shared_project_connection;
 mod shared_project_upload;
 mod terminal_handler;
 mod ui_config;
+mod ui_test;
+mod ui_test_app;
 mod upload_state;
 mod workbench_io;
 
@@ -240,13 +226,13 @@ fn debug_enabled() -> bool {
     std::env::var_os("MUXDOCK_DEBUG").is_some() || std::env::var_os("DOYEN_DEBUG").is_some()
 }
 
-fn session_catalog_record_key(entry: &SessionCatalogEntry) -> String {
-    format!("{}\u{1f}{}", entry.session_id, entry.run_id)
-}
-
 /// Select the process-wide Rustls provider before any library creates a TLS
 /// client. The unified application graph enables AWS-LC through reqwest 0.13
 /// and ring through the updater's reqwest 0.12, so Rustls cannot infer one.
+///
+/// AWS-LC with `prefer-post-quantum` offers hybrid X25519MLKEM768 first, so
+/// Live Share and shared-project WSS negotiate it without a HelloRetryRequest
+/// (ADR-0270).
 fn install_tls_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
@@ -1563,49 +1549,35 @@ fn main() -> iced::Result {
     // work. Installation must precede even the first default app-path query.
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match isolated_gui_cli::parse(&args) {
-        Ok(Some(config)) => match config.install() {
-            Ok(root) => eprintln!("[isolated-gui] app data root: {}", root.display()),
-            Err(error) => {
-                eprintln!("[isolated-gui] {error}");
-                std::process::exit(2);
+        Ok(Some(config)) => {
+            // The UI test token arrives on stdin (ADR-0268): an environment
+            // variable would reach every terminal this instance starts.
+            let ui_test_token = if config.ui_test() {
+                match ui_test::read_token(std::io::stdin().lock()) {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        eprintln!("[ui-test] {error}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
+            match config.install() {
+                Ok(root) => {
+                    eprintln!("[isolated-gui] app data root: {}", root.display());
+                    if let Some(token) = ui_test_token {
+                        ui_test::enable(token, root);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[isolated-gui] {error}");
+                    std::process::exit(2);
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("[isolated-gui] {error}");
-            std::process::exit(2);
-        }
-        Ok(None) => {}
-    }
-
-    // Explicit collection is a one-poll host operation with no native runtime.
-    // Reject mixed modes before any MCP, configuration or GUI initialization.
-    match manager_collect_cli::parse(&args) {
-        Ok(Some(config)) => std::process::exit(config.run()),
-        Err(error) => {
-            eprintln!("[manager-collection] {error}");
-            std::process::exit(2);
-        }
-        Ok(None) => {}
-    }
-
-    // Manager MCP scope still precedes all other headless modes, configuration,
-    // migration, GPU setup and session restoration.
-    match manager_read_cli::parse(&args) {
-        Ok(Some(config)) => match config.open() {
-            Ok(scope) => {
-                let code = scope.planning.as_ref().map_or_else(
-                    || manager_read_mcp::run(&scope.reader),
-                    |planning| manager_read_mcp::run_planning(&scope.reader, planning),
-                );
-                std::process::exit(code);
-            }
-            Err(error) => {
-                eprintln!("[manager-mcp] {error}");
-                std::process::exit(2);
-            }
-        },
-        Err(error) => {
-            eprintln!("[manager-mcp] {error}");
             std::process::exit(2);
         }
         Ok(None) => {}
@@ -1643,11 +1615,6 @@ fn main() -> iced::Result {
                 std::process::exit(2);
             }
         }
-    }
-
-    // Explicit, isolated PTY probe: no GUI configuration or existing sessions.
-    if std::env::args().any(|a| a == manager_session_probe::PROBE_ARG) {
-        std::process::exit(manager_session_probe::run());
     }
 
     // Headless computer-use MCP server mode (`muxdock --computer-use-mcp`): the
@@ -1690,18 +1657,6 @@ use session::{
     PendingClose, TerminalRuntime, TerminalSession, spawn_reader_thread, spawn_with_command,
 };
 
-struct NativeCommandInputDisabled;
-impl Write for NativeCommandInputDisabled {
-    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other(
-            "this MuxDock task session has no interactive stdin",
-        ))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 struct ShutdownState {
     groups: Vec<ShutdownGroup>,
     tick_count: u32,
@@ -2209,24 +2164,6 @@ fn native_overlay_probe_owner(
     active_owner.filter(|owner| intent.covers_window(*owner))
 }
 
-/// A short, translatable sentence for a rejected Session Catalog edit.
-fn catalog_entry_error_text(
-    error: &muxdock_core::session_catalog::CatalogEntryError,
-) -> &'static str {
-    use muxdock_core::session_catalog::CatalogEntryError;
-    match error {
-        CatalogEntryError::InvalidField("role") => "Role contains a character that is not allowed",
-        CatalogEntryError::InvalidField("purpose") => {
-            "Purpose contains a character that is not allowed"
-        }
-        CatalogEntryError::FieldTooLong { field: "role", .. } => "Role is too long",
-        CatalogEntryError::FieldTooLong {
-            field: "purpose", ..
-        } => "Purpose is too long",
-        _ => "Session identity is no longer available",
-    }
-}
-
 fn native_overlay_terminal_event_writes_pty(event: &muxdock_ui::TerminalEvent) -> bool {
     matches!(
         event,
@@ -2561,6 +2498,13 @@ enum CodexThreadGesture {
 impl CodexInputTracker {
     /// Feed PTY input; returns the last thread-changing command it submitted.
     fn observe_bytes(&mut self, bytes: &[u8]) -> Option<CodexThreadGesture> {
+        // In DEC mode 9001 MuxDock's own Enter (scheduled input, Session
+        // Connect, `press_agent_enter`) is a `VK_RETURN` key record sent as
+        // its own write. Inside a longer write the same record is a pasted
+        // newline, which Codex keeps in the composer.
+        if !self.in_bracketed_paste && is_lone_win32_enter(bytes) {
+            return self.submit_line();
+        }
         let mut gesture = None;
         let mut i = 0;
         while i < bytes.len() {
@@ -2585,12 +2529,9 @@ impl CodexInputTracker {
                 continue;
             }
             if !self.in_bracketed_paste && (byte == b'\r' || byte == b'\n') {
-                if is_codex_new_chat_command(&self.line) {
-                    gesture = Some(CodexThreadGesture::NewChat);
-                } else if is_codex_resume_command(&self.line) {
-                    gesture = Some(CodexThreadGesture::Resume);
+                if let Some(submitted) = self.submit_line() {
+                    gesture = Some(submitted);
                 }
-                self.line.clear();
                 i += 1;
                 continue;
             }
@@ -2623,6 +2564,19 @@ impl CodexInputTracker {
             }
             i += 1;
         }
+        gesture
+    }
+
+    /// Submit the composer line: the command it held, if any, then clear it.
+    fn submit_line(&mut self) -> Option<CodexThreadGesture> {
+        let gesture = if is_codex_new_chat_command(&self.line) {
+            Some(CodexThreadGesture::NewChat)
+        } else if is_codex_resume_command(&self.line) {
+            Some(CodexThreadGesture::Resume)
+        } else {
+            None
+        };
+        self.line.clear();
         gesture
     }
 
@@ -2683,9 +2637,44 @@ fn is_codex_resume_command(line: &str) -> bool {
     })
 }
 
+/// True when `bytes` holds one Enter press and nothing else, as DEC 9001
+/// Win32 input records: a `VK_RETURN` key-down, optionally its key-up.
+fn is_lone_win32_enter(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut pressed = false;
+    while i < bytes.len() {
+        let Some(record) = parse_win32_key_record(bytes, i) else {
+            return false;
+        };
+        if record.virtual_key != 13 || (record.key_down && pressed) {
+            return false;
+        }
+        pressed |= record.key_down;
+        i = record.next;
+    }
+    pressed
+}
+
+/// The fields of one DEC 9001 Win32 input record that input tracking reads.
+struct Win32KeyRecord {
+    /// The byte after the record.
+    next: usize,
+    virtual_key: u16,
+    unicode: u32,
+    key_down: bool,
+}
+
 /// Parse one DEC 9001 Win32 input record (`CSI Vk;Scan;Unicode;Down;State;Repeat_`).
 /// Returns the byte after the record plus its key-down Unicode character.
 fn parse_win32_input_record(bytes: &[u8], start: usize) -> Option<(usize, Option<char>)> {
+    let record = parse_win32_key_record(bytes, start)?;
+    let ch = (record.key_down && record.unicode != 0)
+        .then(|| char::from_u32(record.unicode))
+        .flatten();
+    Some((record.next, ch))
+}
+
+fn parse_win32_key_record(bytes: &[u8], start: usize) -> Option<Win32KeyRecord> {
     if !bytes.get(start..)?.starts_with(b"\x1b[") {
         return None;
     }
@@ -2697,7 +2686,7 @@ fn parse_win32_input_record(bytes: &[u8], start: usize) -> Option<(usize, Option
             .position(|&byte| byte == b'_')?;
     let body = std::str::from_utf8(bytes.get(body_start..body_end)?).ok()?;
     let mut fields = body.split(';');
-    let _virtual_key = fields.next()?.parse::<u16>().ok()?;
+    let virtual_key = fields.next()?.parse::<u16>().ok()?;
     let _scan_code = fields.next()?.parse::<u16>().ok()?;
     let unicode = fields.next()?.parse::<u32>().ok()?;
     let key_down = fields.next()?.parse::<u8>().ok()?;
@@ -2706,10 +2695,12 @@ fn parse_win32_input_record(bytes: &[u8], start: usize) -> Option<(usize, Option
     if fields.next().is_some() {
         return None;
     }
-    let ch = (key_down == 1 && unicode != 0)
-        .then(|| char::from_u32(unicode))
-        .flatten();
-    Some((body_end + 1, ch))
+    Some(Win32KeyRecord {
+        next: body_end + 1,
+        virtual_key,
+        unicode,
+        key_down: key_down == 1,
+    })
 }
 
 fn skip_escape_sequence(bytes: &[u8], start: usize) -> usize {
@@ -3763,21 +3754,6 @@ struct SessionActionsState {
     request_id: u64,
 }
 
-/// Small target picker for the first local session relay slice.
-struct SessionRelayDialogState {
-    window: window::Id,
-    source_session_idx: usize,
-}
-
-/// Editor for one published Session Catalog record.
-struct SessionCatalogEditState {
-    window: window::Id,
-    session_idx: usize,
-    role: String,
-    purpose: String,
-    error: Option<String>,
-}
-
 /// Transient editor state for the one-shot scheduled-input dialog.
 struct ScheduledInputDialogState {
     window: window::Id,
@@ -3822,14 +3798,6 @@ struct MigrationTransferState {
 
 struct MuxDockApp {
     sessions: Vec<Option<TerminalSession>>,
-    /// Local Orchestrator bridge; only the GUI thread may create these sessions.
-    session_host: Option<muxdock_platform::manager_session_host::SessionHost>,
-    session_host_requests: Option<SessionHostReceiver>,
-    orchestrator_sessions: HashMap<String, usize>,
-    orchestrator_commands:
-        HashMap<String, muxdock_platform::manager_native_command::NativeCommandRuntime>,
-    orchestrator_web: Option<Arc<muxdock_orchestrator_web::server::EmbeddedHost>>,
-    orchestrator_web_starting: bool,
     /// Sessions whose UI slot has been removed, but whose child PTY is
     /// still being given a chance to exit gracefully (so Claude Code
     /// and similar agents can flush state files like `.claude.json`).
@@ -3942,20 +3910,18 @@ struct MuxDockApp {
     session_actions: Option<SessionActionsState>,
     /// Monotonic counter for session-actions prompt-history requests.
     session_actions_seq: u64,
-    /// Target picker for the visible session relay.
-    session_relay_dialog: Option<SessionRelayDialogState>,
-    /// Sessions the user explicitly publishes to the local Session Catalog.
-    session_catalog_published: std::collections::HashSet<usize>,
-    /// Persisted records keyed by exact session/run identity.
-    session_catalog_entries: HashMap<String, SessionCatalogEntry>,
-    session_catalog_store: FileSessionCatalogStore,
-    session_catalog_edit: Option<SessionCatalogEditState>,
     /// Durable one-shot Agent input schedules.
     scheduled_inputs: Vec<ScheduledInput>,
     scheduled_input_store: FileScheduledInputStore,
     scheduled_input_dialog: Option<ScheduledInputDialogState>,
     scheduled_input_list_window: Option<window::Id>,
+    /// Session Connect connections, queues and transcript cursors (ADR-0267).
+    session_connect: session_connect::SessionConnectRuntime,
+    /// The open Session Connect dialog, if any.
+    session_connect_dialog: Option<session_connect::SessionConnectDialogState>,
     scheduled_input_project_error: Option<String>,
+    /// Enters for scheduled text typed this tick, pressed as their own writes.
+    delayed_agent_enters: Vec<scheduled_input_runtime::DelayedEnter>,
     scheduled_input_seq: u64,
     /// Locally hidden Agent Dock common-prompt keys.
     hidden_common_prompts: muxdock_platform::FileHiddenCommonPrompts,
@@ -4315,10 +4281,6 @@ pub(crate) struct WindowState {
     /// collapsed. Replaces the panel-as-dock-tab model. The dock tree holds
     /// terminals only.
     pub active_side_panel: Option<SideViewKind>,
-    manager_browser: manager_browser::BrowserModel,
-    manager_keyboard: manager_browser_keyboard::KeyboardFocus,
-    manager_setup: manager_setup_model::SetupModel,
-    manager_setup_focus_sequence: u64,
     /// Auto or user-dragged logical width of the single left sidebar.
     pub side_panel_sizing: SidePanelSizing,
 }
@@ -4359,10 +4321,6 @@ impl WindowState {
             file_hover: false,
             role: WindowRole::Main,
             active_side_panel: Some(SideViewKind::AgentDock),
-            manager_browser: manager_browser::BrowserModel::default(),
-            manager_keyboard: manager_browser_keyboard::KeyboardFocus::default(),
-            manager_setup: manager_setup_model::SetupModel::default(),
-            manager_setup_focus_sequence: 0,
             side_panel_sizing: SidePanelSizing::Auto,
         }
     }
@@ -4523,9 +4481,6 @@ enum CodexCapacityRetryPhase {
 enum Message {
     Noop,
     SharedProject(shared_project::Action),
-    /// Poll requests from the local Orchestrator web host.
-    SessionHostPoll,
-    SessionHostCall(muxdock_platform::manager_session_host::SessionHostCall),
     /// Coalesced terminal visual and/or semantic work arrived.
     Repaint(redraw_signal::RedrawReason),
     /// Submit a previously staged automatic Codex capacity retry.
@@ -4685,43 +4640,6 @@ enum Message {
         window_id: window::Id,
         kind: SideViewKind,
     },
-    ManagerBrowserAction {
-        window_id: window::Id,
-        generation: u64,
-        action: muxdock_ui::manager_panel::Action,
-    },
-    ManagerBrowserLoaded {
-        window_id: window::Id,
-        completion: manager_browser::Completion,
-    },
-    OrchestratorWebStarted(Result<Arc<muxdock_orchestrator_web::server::EmbeddedHost>, String>),
-    OrchestratorBrowserOpened(Result<(), String>),
-    ManagerRegistryPicked {
-        window_id: window::Id,
-        token: manager_browser::PickerToken,
-        path: Option<std::path::PathBuf>,
-    },
-    ManagerSetupAction {
-        window_id: window::Id,
-        generation: u64,
-        action: muxdock_ui::manager_setup_panel::Action,
-    },
-    ManagerSetupLoaded {
-        window_id: window::Id,
-        completion: manager_setup_model::Completion,
-    },
-    ManagerWorkspacePicked {
-        window_id: window::Id,
-        token: manager_setup_model::PickerToken,
-        path: Option<std::path::PathBuf>,
-    },
-    ManagerSetupFocusObserved {
-        window_id: window::Id,
-        generation: u64,
-        sequence: u64,
-        command: manager_setup_app::FocusCommand,
-        focused: Option<iced::advanced::widget::Id>,
-    },
     /// Toggle the read-only keyboard-shortcut overlay.
     ToggleShortcuts,
     /// Decrease the persistent application-chrome scale by one level.
@@ -4864,30 +4782,48 @@ enum Message {
         window: window::Id,
         session_idx: usize,
     },
-    /// Open the exact-session relay target picker.
-    SessionRelayOpen {
+    /// Open Session Connect for `session_idx` (ADR-0267).
+    SessionConnectOpen {
         window: window::Id,
         session_idx: usize,
     },
-    /// Close the session relay target picker.
-    SessionRelayClose,
-    /// Pair the selected source session with a target session.
-    SessionRelayConnect {
-        target_idx: usize,
+    /// Check or uncheck a session in the Session Connect dialog.
+    SessionConnectToggle(usize),
+    /// OK in the Session Connect dialog: apply the checked connections.
+    SessionConnectApply,
+    /// Close the Session Connect dialog without changes.
+    SessionConnectCancel,
+    /// Type the dialog session's introductions into it again.
+    SessionConnectResendIntro,
+    /// One-second Session Connect tick, only while a connection or queue exists.
+    SessionConnectTick,
+    /// A Session Connect transcript length probe finished.
+    SessionConnectLength {
+        idx: usize,
+        generation: u64,
+        result: Result<u64, session_connect::ReadError>,
     },
-    /// Publish or unpublish one session in the user-controlled catalog.
-    SessionCatalogToggle {
-        session_idx: usize,
+    /// Press Enter after text MuxDock typed into an Agent at `written_ms`
+    /// (scheduled input, Session Connect).
+    AgentEnter {
+        idx: usize,
+        written_ms: u64,
     },
-    /// Open the Catalog metadata editor for one session.
-    SessionCatalogEditOpen {
-        window: window::Id,
-        session_idx: usize,
+    /// A request from the UI test endpoint (ADR-0268).
+    UiTest(ui_test::Request),
+    /// A UI test command that finished asynchronously.
+    UiTestReply(ui_test::Reply, Result<serde_json::Value, String>),
+    /// The Enter of a UI test `type` command, after the text.
+    UiTestEnter {
+        session: usize,
+        reply: ui_test::Reply,
     },
-    SessionCatalogRoleChanged(String),
-    SessionCatalogPurposeChanged(String),
-    SessionCatalogEditSave,
-    SessionCatalogEditClose,
+    /// A Session Connect transcript read finished.
+    SessionConnectDelta {
+        idx: usize,
+        generation: u64,
+        result: Result<session_connect::DeltaRead, session_connect::ReadError>,
+    },
     /// Close the Agent Dock per-session action menu.
     SessionActionsClose,
     /// Async prompt-history load completed for a session action menu.
@@ -5034,6 +4970,8 @@ enum Message {
     PaletteOpenFor(window::Id),
     /// Close the command palette overlay.
     PaletteClose,
+    /// Escape that the palette's focused search box captured, from a window.
+    PaletteEscape(window::Id),
     /// Query text changed by the user.
     PaletteInput(String),
     /// Category chip filter changed.
@@ -7139,11 +7077,14 @@ fn live_share_file_fetch_tab_suffix(
     format!(" [{base} \u{00b7} {detail}]")
 }
 
+/// `connect_window` is the pane's window when the session is a Claude Code or
+/// Codex session, which adds "Connect to session…" (ADR-0267).
 fn terminal_context_menu_items(
     sidx: usize,
     has_selection: bool,
     hints: muxdock_platform::PlatformUiHints,
     live_share: LiveShareMenuState,
+    connect_window: Option<window::Id>,
 ) -> Vec<muxdock_ui::ContextMenuItem<Message>> {
     let primary = hints.primary_modifier_label;
     let mut items = vec![
@@ -7195,14 +7136,26 @@ fn terminal_context_menu_items(
             on_activate: Message::OpenTestRequest(sidx),
             separator_after: false,
         },
-        muxdock_ui::ContextMenuItem {
-            label: muxdock_ui::i18n::tr("Find…").into(),
-            shortcut: Some(format!("{primary}+F")),
-            enabled: true,
-            on_activate: Message::TerminalEvent(sidx, muxdock_ui::TerminalEvent::OpenFind),
-            separator_after: true,
-        },
     ];
+    if let Some(window) = connect_window {
+        items.push(muxdock_ui::ContextMenuItem {
+            label: muxdock_ui::i18n::tr("Connect to session…").into(),
+            shortcut: None,
+            enabled: true,
+            on_activate: Message::SessionConnectOpen {
+                window,
+                session_idx: sidx,
+            },
+            separator_after: false,
+        });
+    }
+    items.push(muxdock_ui::ContextMenuItem {
+        label: muxdock_ui::i18n::tr("Find…").into(),
+        shortcut: Some(format!("{primary}+F")),
+        enabled: true,
+        on_activate: Message::TerminalEvent(sidx, muxdock_ui::TerminalEvent::OpenFind),
+        separator_after: true,
+    });
     match live_share {
         LiveShareMenuState::Idle => {
             items.push(muxdock_ui::ContextMenuItem {
@@ -7838,38 +7791,6 @@ fn ssh_claude_identity_ready(remote_pid: Option<u32>, own_id: &str, banner_id: &
     remote_pid.is_some() || !own_id.is_empty() || !banner_id.is_empty()
 }
 
-#[derive(Clone)]
-struct SessionHostReceiver(
-    Arc<Mutex<std::sync::mpsc::Receiver<muxdock_platform::manager_session_host::SessionHostCall>>>,
-);
-impl std::hash::Hash for SessionHostReceiver {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::sync::Arc::as_ptr(&self.0).hash(state);
-    }
-}
-fn session_host_stream(
-    receiver: &SessionHostReceiver,
-) -> std::pin::Pin<
-    Box<
-        dyn futures_util::Stream<Item = muxdock_platform::manager_session_host::SessionHostCall>
-            + Send,
-    >,
-> {
-    let receiver = Arc::clone(&receiver.0);
-    Box::pin(futures_util::stream::unfold(
-        receiver,
-        |receiver| async move {
-            let next = tokio::task::spawn_blocking({
-                let receiver = Arc::clone(&receiver);
-                move || receiver.lock().ok()?.recv().ok()
-            })
-            .await
-            .ok()
-            .flatten()?;
-            Some((next, receiver))
-        },
-    ))
-}
 impl MuxDockApp {
     #[allow(clippy::similar_names)]
     fn build_font_system(
@@ -8033,12 +7954,6 @@ impl MuxDockApp {
             recent_store.migrate_titles();
         }
         let recent_locations = muxdock_platform::FileRecentLocations::new();
-        let session_catalog_store = FileSessionCatalogStore::new();
-        let session_catalog_entries = session_catalog_store
-            .load()
-            .into_iter()
-            .map(|entry| (session_catalog_record_key(&entry), entry))
-            .collect();
         let scheduled_input_store = if cfg!(test) {
             FileScheduledInputStore::disabled()
         } else {
@@ -8148,12 +8063,6 @@ impl MuxDockApp {
 
         Self {
             sessions: Vec::new(),
-            session_host: None,
-            session_host_requests: None,
-            orchestrator_sessions: HashMap::new(),
-            orchestrator_commands: HashMap::new(),
-            orchestrator_web: None,
-            orchestrator_web_starting: false,
             pending_closes: Vec::new(),
             shutdown: None,
             native_probe_lifecycle: NativeProbeLifecycle::Disabled,
@@ -8196,16 +8105,14 @@ impl MuxDockApp {
             palette_seq: 0,
             session_actions: None,
             session_actions_seq: 0,
-            session_relay_dialog: None,
-            session_catalog_published: std::collections::HashSet::new(),
-            session_catalog_entries,
-            session_catalog_store,
-            session_catalog_edit: None,
             scheduled_inputs,
             scheduled_input_store,
             scheduled_input_dialog: None,
             scheduled_input_list_window: None,
+            session_connect: session_connect::SessionConnectRuntime::default(),
+            session_connect_dialog: None,
             scheduled_input_project_error: None,
+            delayed_agent_enters: Vec::new(),
             scheduled_input_seq: 0,
             hidden_common_prompts: muxdock_platform::FileHiddenCommonPrompts::new(),
             migration_transfer: None,
@@ -8477,16 +8384,6 @@ impl MuxDockApp {
     fn boot() -> (Self, Task<Message>) {
         let _ = app_icon::install_platform_icon();
         let mut app = Self::new_inner();
-        if app_isolation_policy::current().external_work() {
-            match muxdock_platform::manager_session_host::SessionHost::start() {
-                Ok((host, requests)) => {
-                    app.session_host = Some(host);
-                    app.session_host_requests =
-                        Some(SessionHostReceiver(Arc::new(Mutex::new(requests))));
-                }
-                Err(error) => eprintln!("[muxdock] Orchestrator session host unavailable: {error}"),
-            }
-        }
         // Drop the placeholder window inserted by new_inner; the real id
         // will arrive via WindowOpened once the daemon opens the first window.
         app.windows.clear();
@@ -8556,231 +8453,52 @@ impl MuxDockApp {
 
     /// Set a transient status-bar message, shown for `STATUS_FLASH_TTL` and
     /// then cleared on the next poll tick.
-    fn poll_session_host(&mut self) -> Task<Message> {
-        let finished: Vec<String> = self
-            .orchestrator_commands
-            .iter()
-            .filter_map(|(key, runtime)| runtime.is_finished().then_some(key.clone()))
-            .collect();
-        for key in finished {
-            self.orchestrator_commands.remove(&key);
-            if let Some(&idx) = self.orchestrator_sessions.get(&key)
-                && let Some(Some(session)) = self.sessions.get(idx)
-            {
-                session.exited.store(true, Ordering::Release);
-            }
-        }
-        self.reap_exited_sessions()
+    pub(crate) fn queue_terminal_view_input(
+        &self,
+        session_idx: usize,
+        event: muxdock_ui::TerminalEvent,
+    ) -> Task<Message> {
+        let Some((window_id, _, _)) = self.locate_terminal(session_idx) else {
+            return Task::none();
+        };
+        Task::done(Message::TerminalViewInput {
+            window_id,
+            session_idx,
+            input_epoch: self.native_overlay_input_epoch_for(window_id),
+            event,
+        })
     }
-    fn handle_session_host_call(
+
+    fn toggle_side_panel_for(
         &mut self,
-        call: muxdock_platform::manager_session_host::SessionHostCall,
-    ) {
-        use muxdock_core::manager::Agent;
-        use muxdock_platform::manager_dispatcher::DispatchTarget;
-        use muxdock_platform::manager_session_host::{SessionHostRequest, SessionHostResponse};
-        let SessionHostRequest {
-            manager_id,
-            run,
-            registry_root,
-            catalog_path,
-        } = call.request;
-        let key = format!("{}:{}:{}", manager_id.as_str(), run.run_id.0, run.launch_id);
-        if let Some(&idx) = self.orchestrator_sessions.get(&key)
-            && self.sessions.get(idx).is_some_and(Option::is_some)
-        {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: true,
-                session_id: Some(format!("muxdock:{idx}")),
-                error: None,
-            });
-            return;
+        window_id: window::Id,
+        kind: SideViewKind,
+    ) -> Task<Message> {
+        let Some(window) = self.windows.get_mut(&window_id) else {
+            return Task::none();
+        };
+        let sizing_before = window.side_panel_sizing;
+        let now_open = window.toggle_side_panel(kind);
+        let sizing_reset = window.side_panel_sizing != sizing_before;
+        let size = window.window_size;
+        let dock_task = if now_open && kind == SideViewKind::AgentDock {
+            self.rebuild_agent_dock_entries();
+            Task::batch([
+                Task::done(Message::RefreshDockStats),
+                Task::done(Message::RefreshRemoteDockStats),
+            ])
+        } else {
+            Task::none()
+        };
+        self.handle_window_resize_for(window_id, size);
+        if sizing_reset {
+            // Reopening a slit returned the width to Auto; persist it like a
+            // double-click reset so a restart does not bring the slit back.
+            self.save_workbench();
         }
-        if self
-            .orchestrator_sessions
-            .values()
-            .filter(|&&idx| {
-                self.sessions
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|session| !session.exited.load(Ordering::Acquire))
-            })
-            .count()
-            >= 8
-        {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("muxdock_session_capacity".into()),
-            });
-            return;
-        }
-        let store =
-            muxdock_platform::manager_workspace_store::FileManagerWorkspaces::at(registry_root);
-        let Ok(saved) = store.load(&manager_id) else {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("session_registry_unavailable".into()),
-            });
-            return;
-        };
-        let Some(run_snapshot) = saved.ledger().runs().get(&run.run_id).cloned() else {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("session_run_missing".into()),
-            });
-            return;
-        };
-        if run_snapshot.task_revision != run.task_revision
-            || run_snapshot.session.launch_id != run.launch_id
-        {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("session_run_scope_changed".into()),
-            });
-            return;
-        }
-        let catalog_path = catalog_path.or_else(|| self.project_catalog_source.clone());
-        let Some(catalog_path) = catalog_path else {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("session_catalog_unavailable".into()),
-            });
-            return;
-        };
-        let catalog =
-            match muxdock_platform::manager_setup::VerifiedProjectCatalog::load(&catalog_path) {
-                Ok(catalog) => catalog,
-                Err(error) => {
-                    let _ = call.response.send(SessionHostResponse {
-                        accepted: false,
-                        session_id: None,
-                        error: Some(error.code().to_string()),
-                    });
-                    return;
-                }
-            };
-        let target = DispatchTarget {
-            manager_id,
-            run,
-            configuration_revision: saved.revision(),
-        };
-        if matches!(run_snapshot.session.agent, Agent::ClaudeCode | Agent::Codex) {
-            let response =
-                match self.open_interactive_task(&store, &target, &catalog, &run_snapshot) {
-                    Ok(idx) => {
-                        self.orchestrator_sessions.insert(key, idx);
-                        SessionHostResponse {
-                            accepted: true,
-                            session_id: Some(format!("muxdock:{idx}")),
-                            error: None,
-                        }
-                    }
-                    Err(error) => SessionHostResponse {
-                        accepted: false,
-                        session_id: None,
-                        error: Some(error),
-                    },
-                };
-            let _ = call.response.send(response);
-            return;
-        }
-        let screen = Arc::new(Mutex::new(muxdock_core::vt::ScreenBuffer::new(
-            muxdock_core::vt::ScreenSize {
-                cols: self.estimated_grid_for_spawn().cols,
-                rows: self.estimated_grid_for_spawn().rows,
-            },
-        )));
-        let tool_kind = muxdock_core::tool::ToolKind::from(match run_snapshot.session.agent {
-            Agent::ClaudeCode => AgentTool::ClaudeCode,
-            Agent::Codex => AgentTool::Codex,
-            Agent::OpenCode => AgentTool::OpenCode,
-        });
-        self.apply_screen_config(&screen, tool_kind);
-        let terminal_runtime = TerminalRuntime::new(Arc::clone(&screen));
-        let output_runtime = Arc::clone(&terminal_runtime);
-        let output: muxdock_platform::manager_native_command::CommandOutputSink =
-            Arc::new(move |bytes| {
-                output_runtime.feed_output(bytes);
-                crate::redraw_signal::notify_terminal();
-            });
-        let runtime =
-            match muxdock_platform::manager_native_command::NativeCommandRuntime::launch_terminal(
-                &store, &target, &catalog, output,
-            ) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = call.response.send(SessionHostResponse {
-                        accepted: false,
-                        session_id: None,
-                        error: Some(error.to_string()),
-                    });
-                    return;
-                }
-            };
-        let agent = match run_snapshot.session.agent {
-            Agent::ClaudeCode => {
-                AgentAdapter::for_kind(muxdock_core::profile::AgentKind::ClaudeCode)
-            }
-            Agent::OpenCode => AgentAdapter::for_kind(muxdock_core::profile::AgentKind::OpenCode),
-            Agent::Codex => AgentAdapter::Shell,
-        };
-        let exited = Arc::new(AtomicBool::new(false));
-        let session = TerminalSession {
-            screen,
-            terminal_runtime,
-            writer: Arc::new(Mutex::new(
-                Box::new(NativeCommandInputDisabled) as Box<dyn Write + Send>
-            )),
-            profile_id: String::new(),
-            profile_name: format!("{} task", tool_kind.display_name()),
-            tool: tool_kind,
-            cwd: run_snapshot.location.directory,
-            program: tool_kind.display_name().to_owned(),
-            adapter: Arc::new(Mutex::new(agent)),
-            pty: None,
-            exited: Arc::clone(&exited),
-            exit_watch_armed: true,
-            session_entry_id: None,
-            dock_target: session::DockTarget::Local,
-            started_at: SystemTime::now(),
-            activity: Arc::new(session::SessionActivity::default()),
-            exit_state: None,
-            relaunch: None,
-            live_share: None,
-            live_share_connecting: false,
-            join_share: None,
-            project_share: None,
-        };
-        let idx = self.install_session(session);
-        let Some(focused) = self.win().tree.focused() else {
-            let _ = call.response.send(SessionHostResponse {
-                accepted: false,
-                session_id: None,
-                error: Some("muxdock_no_focused_pane".into()),
-            });
-            return;
-        };
-        let at = self
-            .win()
-            .tree
-            .tabs_of(focused)
-            .map_or(0, |(tabs, _)| tabs.len());
-        self.win_mut()
-            .tree
-            .insert_tab(focused, at, crate::session::term_view(idx));
-        self.orchestrator_sessions.insert(key.clone(), idx);
-        self.orchestrator_commands.insert(key, runtime);
-        let _ = call.response.send(SessionHostResponse {
-            accepted: true,
-            session_id: Some(format!("muxdock:{idx}")),
-            error: None,
-        });
+        dock_task
     }
+
     fn flash(&mut self, msg: impl Into<String>) {
         self.status_flash = Some((msg.into(), std::time::Instant::now()));
     }
@@ -9609,6 +9327,10 @@ impl MuxDockApp {
                 .as_ref()
                 .is_some_and(|palette| palette.window == id)
             || self.scheduled_input_overlay_visible_in(id)
+            || self
+                .session_connect_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.window == id)
             || self.session_actions.is_some()
             || self.migration_transfer.is_some()
             || self.settings_overlay.is_some()
@@ -9838,7 +9560,6 @@ impl MuxDockApp {
         input_epoch: u64,
     ) -> bool {
         self.native_overlay_input_epoch_for(window) == input_epoch
-            && !self.manager_browser_owns_keyboard(window)
             && self
                 .locate_terminal(session_idx)
                 .is_some_and(|(owner, _, _)| owner == window)
@@ -11883,8 +11604,7 @@ impl MuxDockApp {
     /// slot was already empty.
     fn detach_session(&mut self, session_idx: usize) -> Option<TerminalSession> {
         self.hydrate_scheduled_project_context();
-        session_relay::unregister_session(session_idx);
-        self.session_catalog_published.remove(&session_idx);
+        self.session_connect_remove_session(session_idx);
         let session = {
             let slot = self.sessions.get_mut(session_idx)?;
             slot.take()?
@@ -11892,17 +11612,6 @@ impl MuxDockApp {
         if let Some(cache_key) = self.session_cache_keys.remove(&session_idx) {
             self.session_cache.finish(&cache_key, &session.screen);
             self.session_cache.flush();
-        }
-        // Closing this tab drops only the command child owned by this MuxDock
-        // session. It does not grant Manager ConfirmStopped or release its claim.
-        let command_keys: Vec<String> = self
-            .orchestrator_sessions
-            .iter()
-            .filter_map(|(key, &idx)| (idx == session_idx).then_some(key.clone()))
-            .collect();
-        for key in command_keys {
-            self.orchestrator_commands.remove(&key);
-            self.orchestrator_sessions.remove(&key);
         }
         self.record_recent_for_session_close(session_idx, &session);
         self.terminal_states.remove(&session_idx);
@@ -12126,19 +11835,13 @@ impl MuxDockApp {
         let keep_enabled = self.keep_agent_pane_on_exit;
         for idx in dead {
             // Hold the pane open for a relaunchable agent session.
-            let orchestrator_session = self.orchestrator_sessions.values().any(|&sidx| sidx == idx);
-            let hold = orchestrator_session
-                || self
-                    .sessions
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|s| {
-                        muxdock_core::exit::should_hold_open(
-                            s.tool,
-                            keep_enabled,
-                            s.relaunch.is_some(),
-                        )
-                    });
+            let hold = self
+                .sessions
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| {
+                    muxdock_core::exit::should_hold_open(s.tool, keep_enabled, s.relaunch.is_some())
+                });
             if hold {
                 if let Some(Some(s)) = self.sessions.get_mut(idx) {
                     let code = s.pty.as_mut().and_then(|pty| pty.exit_code());
@@ -12340,11 +12043,8 @@ impl MuxDockApp {
         // Swap into the same slot; dropping the old session drops its old PTY
         // (kills the old child / closes the old master) and resets per-session
         // UI + poll state for the fresh process.
-        session_relay::unregister_session(idx);
+        self.session_connect_remove_session(idx);
         self.sessions[idx] = Some(new_session);
-        if let Some(session) = self.sessions.get(idx).and_then(Option::as_ref) {
-            session_relay::attach_session(idx, session);
-        }
         self.terminal_states
             .insert(idx, muxdock_ui::new_state_handle());
         self.dock_polling.remove_session(idx);
@@ -12862,17 +12562,16 @@ impl MuxDockApp {
             panel_w += layout.scale_side_panel_width(win.effective_side_panel_width())
                 + muxdock_ui::layout::SIDE_PANEL_RESIZE_HIT_WIDTH;
         }
-        let h_padding = 2.0 * layout.terminal_padding_h(self.ui_hints.terminal_padding_h);
+        let h_padding = layout.terminal_padding_h(self.ui_hints.terminal_padding_h)
+            + layout.terminal_padding_trailing(self.ui_hints.terminal_padding_h);
         let v_chrome = layout.title_bar_height()
             + layout.status_bar_height()
             + layout.tab_bar_height()
             + 2.0 * layout.terminal_padding_v(self.ui_hints.terminal_padding_v);
-        // The terminal widget renders full-width; the scrollbar is a floating
-        // overlay (see `render_region_leaf`'s `stack![term_widget, scrollbar]`),
-        // so it does NOT consume layout width. Subtracting a scrollbar lane
-        // here made the spawn estimate 2 cols narrower than the real grid
-        // (`bounds_to_grid`), forcing a guaranteed reflow on every session open
-        // (and a SIGWINCH/repaint on remote SSH agents). Match the real grid.
+        // Match the real grid (`bounds_to_grid` of the padded terminal
+        // widget in `render_region_leaf`), or every session open reflows (and
+        // remote SSH agents get a SIGWINCH/repaint). The right padding holds
+        // the scrollbar lane (ADR-0269).
         let available_w = (size.width - panel_w - h_padding).max(80.0);
         let available_h = (size.height - v_chrome).max(80.0);
 
@@ -15420,44 +15119,6 @@ impl MuxDockApp {
             .is_none_or(|join| join.phase() == live_share::JoinSharePhase::Active)
     }
 
-    fn session_catalog_identity(&self, session_idx: usize) -> Option<(String, String)> {
-        let session = self.sessions.get(session_idx).and_then(Option::as_ref)?;
-        if let Some(project) = session.project_share.as_ref() {
-            return Some((project.session_id().to_owned(), project.run_id().to_owned()));
-        }
-        if let Some(session_id) = session.session_entry_id.clone() {
-            return Some((session_id, "catalog".to_owned()));
-        }
-        let captured = session.adapter.lock().ok()?.captured_session().id.clone();
-        (!captured.is_empty()).then_some((captured, "catalog".to_owned()))
-    }
-
-    fn restore_session_catalog_publication(&mut self, session_idx: usize) {
-        let Some((session_id, run_id)) = self.session_catalog_identity(session_idx) else {
-            return;
-        };
-        let probe = SessionCatalogEntry {
-            session_id,
-            run_id,
-            role: String::new(),
-            purpose: String::new(),
-        };
-        if self
-            .session_catalog_entries
-            .contains_key(&session_catalog_record_key(&probe))
-        {
-            self.session_catalog_published.insert(session_idx);
-        }
-    }
-
-    fn save_session_catalog(&self) {
-        let mut entries: Vec<_> = self.session_catalog_entries.values().cloned().collect();
-        entries.sort_by(|left, right| {
-            (&left.session_id, &left.run_id).cmp(&(&right.session_id, &right.run_id))
-        });
-        self.session_catalog_store.save(&entries);
-    }
-
     fn open_scheduled_input(&mut self, window: window::Id, session_idx: usize) -> Task<Message> {
         let Some(session) = self.sessions.get(session_idx).and_then(Option::as_ref) else {
             self.flash("session not available");
@@ -16618,7 +16279,7 @@ impl MuxDockApp {
                 .iter()
                 .flatten()
                 .any(host_share_needs_telemetry))
-        .then(|| self.scheduled_readiness_targets());
+        .then(|| self.background_readiness_targets());
 
         for (idx, slot) in self.sessions.iter().enumerate() {
             if background_targets
@@ -17388,6 +17049,7 @@ impl MuxDockApp {
                 model: display_fields.model,
                 effort: display_fields.effort,
                 live_share,
+                connections: self.session_connect.card_line(idx),
             });
         }
         entries
@@ -17543,11 +17205,6 @@ impl MuxDockApp {
                 }
                 Task::none()
             }
-            Message::SessionHostCall(call) => {
-                self.handle_session_host_call(call);
-                Task::none()
-            }
-            Message::SessionHostPoll => self.poll_session_host(),
             Message::Repaint(reason) => {
                 // PTY data arrived (or a child exited). iced's post-update
                 // hook (vendor/iced_winit-0.14.1/src/lib.rs:1210-1242) calls
@@ -18832,59 +18489,11 @@ impl MuxDockApp {
             Message::ToggleSidePanel(kind) => self
                 .active_window_id()
                 .map_or_else(Task::none, |window_id| {
-                    self.toggle_manager_side_panel(window_id, kind)
+                    self.toggle_side_panel_for(window_id, kind)
                 }),
             Message::ToggleSidePanelFor { window_id, kind } => {
-                self.toggle_manager_side_panel(window_id, kind)
+                self.toggle_side_panel_for(window_id, kind)
             }
-            Message::ManagerBrowserAction {
-                window_id,
-                generation,
-                action,
-            } => self.update_manager_browser_action(window_id, generation, action),
-            Message::ManagerBrowserLoaded {
-                window_id,
-                completion,
-            } => self.update_manager_browser_loaded(window_id, completion),
-            Message::OrchestratorWebStarted(result) => self.orchestrator_web_started(result),
-            Message::OrchestratorBrowserOpened(result) => {
-                if let Err(error) = result {
-                    self.flash(error);
-                }
-                Task::none()
-            }
-            Message::ManagerRegistryPicked {
-                window_id,
-                token,
-                path,
-            } => self.update_manager_registry_picked(window_id, &token, path),
-            Message::ManagerSetupAction {
-                window_id,
-                generation,
-                action,
-            } => self.update_manager_setup_action(window_id, generation, action),
-            Message::ManagerSetupLoaded {
-                window_id,
-                completion,
-            } => self.update_manager_setup_loaded(window_id, completion),
-            Message::ManagerWorkspacePicked {
-                window_id,
-                token,
-                path,
-            } => self.update_manager_workspace_picked(window_id, &token, path),
-            Message::ManagerSetupFocusObserved {
-                window_id,
-                generation,
-                sequence,
-                command,
-                focused,
-            } => self.update_manager_setup_focus(
-                window_id,
-                generation,
-                sequence,
-                command,
-                focused.as_ref(),
-            ),
             Message::ProjectLoadTick => {
                 self.project_spinner_frame = self.project_spinner_frame.wrapping_add(1);
                 Task::none()
@@ -19641,149 +19250,51 @@ impl MuxDockApp {
                 window,
                 session_idx,
             } => self.open_session_actions(window, session_idx),
-            Message::SessionRelayOpen {
+            Message::SessionConnectOpen {
                 window,
                 session_idx,
+            } => self.open_session_connect(window, session_idx),
+            Message::SessionConnectToggle(idx) => {
+                self.toggle_session_connect_row(idx);
+                Task::none()
+            }
+            Message::SessionConnectApply => {
+                self.apply_session_connect();
+                Task::none()
+            }
+            Message::SessionConnectCancel => {
+                self.cancel_session_connect();
+                Task::none()
+            }
+            Message::SessionConnectResendIntro => {
+                self.resend_session_connect_intro();
+                Task::none()
+            }
+            Message::SessionConnectTick => self.session_connect_tick(),
+            Message::SessionConnectLength {
+                idx,
+                generation,
+                result,
             } => {
-                if !self.session_catalog_published.contains(&session_idx) {
-                    self.flash("Publish this session to Session Catalog first");
-                    return Task::none();
-                }
-                self.session_actions = None;
-                self.session_relay_dialog = Some(SessionRelayDialogState {
-                    window,
-                    source_session_idx: session_idx,
-                });
+                self.session_connect_length(idx, generation, result);
                 Task::none()
             }
-            Message::SessionRelayClose => {
-                self.session_relay_dialog = None;
+            Message::SessionConnectDelta {
+                idx,
+                generation,
+                result,
+            } => self.session_connect_delta(idx, generation, result),
+            Message::AgentEnter { idx, written_ms } => {
+                self.press_agent_enter(idx, written_ms);
                 Task::none()
             }
-            Message::SessionRelayConnect { target_idx } => {
-                let Some(dialog) = self.session_relay_dialog.take() else {
-                    return Task::none();
-                };
-                match session_relay::connect_sessions(
-                    dialog.source_session_idx,
-                    target_idx,
-                    u64::try_from(config::epoch_ms()).unwrap_or(0),
-                ) {
-                    Ok(link_id) => self.flash(format!("Session relay connected ({link_id})")),
-                    Err(error) => self.flash(format!("Could not connect sessions: {error:?}")),
-                }
+            Message::UiTest(ref request) => self.handle_ui_test(request),
+            Message::UiTestReply(ref reply, ref result) => {
+                reply.send(result.clone());
                 Task::none()
             }
-            Message::SessionCatalogToggle { session_idx } => {
-                if self.session_catalog_published.remove(&session_idx) {
-                    session_relay::disconnect_session_links(session_idx);
-                    if let Some((session_id, run_id)) = self.session_catalog_identity(session_idx) {
-                        let probe = SessionCatalogEntry {
-                            session_id,
-                            run_id,
-                            role: String::new(),
-                            purpose: String::new(),
-                        };
-                        self.session_catalog_entries
-                            .remove(&session_catalog_record_key(&probe));
-                        self.save_session_catalog();
-                    }
-                    self.session_relay_dialog = None;
-                    self.flash("Session removed from Session Catalog");
-                } else {
-                    self.session_catalog_published.insert(session_idx);
-                    if let Some((session_id, run_id)) = self.session_catalog_identity(session_idx) {
-                        let entry = SessionCatalogEntry::new(session_id, run_id, "general", "")
-                            .expect("catalog identity and defaults are valid");
-                        self.session_catalog_entries
-                            .insert(session_catalog_record_key(&entry), entry);
-                        self.save_session_catalog();
-                        self.flash("Session published to Session Catalog");
-                    } else {
-                        self.flash(
-                            "Session published for this run; identity is not ready to persist",
-                        );
-                    }
-                }
-                Task::none()
-            }
-            Message::SessionCatalogEditOpen {
-                window,
-                session_idx,
-            } => {
-                if !self.session_catalog_published.contains(&session_idx) {
-                    self.flash("Publish this session before editing Catalog metadata");
-                    return Task::none();
-                }
-                let Some((session_id, run_id)) = self.session_catalog_identity(session_idx) else {
-                    self.flash("Session identity is not ready for Catalog metadata");
-                    return Task::none();
-                };
-                let probe = SessionCatalogEntry {
-                    session_id,
-                    run_id,
-                    role: String::new(),
-                    purpose: String::new(),
-                };
-                let existing = self
-                    .session_catalog_entries
-                    .get(&session_catalog_record_key(&probe));
-                self.session_actions = None;
-                self.session_catalog_edit = Some(SessionCatalogEditState {
-                    window,
-                    session_idx,
-                    role: existing.map_or_else(|| "general".to_owned(), |entry| entry.role.clone()),
-                    purpose: existing.map_or_else(String::new, |entry| entry.purpose.clone()),
-                    error: None,
-                });
-                Task::none()
-            }
-            Message::SessionCatalogRoleChanged(value) => {
-                if let Some(state) = self.session_catalog_edit.as_mut() {
-                    state.role = value;
-                    state.error = None;
-                }
-                Task::none()
-            }
-            Message::SessionCatalogPurposeChanged(value) => {
-                if let Some(state) = self.session_catalog_edit.as_mut() {
-                    state.purpose = value;
-                    state.error = None;
-                }
-                Task::none()
-            }
-            Message::SessionCatalogEditSave => {
-                let Some(state) = self.session_catalog_edit.as_ref() else {
-                    return Task::none();
-                };
-                let Some((session_id, run_id)) = self.session_catalog_identity(state.session_idx)
-                else {
-                    self.flash("Session identity is no longer available");
-                    return Task::none();
-                };
-                let entry = match SessionCatalogEntry::new(
-                    session_id,
-                    run_id,
-                    state.role.trim().to_owned(),
-                    state.purpose.trim().to_owned(),
-                ) {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        if let Some(state) = self.session_catalog_edit.as_mut() {
-                            state.error = Some(catalog_entry_error_text(&error).to_owned());
-                        }
-                        return Task::none();
-                    }
-                };
-                self.session_catalog_entries
-                    .insert(session_catalog_record_key(&entry), entry);
-                self.save_session_catalog();
-                self.session_catalog_edit = None;
-                self.flash("Session Catalog metadata saved");
-                Task::none()
-            }
-            Message::SessionCatalogEditClose => {
-                self.session_catalog_edit = None;
+            Message::UiTestEnter { session, ref reply } => {
+                self.ui_test_press_enter(session, reply);
                 Task::none()
             }
             Message::SessionActionsClose => {
@@ -20047,7 +19558,11 @@ impl MuxDockApp {
             }
             Message::ScheduledInputTick => {
                 self.maintain_scheduled_inputs();
-                Task::none()
+                Task::batch(
+                    std::mem::take(&mut self.delayed_agent_enters)
+                        .into_iter()
+                        .map(scheduled_input_runtime::DelayedEnter::task),
+                )
             }
             Message::ScheduledInputCapturedKey {
                 window,
@@ -20818,6 +20333,18 @@ impl MuxDockApp {
             Message::PaletteOpenFor(window) => self.request_palette(Some(window)),
             Message::PaletteClose => {
                 if let Some(window) = self.palette.as_ref().map(|palette| palette.window) {
+                    self.dismiss_visible_native_overlay_slot(NativeOverlayIntent::Palette {
+                        window,
+                    });
+                }
+                Task::none()
+            }
+            Message::PaletteEscape(window) => {
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.window == window)
+                {
                     self.dismiss_visible_native_overlay_slot(NativeOverlayIntent::Palette {
                         window,
                     });
@@ -22218,6 +21745,13 @@ impl MuxDockApp {
                 if self.scheduled_input_list_window == Some(id) {
                     self.scheduled_input_list_window = None;
                 }
+                if self
+                    .session_connect_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.window == id)
+                {
+                    self.session_connect_dialog = None;
+                }
                 self.cancel_pending_native_overlay(|intent| intent.window() == id);
                 let input_sequences: Vec<_> = self
                     .native_overlay_input_routes
@@ -22727,7 +22261,6 @@ impl MuxDockApp {
                 Task::none()
             }
             Message::PaneHeaderPressed(window_id, leaf) => {
-                self.release_manager_browser_keyboard(window_id);
                 self.begin_drag(DragSource::Pane { window_id, leaf });
                 Task::none()
             }
@@ -23207,7 +22740,6 @@ impl MuxDockApp {
                         .as_ref()
                         .map(|pump| pump.visual_notifier(render_identity)),
                 );
-                let trailing_overlay_width = muxdock_ui::Scrollbar::lane_width(1.0);
                 let terminal_shader = if let Some(pump) = native_frame_pump {
                     let physical_scale = win.window_scale * self.scale_factor();
                     #[allow(
@@ -23223,12 +22755,7 @@ impl MuxDockApp {
                             .ceil()
                             .clamp(1.0, u32::MAX as f32) as u32,
                     ];
-                    terminal_shader.with_native_frame_pump(
-                        pump,
-                        physical_scale,
-                        physical_viewport,
-                        trailing_overlay_width,
-                    )
+                    terminal_shader.with_native_frame_pump(pump, physical_scale, physical_viewport)
                 } else if let Some(pump) = window_native_frame_pump {
                     terminal_shader.with_native_frame_fallback_observer(pump)
                 } else if let Some(probe) = native_terminal_probe_allowed
@@ -23239,7 +22766,7 @@ impl MuxDockApp {
                     })
                     .flatten()
                 {
-                    terminal_shader.with_terminal_surface_probe(probe, trailing_overlay_width)
+                    terminal_shader.with_terminal_surface_probe(probe)
                 } else {
                     terminal_shader
                 };
@@ -23309,12 +22836,15 @@ impl MuxDockApp {
                     );
                 // Use real layout padding so PTY resize, pointer hit testing,
                 // selection, links and IME all share the drawn grid bounds.
+                // The right padding holds the scrollbar lane: the native
+                // surface covers exactly these bounds, so a column under the
+                // scrollbar would be cut off (ADR-0269).
                 let term_widget = container(term_widget)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .padding(Padding {
                         top: layout.terminal_padding_v(self.ui_hints.terminal_padding_v),
-                        right: layout.terminal_padding_h(self.ui_hints.terminal_padding_h),
+                        right: layout.terminal_padding_trailing(self.ui_hints.terminal_padding_h),
                         bottom: layout.terminal_padding_v(self.ui_hints.terminal_padding_v),
                         left: layout.terminal_padding_h(self.ui_hints.terminal_padding_h),
                     });
@@ -23655,159 +23185,6 @@ impl MuxDockApp {
         cleared
     }
 
-    fn session_relay_overlay(
-        &self,
-        state: &SessionRelayDialogState,
-        layout: muxdock_ui::LayoutScale,
-    ) -> Element<'_, Message> {
-        let source = self
-            .sessions
-            .get(state.source_session_idx)
-            .and_then(Option::as_ref);
-        let source_label = source.map_or_else(
-            || muxdock_ui::i18n::tr("Session unavailable").to_owned(),
-            |session| format!("{} · {}", session.tool.display_name(), session.profile_name),
-        );
-        let mut body = column![
-            text(muxdock_ui::i18n::tr("Connect session"))
-                .size(layout.text_size_lg())
-                .color(self.theme.text_primary.to_iced()),
-            text(format!("{} {source_label}", muxdock_ui::i18n::tr("From:")))
-                .size(layout.text_size_sm())
-                .color(self.theme.text_muted.to_iced()),
-        ]
-        .spacing(layout.padding_sm());
-        let mut targets = 0usize;
-        for (idx, session) in self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                (idx != state.source_session_idx)
-                    .then(|| slot.as_ref().map(|session| (idx, session)))
-                    .flatten()
-            })
-            .filter(|(idx, _)| self.session_catalog_published.contains(idx))
-        {
-            targets += 1;
-            let label = format!(
-                "{} · {} · {} {idx}",
-                session.tool.display_name(),
-                session.profile_name,
-                muxdock_ui::i18n::tr("session")
-            );
-            body = body.push(
-                button(text(label).size(layout.text_size_sm()))
-                    .width(iced::Length::Fill)
-                    .padding(iced::Padding::from([
-                        layout.padding_xs(),
-                        layout.padding_sm(),
-                    ]))
-                    .style(muxdock_ui::style::icon_button_style(
-                        &self.theme,
-                        false,
-                        layout,
-                    ))
-                    .on_press(Message::SessionRelayConnect { target_idx: idx }),
-            );
-        }
-        if targets == 0 {
-            body = body.push(
-                text(muxdock_ui::i18n::tr("No other published sessions"))
-                    .size(layout.text_size_sm())
-                    .color(self.theme.text_muted.to_iced()),
-            );
-        }
-        body = body.push(
-            button(text(muxdock_ui::i18n::tr("Cancel")).size(layout.text_size_sm()))
-                .padding(iced::Padding::from([
-                    layout.padding_xs(),
-                    layout.padding_sm(),
-                ]))
-                .style(muxdock_ui::style::icon_button_style(
-                    &self.theme,
-                    false,
-                    layout,
-                ))
-                .on_press(Message::SessionRelayClose),
-        );
-        let card = container(body)
-            .width(iced::Length::Fixed(layout.scale(360.0)))
-            .padding(layout.padding_md())
-            .style(muxdock_ui::modal_card_style(&self.theme, layout));
-        muxdock_ui::modal_shell(card.into(), Message::SessionRelayClose, &self.theme)
-    }
-
-    fn session_catalog_edit_overlay<'a>(
-        &'a self,
-        state: &'a SessionCatalogEditState,
-        layout: muxdock_ui::LayoutScale,
-    ) -> Element<'a, Message> {
-        let error = state.error.as_ref().map(|error| {
-            text(muxdock_ui::i18n::tr_owned(error.as_str()))
-                .size(layout.text_size_sm())
-                .color(self.theme.error.to_iced())
-        });
-        let mut body = column![
-            text(muxdock_ui::i18n::tr("Session Catalog metadata"))
-                .size(layout.text_size_lg())
-                .color(self.theme.text_primary.to_iced()),
-            text(muxdock_ui::i18n::tr(
-                "This information is shown to connected Agents as untrusted context.",
-            ))
-            .size(layout.text_size_sm())
-            .color(self.theme.text_muted.to_iced()),
-            text_input(
-                muxdock_ui::i18n::tr("Role: frontend / backend / reviewer"),
-                &state.role,
-            )
-            .on_input(Message::SessionCatalogRoleChanged)
-            .padding(layout.padding_sm()),
-            text_input(
-                muxdock_ui::i18n::tr("Purpose: what this session is doing"),
-                &state.purpose,
-            )
-            .on_input(Message::SessionCatalogPurposeChanged)
-            .padding(layout.padding_sm()),
-        ]
-        .spacing(layout.padding_sm());
-        if let Some(error) = error {
-            body = body.push(error);
-        }
-        body = body.push(
-            row![
-                button(text(muxdock_ui::i18n::tr("Cancel")).size(layout.text_size_sm()))
-                    .padding(iced::Padding::from([
-                        layout.padding_xs(),
-                        layout.padding_sm(),
-                    ]))
-                    .style(muxdock_ui::style::icon_button_style(
-                        &self.theme,
-                        false,
-                        layout,
-                    ))
-                    .on_press(Message::SessionCatalogEditClose),
-                button(text(muxdock_ui::i18n::tr("Save")).size(layout.text_size_sm()))
-                    .padding(iced::Padding::from([
-                        layout.padding_xs(),
-                        layout.padding_sm(),
-                    ]))
-                    .style(muxdock_ui::style::icon_button_style(
-                        &self.theme,
-                        false,
-                        layout,
-                    ))
-                    .on_press(Message::SessionCatalogEditSave),
-            ]
-            .spacing(layout.padding_sm()),
-        );
-        let card = container(body)
-            .width(iced::Length::Fixed(layout.scale(440.0)))
-            .padding(layout.padding_md())
-            .style(muxdock_ui::modal_card_style(&self.theme, layout));
-        muxdock_ui::modal_shell(card.into(), Message::SessionCatalogEditClose, &self.theme)
-    }
-
     fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         self.sync_terminal_redraw_visibility();
         let Some(win) = self.windows.get(&window_id) else {
@@ -23886,7 +23263,7 @@ impl MuxDockApp {
                 self.render_region_leaf(
                     window_id,
                     id,
-                    focused && !win.manager_keyboard.is_owned(),
+                    focused,
                     drag_active_target,
                     native_probe_owner_leaf,
                     layout,
@@ -23907,11 +23284,9 @@ impl MuxDockApp {
             let side_panel_width = win.effective_side_panel_width();
             // Activity bar: a panel icon is "active" when it is the visible panel.
             let active_panel = win.active_side_panel;
-            let manager_view_generation = win.manager_browser.view_generation();
             let ab = activity_bar(
                 active_panel == Some(SideViewKind::Projects),
                 active_panel == Some(SideViewKind::AgentDock),
-                active_panel == Some(SideViewKind::Managers),
                 move |kind| Message::ToggleSidePanelFor { window_id, kind },
                 Message::SettingsOpen,
                 &self.theme,
@@ -23921,29 +23296,6 @@ impl MuxDockApp {
             // The single sidebar content: render whichever panel is active.
             let side_content: Option<Element<'_, Message>> =
                 active_panel.map(move |kind| match kind {
-                    SideViewKind::Managers if win.manager_setup.visible() => {
-                        let generation = win.manager_setup.generation();
-                        muxdock_ui::manager_setup_panel::view(
-                            win.manager_setup.state(),
-                            move |action| Message::ManagerSetupAction {
-                                window_id,
-                                generation,
-                                action,
-                            },
-                            &self.theme,
-                            layout,
-                        )
-                    }
-                    SideViewKind::Managers => muxdock_ui::manager_panel::view(
-                        win.manager_browser.panel(),
-                        move |action| Message::ManagerBrowserAction {
-                            window_id,
-                            generation: manager_view_generation,
-                            action,
-                        },
-                        &self.theme,
-                        layout,
-                    ),
                     SideViewKind::Projects => muxdock_ui::panel_chrome(
                         "Projects",
                         muxdock_ui::project_actions(
@@ -24006,6 +23358,10 @@ impl MuxDockApp {
                                 session_idx,
                             },
                             Message::ToggleChildAgents,
+                            move |session_idx| Message::SessionConnectOpen {
+                                window: window_id,
+                                session_idx,
+                            },
                             &self.expanded_child_agents,
                             self.focused_session_idx(),
                             side_panel_width,
@@ -24097,7 +23453,25 @@ impl MuxDockApp {
                 .get(sidx)
                 .and_then(Option::as_ref)
                 .map_or(LiveShareMenuState::Idle, live_share_menu_state);
-            let items = terminal_context_menu_items(sidx, has_selection, self.ui_hints, live_share);
+            let connect_window = self
+                .sessions
+                .get(sidx)
+                .and_then(Option::as_ref)
+                .filter(|session| {
+                    matches!(
+                        session.tool,
+                        muxdock_core::tool::ToolKind::ClaudeCode
+                            | muxdock_core::tool::ToolKind::Codex
+                    )
+                })
+                .map(|_| window_id);
+            let items = terminal_context_menu_items(
+                sidx,
+                has_selection,
+                self.ui_hints,
+                live_share,
+                connect_window,
+            );
             let separator_count = items
                 .iter()
                 .enumerate()
@@ -24491,15 +23865,7 @@ impl MuxDockApp {
                 Message::SessionActionsInjectPrompt,
                 Message::SessionActionsShowMorePrompts,
                 Message::SessionActionsHidePrompt,
-                Message::SessionRelayOpen {
-                    window: state.window,
-                    session_idx: state.session_idx,
-                },
-                self.session_catalog_published.contains(&state.session_idx),
-                Message::SessionCatalogToggle {
-                    session_idx: state.session_idx,
-                },
-                Message::SessionCatalogEditOpen {
+                Message::SessionConnectOpen {
                     window: state.window,
                     session_idx: state.session_idx,
                 },
@@ -24518,26 +23884,6 @@ impl MuxDockApp {
                 &self.theme,
                 layout,
             );
-            iced::widget::stack![with_context_menu, overlay].into()
-        } else {
-            with_context_menu
-        };
-
-        let with_context_menu = if let Some(state) = self.session_relay_dialog.as_ref()
-            && state.window == window_id
-            && self.shutdown.is_none()
-        {
-            let overlay = self.session_relay_overlay(state, layout);
-            iced::widget::stack![with_context_menu, overlay].into()
-        } else {
-            with_context_menu
-        };
-
-        let with_context_menu = if let Some(state) = self.session_catalog_edit.as_ref()
-            && state.window == window_id
-            && self.shutdown.is_none()
-        {
-            let overlay = self.session_catalog_edit_overlay(state, layout);
             iced::widget::stack![with_context_menu, overlay].into()
         } else {
             with_context_menu
@@ -24611,6 +23957,25 @@ impl MuxDockApp {
                 &existing,
                 Message::ScheduledInputEdit,
                 Message::ScheduledInputCancel,
+                &self.theme,
+                layout,
+            );
+            iced::widget::stack![with_context_menu, overlay].into()
+        } else {
+            with_context_menu
+        };
+
+        // Session Connect dialog (ADR-0267), scoped to the window it opened in.
+        let with_context_menu = if let Some(dialog) = self.session_connect_dialog.as_ref()
+            && dialog.window == window_id
+            && self.shutdown.is_none()
+        {
+            let overlay = muxdock_ui::session_connect_dialog(
+                &dialog.model,
+                Message::SessionConnectToggle,
+                Message::SessionConnectApply,
+                Message::SessionConnectCancel,
+                Message::SessionConnectResendIntro,
                 &self.theme,
                 layout,
             );
@@ -24958,14 +24323,7 @@ impl MuxDockApp {
         } else {
             content
         };
-        // Setup focus operations traverse only this window's widget subtree.
-        // The wrapper contributes no padding, border or additional surface.
-        let root = container(framed)
-            .id(manager_setup_keyboard::scope_id(window_id))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-        isolated_gui_event_trace::wrap(root, window_id)
+        isolated_gui_event_trace::wrap(framed, window_id)
     }
 
     #[allow(clippy::similar_names)]
@@ -25073,18 +24431,6 @@ impl MuxDockApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let policy = app_isolation_policy::current();
-        let session_host_sub =
-            self.session_host_requests
-                .clone()
-                .map_or_else(Subscription::none, |receiver| {
-                    Subscription::run_with(receiver, session_host_stream)
-                        .map(Message::SessionHostCall)
-                });
-        let command_poll_sub = if self.orchestrator_commands.is_empty() {
-            Subscription::none()
-        } else {
-            iced::time::every(Duration::from_millis(250)).map(|_| Message::SessionHostPoll)
-        };
         // A focused iced text_input captures the first Escape to drop focus,
         // so the normal `event::listen()` stream never sees it. While the
         // location picker is open, listen only for that captured Escape and
@@ -25116,6 +24462,11 @@ impl MuxDockApp {
         };
         let agent_bridge_captured_escape_sub = if self.agent_bridge_dialog.is_some() {
             event::listen_with(captured_agent_bridge_escape)
+        } else {
+            Subscription::none()
+        };
+        let palette_captured_escape_sub = if self.palette.is_some() {
+            event::listen_with(captured_palette_escape)
         } else {
             Subscription::none()
         };
@@ -25222,7 +24573,8 @@ impl MuxDockApp {
         // 5. Agent Dock stats — while visible, or while an owned session is
         // sharing its Agent Dock telemetry with a viewer. The latter keeps
         // git/model/context/quota metadata current even when the host panel is
-        // hidden.
+        // hidden. Sessions a waiting scheduled input or Session Connect needs
+        // stay polled while hidden too (`background_readiness_targets`).
         let dock_visible = self.windows.values().any(WindowState::agent_dock_visible);
         let host_share_telemetry_needed = self
             .sessions
@@ -25231,15 +24583,14 @@ impl MuxDockApp {
             .any(host_share_needs_telemetry);
         let dock_telemetry_needed =
             policy.external_work() && (dock_visible || host_share_telemetry_needed);
-        let scheduled_readiness_targets = self.scheduled_readiness_targets();
-        let scheduled_readiness_needed =
-            policy.external_work() && !scheduled_readiness_targets.is_empty();
+        let readiness_targets = self.background_readiness_targets();
+        let readiness_needed = policy.external_work() && !readiness_targets.is_empty();
         let local_dock_sources = LocalDockStatSources(
             self.collect_dock_stat_sources()
                 .into_iter()
                 .filter(|source| {
                     dock_visible
-                        || scheduled_readiness_targets.contains(&source.idx)
+                        || readiness_targets.contains(&source.idx)
                         || self
                             .sessions
                             .get(source.idx)
@@ -25248,14 +24599,13 @@ impl MuxDockApp {
                 })
                 .collect(),
         );
-        let dock_stats_sub = if (dock_telemetry_needed || scheduled_readiness_needed)
-            && !local_dock_sources.0.is_empty()
-        {
-            Subscription::run_with(local_dock_sources, local_dock_stats_stream)
-                .map(Message::DockStatsResult)
-        } else {
-            Subscription::none()
-        };
+        let dock_stats_sub =
+            if (dock_telemetry_needed || readiness_needed) && !local_dock_sources.0.is_empty() {
+                Subscription::run_with(local_dock_sources, local_dock_stats_stream)
+                    .map(Message::DockStatsResult)
+            } else {
+                Subscription::none()
+            };
 
         // Remote (SSH) dock stats — retain the 180s cadence in a serial
         // background stream. Tokio's first tick is immediate; only changed
@@ -25393,7 +24743,7 @@ impl MuxDockApp {
         // reads, but perform them inside one serial background stream. Stable
         // effective snapshots (including keep-on-None tail misses) emit no iced
         // message and therefore impose no standing full-window present cadence.
-        let remote_live_status_sub = if dock_telemetry_needed || scheduled_readiness_needed {
+        let remote_live_status_sub = if dock_telemetry_needed || readiness_needed {
             let remote_live_inputs = self.collect_remote_live_status_inputs();
             if remote_live_inputs.source.is_empty() {
                 Subscription::none()
@@ -25421,6 +24771,16 @@ impl MuxDockApp {
         } else {
             Subscription::none()
         };
+
+        // Session Connect: 1 s only while a connection or queue exists, or the
+        // dialog is open (its status column). The tick itself starts no process;
+        // transcript reads are tasks it returns on turn ends (ADR-0267).
+        let session_connect_sub =
+            if self.session_connect.has_work() || self.session_connect_dialog.is_some() {
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::SessionConnectTick)
+            } else {
+                Subscription::none()
+            };
 
         // Keep the deadline outside the connection Task itself. If that Task
         // is dropped or panics before producing a Message, the chooser still
@@ -25474,6 +24834,11 @@ impl MuxDockApp {
         // Keep the source window on IME Closed regardless of whether a widget
         // captured it. Every other event retains the ordinary uncaptured-event
         // semantics through cursor_events::non_cursor_event.
+        let ui_test_sub = if ui_test::enabled() {
+            Subscription::run(ui_test::stream).map(Message::UiTest)
+        } else {
+            Subscription::none()
+        };
         let app_events_sub = pending_native_overlay_sequence.map_or_else(
             || event::listen_with(app_event_message),
             |sequence| {
@@ -25484,8 +24849,6 @@ impl MuxDockApp {
         );
 
         Subscription::batch([
-            command_poll_sub,
-            session_host_sub,
             redraw_sub,
             auto_scroll_sub,
             shutdown_sub,
@@ -25499,6 +24862,7 @@ impl MuxDockApp {
             remote_live_status_sub,
             test_loop_sub,
             scheduled_input_sub,
+            session_connect_sub,
             live_share_start_watchdog_sub,
             live_share_join_watchdog_sub,
             update_check_sub,
@@ -25507,6 +24871,7 @@ impl MuxDockApp {
             live_share_join_captured_escape_sub,
             live_share_start_captured_escape_sub,
             agent_bridge_captured_escape_sub,
+            palette_captured_escape_sub,
             scheduled_input_keyboard_sub,
             agent_bridge_client_poll_sub,
             agent_bridge_host_poll_sub,
@@ -25516,6 +24881,7 @@ impl MuxDockApp {
             copilot_poll_sub,
             window_events,
             window_occlusion_sub,
+            ui_test_sub,
         ])
     }
 
@@ -25548,9 +24914,15 @@ impl MuxDockApp {
     }
 
     fn title(&self, _id: window::Id) -> String {
-        if !app_isolation_policy::current().external_work() {
+        let policy = app_isolation_policy::current();
+        if !policy.external_work() {
             return "MuxDock \u{2014} isolated".to_owned();
         }
+        let app = if policy.ui_test() {
+            "MuxDock UI test"
+        } else {
+            "MuxDock"
+        };
         // Surface the focused agent's live status so it's visible when the
         // window is unfocused or minimized (the in-app dock/status bar are
         // not). Format: "● Running — plan — MuxDock". Plain shells (no agent
@@ -25564,9 +24936,9 @@ impl MuxDockApp {
                     muxdock_ui::SemanticTone::Success => '\u{25CB}', // ○ done
                     _ => '\u{25CB}',                                 // ○ idle/muted
                 };
-                format!("{dot} {} \u{2014} {label} \u{2014} MuxDock", status.label())
+                format!("{dot} {} \u{2014} {label} \u{2014} {app}", status.label())
             }
-            None => "MuxDock".to_string(),
+            None => app.to_owned(),
         }
     }
 
@@ -25938,6 +25310,25 @@ fn captured_agent_bridge_escape(
     } else {
         None
     }
+}
+
+// The palette's search box captures Escape to unfocus itself, so without this
+// the palette closed only on a second Escape.
+#[allow(clippy::needless_pass_by_value)]
+fn captured_palette_escape(
+    event: Event,
+    status: event::Status,
+    window: window::Id,
+) -> Option<Message> {
+    (status == event::Status::Captured
+        && matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            })
+        ))
+    .then_some(Message::PaletteEscape(window))
 }
 
 // Focused editor/input widgets capture modal shortcuts before the app listener.
@@ -26505,6 +25896,77 @@ mod tests {
         );
     }
 
+    fn session_connect_dialog(window: window::Id) -> session_connect::SessionConnectDialogState {
+        session_connect::SessionConnectDialogState {
+            window,
+            session_idx: 0,
+            checked: std::collections::BTreeSet::new(),
+            initial: std::collections::BTreeSet::new(),
+            model: muxdock_ui::SessionConnectDialogModel::default(),
+        }
+    }
+
+    #[test]
+    fn session_connect_dialog_is_modal_in_its_window_and_closes_with_its_session() {
+        let mut app = MuxDockApp::new_inner();
+        let window = app.active_window_id().unwrap();
+        app.focused_window = Some(window);
+        let other = window::Id::unique();
+        app.windows.insert(other, main_window());
+
+        // No session in slot 0: nothing opens, the status bar says why.
+        drop(app.update(Message::SessionConnectOpen {
+            window,
+            session_idx: 0,
+        }));
+        assert!(app.session_connect_dialog.is_none());
+        assert!(app.status_flash.is_some());
+        assert!(!app.session_connect.has_work());
+
+        app.session_connect_dialog = Some(session_connect_dialog(window));
+        assert!(app.native_terminal_window_blocked_by_ui(window));
+        assert!(!app.native_terminal_window_blocked_by_ui(other));
+        assert!(app.modal_captures_tab());
+        drop(app.view(window));
+        drop(app.update(Message::SessionConnectCancel));
+        assert!(app.session_connect_dialog.is_none());
+        assert!(!app.native_terminal_window_blocked_by_ui(window));
+        assert!(!app.modal_captures_tab());
+
+        // A dialog whose session is gone closes on the next tick.
+        app.session_connect_dialog = Some(session_connect_dialog(window));
+        drop(app.update(Message::SessionConnectTick));
+        assert!(app.session_connect_dialog.is_none());
+
+        // Closing its window closes it too.
+        app.session_connect_dialog = Some(session_connect_dialog(other));
+        drop(app.update(Message::WindowClosed(other)));
+        assert!(app.session_connect_dialog.is_none());
+    }
+
+    #[test]
+    fn connected_sessions_stay_polled_while_the_dock_is_hidden() {
+        let mut app = MuxDockApp::new_inner();
+        assert!(app.background_readiness_targets().is_empty());
+        let info = |name: &str| session_connect::SessionInfo {
+            name: name.to_owned(),
+            tool: muxdock_core::tool::ToolKind::ClaudeCode,
+            project: name.to_owned(),
+            host: None,
+        };
+        app.session_connect
+            .connect(2, info("orchard"), 5, info("sparrow"))
+            .unwrap();
+        assert_eq!(
+            app.background_readiness_targets()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [2, 5]
+        );
+        app.session_connect_remove_session(2);
+        assert!(app.background_readiness_targets().is_empty());
+    }
+
     #[test]
     fn scheduled_input_inventory_hides_native_terminal_until_dismissed() {
         let mut app = MuxDockApp::new_inner();
@@ -26552,6 +26014,37 @@ mod tests {
         assert!((app.font_config.size_pt - font_before).abs() < f32::EPSILON);
         drop(app.update(Message::WindowClosed(window)));
         assert!(app.scheduled_input_dialog.is_none());
+    }
+
+    #[test]
+    fn escape_captured_by_the_palette_search_box_closes_the_palette() {
+        let mut app = MuxDockApp::new_inner();
+        let window = app.active_window_id().unwrap();
+        drop(app.open_palette(window));
+        assert!(app.palette.is_some());
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers: keyboard::Modifiers::empty(),
+            location: keyboard::Location::Standard,
+            text: None,
+            repeat: false,
+        });
+        // An uncaptured Escape already closes it through handle_key_press.
+        assert!(captured_palette_escape(escape.clone(), event::Status::Ignored, window).is_none());
+        let message = captured_palette_escape(escape, event::Status::Captured, window)
+            .expect("a captured Escape must reach the palette");
+
+        drop(app.update(Message::PaletteEscape(window::Id::unique())));
+        assert!(
+            app.palette.is_some(),
+            "Escape in another window keeps it open"
+        );
+        drop(app.update(message));
+        assert!(app.palette.is_none());
     }
 
     #[test]
@@ -29505,6 +28998,22 @@ mod tests {
     }
 
     #[test]
+    fn live_share_tls_prefers_hybrid_post_quantum_key_exchange() {
+        install_tls_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let groups: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "offered {groups:?}"
+        );
+    }
+
+    #[test]
     fn live_share_join_attempt_ignores_stale_and_completed_messages() {
         let mut dialog = live_share_join_dialog(7, true);
         assert!(dialog.matches_connecting_request(7));
@@ -29920,9 +29429,10 @@ mod tests {
             (pane.left, pane.top, pane.right, pane.bottom),
             (44, 28, 1_000, 676)
         );
+        // 956 px of pane minus the 12 px scrollbar lane (ADR-0269).
         assert_eq!(
             app.estimated_grid_for(window, Size::new(1_000.0, 700.0)),
-            Some((95, 30))
+            Some((94, 30))
         );
     }
 
@@ -30130,6 +29640,7 @@ mod tests {
             true,
             muxdock_platform::WINDOWS_HINTS,
             LiveShareMenuState::Idle,
+            None,
         );
 
         assert_eq!(enabled[0].label, "Copy");
@@ -30160,6 +29671,7 @@ mod tests {
             false,
             muxdock_platform::WINDOWS_HINTS,
             LiveShareMenuState::Idle,
+            None,
         );
         assert_eq!(disabled[1].label, "Insert selection");
         assert!(!disabled[1].enabled);
@@ -30172,11 +29684,45 @@ mod tests {
             true,
             muxdock_platform::MACOS_HINTS,
             LiveShareMenuState::Idle,
+            None,
         );
 
         assert_eq!(items[0].shortcut.as_deref(), Some("Cmd+C"));
         assert_eq!(items[2].shortcut.as_deref(), Some("Cmd+V"));
         assert_eq!(items[3].shortcut.as_deref(), Some("Cmd+Shift+A"));
+    }
+
+    #[test]
+    fn terminal_context_menu_offers_session_connect_for_agent_sessions() {
+        let window = window::Id::unique();
+        let label = "Connect to session…";
+        let agent = terminal_context_menu_items(
+            7,
+            false,
+            muxdock_platform::WINDOWS_HINTS,
+            LiveShareMenuState::Idle,
+            Some(window),
+        );
+        let connect = agent.iter().position(|item| item.label == label).unwrap();
+        assert!(agent[connect].enabled);
+        assert!(matches!(
+            agent[connect].on_activate,
+            Message::SessionConnectOpen { window: w, session_idx: 7 } if w == window
+        ));
+        assert!(matches!(
+            agent[connect - 1].on_activate,
+            Message::OpenTestRequest(7)
+        ));
+
+        let shell = terminal_context_menu_items(
+            7,
+            false,
+            muxdock_platform::WINDOWS_HINTS,
+            LiveShareMenuState::Idle,
+            None,
+        );
+        assert!(shell.iter().all(|item| item.label != label));
+        assert_eq!(shell.len() + 1, agent.len());
     }
 
     #[test]
@@ -30212,6 +29758,7 @@ mod tests {
                 viewers: 2,
                 active: 1,
             },
+            None,
         );
 
         assert!(
@@ -30236,6 +29783,7 @@ mod tests {
             false,
             muxdock_platform::WINDOWS_HINTS,
             LiveShareMenuState::Ended("broker disconnected".to_owned()),
+            None,
         );
         assert!(ended.iter().any(|item| {
             item.label == "Live Share ended: broker disconnected" && !item.enabled
@@ -30253,6 +29801,7 @@ mod tests {
             false,
             muxdock_platform::WINDOWS_HINTS,
             LiveShareMenuState::RelayEnded("host unavailable".to_owned()),
+            None,
         );
 
         assert!(items.iter().any(|item| {
@@ -30616,6 +30165,68 @@ mod tests {
         let bytes = crate::terminal_handler::terminal_text_bytes("/clear", true);
 
         assert_eq!(tracker.observe_bytes(&bytes), None);
+        assert_eq!(
+            tracker.observe_bytes(b"\r"),
+            Some(CodexThreadGesture::NewChat)
+        );
+    }
+
+    #[test]
+    fn codex_input_tracker_submits_on_a_lone_win32_enter() {
+        let mut tracker = CodexInputTracker::default();
+        let enter = crate::terminal_handler::terminal_text_bytes("\n", true);
+
+        assert_eq!(
+            tracker.observe_bytes(&crate::terminal_handler::terminal_text_bytes("/new", true)),
+            None
+        );
+        assert_eq!(
+            tracker.observe_bytes(&enter),
+            Some(CodexThreadGesture::NewChat)
+        );
+        assert_eq!(
+            tracker.observe_bytes(&crate::terminal_handler::terminal_text_bytes(
+                "/resume", true
+            )),
+            None
+        );
+        assert_eq!(
+            tracker.observe_bytes(&enter),
+            Some(CodexThreadGesture::Resume)
+        );
+    }
+
+    #[test]
+    fn codex_input_tracker_keeps_win32_newlines_inside_a_paste() {
+        let mut tracker = CodexInputTracker::default();
+
+        assert_eq!(
+            tracker.observe_bytes(&crate::terminal_handler::terminal_text_bytes(
+                "/new\nnot a command",
+                true
+            )),
+            None
+        );
+        assert_eq!(tracker.observe_bytes(b"\r"), None);
+    }
+
+    #[test]
+    fn injected_prompt_does_not_hide_the_next_typed_command() {
+        // A Session Connect or scheduled prompt in DEC mode 9001: text as key
+        // records, then Enter as its own record write. A physical `/new`
+        // typed next must still count (UI test, 2026-12-05).
+        let mut tracker = CodexInputTracker::default();
+        tracker.observe_bytes(&crate::terminal_handler::terminal_text_bytes(
+            "Reply with the word alpha in lowercase",
+            true,
+        ));
+        assert_eq!(
+            tracker.observe_bytes(&crate::terminal_handler::terminal_text_bytes("\n", true)),
+            None
+        );
+        for byte in b"/new" {
+            assert_eq!(tracker.observe_bytes(&[*byte]), None);
+        }
         assert_eq!(
             tracker.observe_bytes(b"\r"),
             Some(CodexThreadGesture::NewChat)

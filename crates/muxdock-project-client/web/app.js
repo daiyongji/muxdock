@@ -1,4 +1,4 @@
-import { DeviceStore, SecureChannel, BoundedFrameAssembler, FRAME_MAX_BYTES, hex, hostId, inviteUrl, parseInvite, randomId, unhex } from "./crypto.js";
+import { DeviceStore, SecureChannel, BoundedFrameAssembler, FRAME_MAX_BYTES, hex, hostId, hybridNonce, inviteUrl, offersHybrid, parseInvite, randomId, unhex } from "./crypto.js";
 
 const TOOL_NAMES = { claude: "Claude Code", codex: "Codex", open_code: "OpenCode" };
 const STATUS_NAMES = { starting: "启动中", running: "运行中", exited: "已结束", interrupted: "中断 / 待确认", archived: "已归档" };
@@ -40,17 +40,25 @@ export class ProjectConnection {
   async connect(route, identity) {
     const routingId = await hostId(route.host_public_key);
     if (this.closed) throw new Error("连接已取消。");
-    const peerNonce = randomId();
+    const peerNonce = hybridNonce();
     this.socket = new WebSocket(route.broker_url);
     this.onState("connecting");
     return new Promise((resolve, reject) => {
       let connectionId = null;
       let helloSeen = false;
+      let awaitingOffer = false;
       let completed = false;
       const timeout = setTimeout(() => fail(new Error("主机连接超时，请确认服务器在线。")), 15000);
       const fail = error => {
         if (!completed) { completed = true; clearTimeout(timeout); reject(error); }
         this.close();
+      };
+      const finish = () => {
+        this.ready = true; completed = true; clearTimeout(timeout);
+        this.heartbeat = setInterval(() => {
+          if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: "ping" }));
+        }, 20000);
+        this.onState("authenticating"); resolve();
       };
       this.socket.onopen = () => this.socket.send(JSON.stringify({ type: "join", version: 1,
         host_id: routingId, device_public_key: identity.publicHex, peer_nonce: peerNonce }));
@@ -72,11 +80,16 @@ export class ProjectConnection {
             this.channel = await SecureChannel.create(identity, route.host_public_key,
               { connection_id: connectionId, peer_nonce: peerNonce, host_nonce: envelope.host_nonce });
             if (this.closed) throw new Error("连接已取消。");
-            this.ready = true; completed = true; clearTimeout(timeout);
-            this.heartbeat = setInterval(() => {
-              if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: "ping" }));
-            }, 20000);
-            this.onState("authenticating"); resolve();
+            // A Host that tagged its nonce sends its hybrid offer next (ADR-0271).
+            if (offersHybrid(envelope.host_nonce)) { awaitingOffer = true; return; }
+            finish();
+          } else if (awaitingOffer) {
+            if (envelope.type !== "from_host") throw new Error("主机没有完成安全升级。");
+            const answer = await this.channel.acceptHybridOffer(envelope.frame);
+            if (this.closed) throw new Error("连接已取消。");
+            this.socket.send(JSON.stringify({ type: "to_host", frame: answer }));
+            awaitingOffer = false;
+            finish();
           } else if (envelope.type === "from_host" || envelope.type === "from_host_chunk") {
             if (!this.ready || !this.channel) throw new Error("主机尚未完成安全连接。");
             if (envelope.type === "from_host" && this.assembler.isPending) throw new Error("消息分片被其他消息打断。");

@@ -1,4 +1,6 @@
 // Browser-native shared-project v1 crypto. No keys or capabilities are logged.
+import { CIPHERTEXT_BYTES, ENCAPSULATION_KEY_BYTES, encapsulate } from "./mlkem.js";
+
 export const FRAME_MAX_BYTES = 512 * 1024;
 export const PLAINTEXT_MAX_BYTES = 12 * 1024 * 1024 - 4096;
 export const CIPHERTEXT_CHUNK_MAX_BYTES = 64 * 1024;
@@ -7,6 +9,10 @@ const MAX_FRAMES = 2 ** 32;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const subtle = () => globalThis.crypto.subtle;
+// Hybrid post-quantum upgrade (ADR-0271). A tagged nonce says "I upgrade";
+// nonces are bound into the channel keys, so a stripped tag fails closed.
+const HYBRID_DOMAIN = encoder.encode("muxdock-project/hybrid/v1\0");
+const HYBRID_NONCE_TAG = encoder.encode("mxpq-mlkem768-v1");
 
 export function hex(bytes) {
   return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -21,6 +27,20 @@ export function unhex(text, length) {
 
 export function randomId(bytes = 32) {
   return hex(globalThis.crypto.getRandomValues(new Uint8Array(bytes)));
+}
+
+/** A fresh endpoint nonce that advertises the hybrid upgrade. */
+export function hybridNonce() {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  bytes.set(HYBRID_NONCE_TAG);
+  return hex(bytes);
+}
+
+export function offersHybrid(nonce) {
+  try {
+    const bytes = unhex(nonce, 32);
+    return HYBRID_NONCE_TAG.every((byte, index) => bytes[index] === byte);
+  } catch { return false; }
 }
 
 function concat(...arrays) {
@@ -102,14 +122,24 @@ export async function createDevice() {
   return { privateKey: pair.privateKey, publicHex: hex(await subtle().exportKey("raw", pair.publicKey)) };
 }
 
+async function directionalKeys(material, salt) {
+  const derive = info => subtle().deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: encoder.encode(info) },
+    material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const [hostKey, peerKey] = await Promise.all([derive("host-to-peer"), derive("peer-to-host")]);
+  return { hostKey, peerKey };
+}
+
 export class SecureChannel {
-  constructor(sendKey, receiveKey, binding, side) {
+  constructor(sendKey, receiveKey, binding, side, staticShared = null) {
     this.sendKey = sendKey;
     this.receiveKey = receiveKey;
     this.binding = binding;
     this.side = side;
     this.sendSequence = 0;
     this.receiveSequence = 0;
+    // The static ECDH secret is kept only until a hybrid upgrade mixes it in.
+    this.staticShared = staticShared;
+    this.hybrid = false;
   }
 
   static async create(identity, remotePublic, context, side = "peer") {
@@ -124,13 +154,50 @@ export class SecureChannel {
       unhex(context.connection_id, 32), unhex(context.peer_nonce, 32), unhex(context.host_nonce, 32));
     const shared = new Uint8Array(await subtle().deriveBits({ name: "ECDH", public: remote }, identity.privateKey, 256));
     const material = await subtle().importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    shared.fill(0);
-    const salt = await subtle().digest("SHA-256", binding);
-    const derive = info => subtle().deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: encoder.encode(info) },
-      material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-    const [hostKey, peerKey] = await Promise.all([derive("host-to-peer"), derive("peer-to-host")]);
+    const { hostKey, peerKey } = await directionalKeys(material, await subtle().digest("SHA-256", binding));
     return new SecureChannel(side === "peer" ? peerKey : hostKey,
-      side === "peer" ? hostKey : peerKey, binding, side);
+      side === "peer" ? hostKey : peerKey, binding, side, shared);
+  }
+
+  /**
+   * Peer: open the Host's first frame as its hybrid offer, seal the answer as
+   * the first peer frame and switch both directions to keys derived from the
+   * static ECDH, ephemeral ECDH and ML-KEM-768 secrets. Send the returned
+   * frame before any request. `testInputs` ({ ephemeral, message }) is for
+   * the deterministic fixture test only.
+   */
+  async acceptHybridOffer(frame, testInputs = null) {
+    if (this.side !== "peer" || this.hybrid || this.sendSequence !== 0 || this.receiveSequence !== 0 || !this.staticShared) {
+      throw new Error("安全升级顺序不正确。");
+    }
+    const offer = JSON.parse(await this.open(frame));
+    if (!offer || offer.type !== "hybrid_offer" || Object.keys(offer).length !== 3) throw new Error("主机的安全升级消息不正确。");
+    const hostEphemeralRaw = unhex(offer.ephemeral_public_key, 65);
+    const hostEphemeral = await publicKey(hostEphemeralRaw);
+    const encapsulationKey = fromBase64(offer.encapsulation_key, ENCAPSULATION_KEY_BYTES);
+    if (encapsulationKey.length !== ENCAPSULATION_KEY_BYTES) throw new Error("主机的安全升级消息不正确。");
+    let ephemeral = testInputs?.ephemeral;
+    if (!ephemeral) {
+      const pair = await subtle().generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+      ephemeral = { privateKey: pair.privateKey, publicHex: hex(await subtle().exportKey("raw", pair.publicKey)) };
+    }
+    const message = testInputs?.message ?? globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const { ciphertext, sharedSecret } = encapsulate(encapsulationKey, message);
+    message.fill(0);
+    const ephemeralShared = new Uint8Array(await subtle().deriveBits({ name: "ECDH", public: hostEphemeral }, ephemeral.privateKey, 256));
+    const answer = await this.seal(JSON.stringify({ type: "hybrid_answer", ephemeral_public_key: ephemeral.publicHex, ciphertext: toBase64(ciphertext) }));
+    const transcript = concat(HYBRID_DOMAIN, this.binding, hostEphemeralRaw, encapsulationKey,
+      unhex(ephemeral.publicHex, 65), ciphertext);
+    const ikm = concat(this.staticShared, ephemeralShared, sharedSecret);
+    this.staticShared.fill(0); this.staticShared = null; ephemeralShared.fill(0); sharedSecret.fill(0);
+    const material = await subtle().importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+    ikm.fill(0);
+    const salt = new Uint8Array(await subtle().digest("SHA-256", transcript));
+    const { hostKey, peerKey } = await directionalKeys(material, salt);
+    this.sendKey = peerKey; this.receiveKey = hostKey;
+    this.binding = concat(HYBRID_DOMAIN, salt);
+    this.sendSequence = 0; this.receiveSequence = 0; this.hybrid = true;
+    return answer;
   }
 
   aad(sending, sequence) {

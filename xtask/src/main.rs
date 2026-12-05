@@ -38,6 +38,7 @@ use std::process::{Command, ExitCode};
 use sha2::{Digest as _, Sha256};
 
 mod notices;
+mod ui_test_mcp;
 
 const TARGETS: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-musl", "muxdock-helper"),
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
         }
         "helper-cli" => helper_cli(args.collect()),
         "third-party-notices" => exit(notices::generate(&workspace_root())),
+        "ui-test-mcp" => ui_test_mcp::run(&workspace_root()),
         _ => usage(),
     }
 }
@@ -140,7 +142,7 @@ fn exit(ok: bool) -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("usage: cargo xtask <command>");
     eprintln!(
-        "commands: package, cross-build-helper, package-helper, package-helpers, package-web, bump-patch, release-build, store-msix-version, render-store-assets, verify-windows-runtime, verify-windows-msi, update-manifest, helper-cli, third-party-notices"
+        "commands: package, cross-build-helper, package-helper, package-helpers, package-web, bump-patch, release-build, store-msix-version, render-store-assets, verify-windows-runtime, verify-windows-msi, update-manifest, helper-cli, third-party-notices, ui-test-mcp"
     );
     ExitCode::from(2)
 }

@@ -51,7 +51,7 @@ async function pageIn(context) {
 }
 
 try {
-  for (const name of ["index.html", "app.js", "crypto.js", "style.css"]) {
+  for (const name of ["index.html", "app.js", "crypto.js", "mlkem.js", "style.css"]) {
     const response = await fetch(`${origin.origin}/projects${name === "index.html" ? "" : `/${name}`}`, { cache: "no-store" });
     if (!response.ok) throw new Error(`Fixture Broker did not serve ${name}.`);
     const expected = await readFile(new URL(`../${name}`, import.meta.url));

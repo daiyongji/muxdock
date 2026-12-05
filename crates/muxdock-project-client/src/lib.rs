@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use muxdock_project_proto::{
     PROJECT_PROTOCOL_VERSION, RELAY_FRAME_MAX_BYTES,
     api::{ApiError, ApiResult, Command, ErrorCode, Event, HostMessage, Request},
-    crypto::{ChannelContext, KeyPair, SecureChannel, host_id, random_secret},
+    crypto::{ChannelContext, KeyPair, SecureChannel, host_id, hybrid_nonce, random_secret},
     framing::{BoundedFrameAssembler, FrameChunk},
     invite::{ProjectInvite, validate_broker_url},
     relay::{ClientToRelay, RelayToClient},
@@ -197,6 +197,7 @@ pub async fn connect_endpoint(
     }
     // The desktop dependency graph enables both AWS-LC and ring. Install an
     // explicit provider before the first WSS connection; preserve an existing one.
+    // AWS-LC offers hybrid X25519MLKEM768 first (ADR-0270).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (socket, channel, connection_id) = timeout(
         options.handshake_timeout,
@@ -237,8 +238,8 @@ async fn establish(
     let (mut socket, _) = connect_async_with_config(broker_url, Some(config), false)
         .await
         .map_err(|_| unavailable("could not connect to project relay"))?;
-    let peer_nonce =
-        random_secret().map_err(|_| unavailable("handshake randomness unavailable"))?;
+    // A tagged nonce asks the Host for the hybrid post-quantum upgrade (ADR-0271).
+    let peer_nonce = hybrid_nonce().map_err(|_| unavailable("handshake randomness unavailable"))?;
     let join = ClientToRelay::Join {
         version: PROJECT_PROTOCOL_VERSION,
         host_id,
@@ -257,8 +258,17 @@ async fn establish(
         peer_nonce,
         host_nonce,
     };
-    let channel = SecureChannel::new_peer(device, host_public_key, &context)
+    let mut channel = SecureChannel::new_peer(device, host_public_key, &context)
         .map_err(|_| unavailable("invalid project channel handshake"))?;
+    if context.hybrid() {
+        let RelayToClient::FromHost { frame } = receive(&mut socket).await? else {
+            return Err(unavailable("Host did not start the post-quantum upgrade"));
+        };
+        let answer = channel
+            .accept_hybrid_offer(&frame)
+            .map_err(|_| unavailable("invalid post-quantum upgrade from the Host"))?;
+        send(&mut socket, &ClientToRelay::ToHost { frame: answer }).await?;
+    }
     Ok((socket, channel, context.connection_id))
 }
 

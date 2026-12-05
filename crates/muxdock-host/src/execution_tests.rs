@@ -221,6 +221,7 @@ fn peer(
             }),
             attached: BTreeMap::new(),
             connected_at_ms: now_ms(),
+            hybrid: None,
         },
     );
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
@@ -574,4 +575,46 @@ fn pty_fixture() {
         println!("fixture:{line}");
         let _ = io::stdout().flush();
     }
+}
+
+#[tokio::test]
+async fn runner_compresses_its_snapshot_and_keeps_it_compressed_after_exit() -> TestResult {
+    use muxdock_session_runner::protocol::{COMPRESSED_SNAPSHOT_FILE, LEGACY_SNAPSHOT_FILE};
+    let (mut fixture, mut host) = Fixture::start()?;
+    await_state(&mut host, SessionStatus::Running).await?;
+    await_output(&mut host, "host-recovery-ready").await?;
+    let RunnerReply::CompressedSnapshot { snapshot } = api(
+        "compressed snapshot",
+        host.runner(SESSION, RunnerCommand::CompressedSnapshot)
+            .await,
+    )?
+    else {
+        return Err("runner did not compress its snapshot".into());
+    };
+    let RunnerReply::Snapshot { snapshot: legacy } = api(
+        "legacy snapshot",
+        host.runner(SESSION, RunnerCommand::Snapshot).await,
+    )?
+    else {
+        return Err("runner dropped the legacy snapshot".into());
+    };
+    assert_eq!(snapshot.base_terminal_seq, legacy.base_terminal_seq.get());
+    assert_eq!(snapshot.payload.decode()?, *legacy);
+    let record = host
+        .store
+        .state
+        .sessions
+        .get(SESSION)
+        .ok_or("missing session")?
+        .clone();
+    let (after, payload) = api("bootstrap", host.bootstrap(SESSION, RUN, &record).await)?;
+    assert_eq!(after, snapshot.base_terminal_seq);
+    assert_eq!(payload, snapshot.payload);
+    finish_fixture(&mut host, &mut fixture).await?;
+    let run = fixture.state.join("runs").join(RUN);
+    let stored: muxdock_session_runner::protocol::CompressedSnapshot =
+        serde_json::from_slice(&std::fs::read(run.join(COMPRESSED_SNAPSHOT_FILE))?)?;
+    stored.payload.decode()?;
+    assert!(!run.join(LEGACY_SNAPSHOT_FILE).exists());
+    Ok(())
 }

@@ -328,7 +328,17 @@ impl MuxDockApp {
             || self
                 .active_window_id()
                 .is_some_and(|window| self.scheduled_input_overlay_visible_in(window))
+            || self.session_connect_dialog_visible_in_active_window()
             || self.close_confirmation_open
+    }
+
+    /// The Session Connect dialog is open in the active window (ADR-0267).
+    fn session_connect_dialog_visible_in_active_window(&self) -> bool {
+        self.active_window_id().is_some_and(|window| {
+            self.session_connect_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.window == window)
+        })
     }
 
     pub(crate) fn handle_key_press(
@@ -424,6 +434,23 @@ impl MuxDockApp {
                 Some(TabFocus::Next) => iced::widget::operation::focus_next(),
                 Some(TabFocus::Previous) => iced::widget::operation::focus_previous(),
                 None => Task::none(),
+            };
+        }
+
+        // The Session Connect dialog owns the keyboard in its window: Escape
+        // cancels, Enter applies, and nothing reaches the terminal behind it.
+        if self.session_connect_dialog_visible_in_active_window() {
+            use keyboard::key::{Key, Named};
+            if let Some(dir) = tab_focus(key, modifiers, true) {
+                return match dir {
+                    TabFocus::Next => iced::widget::operation::focus_next(),
+                    TabFocus::Previous => iced::widget::operation::focus_previous(),
+                };
+            }
+            return match key {
+                Key::Named(Named::Escape) => Task::done(Message::SessionConnectCancel),
+                Key::Named(Named::Enter) => Task::done(Message::SessionConnectApply),
+                _ => Task::none(),
             };
         }
 
@@ -619,28 +646,6 @@ impl MuxDockApp {
 
         // Window-level chords first.
         if let Some(action) = self.shortcut_bindings.chord(key, modifiers, location) {
-            let unfocus_manager_text = self
-                .active_window_id()
-                .filter(|window| {
-                    self.manager_browser_owns_keyboard(*window)
-                        && self
-                            .windows
-                            .get(window)
-                            .is_some_and(|state| state.manager_setup.visible())
-                })
-                .filter(|_| {
-                    matches!(
-                        action,
-                        input::Chord::SplitHorizontal
-                            | input::Chord::SplitVertical
-                            | input::Chord::CloseFocused
-                            | input::Chord::FocusLeft
-                            | input::Chord::FocusRight
-                            | input::Chord::FocusUp
-                            | input::Chord::FocusDown
-                            | input::Chord::NewTab
-                    )
-                });
             match action {
                 input::Chord::SplitHorizontal => self.split_focused(SplitDir::Horizontal),
                 input::Chord::SplitVertical => self.split_focused(SplitDir::Vertical),
@@ -665,26 +670,12 @@ impl MuxDockApp {
                 input::Chord::FontReset => {
                     return self.reset_terminal_zoom(self.focused_session_idx());
                 }
-                input::Chord::NewTab => {
-                    let create = Task::done(Message::NewTab);
-                    return if let Some(window_id) = unfocus_manager_text {
-                        Task::batch([crate::manager_setup_app::unfocus_text(window_id), create])
-                    } else {
-                        create
-                    };
-                }
+                input::Chord::NewTab => return Task::done(Message::NewTab),
                 input::Chord::CommandPalette => return Task::done(Message::PaletteOpen),
                 input::Chord::OpenSettings => return Task::done(Message::SettingsOpen),
             }
 
-            return unfocus_manager_text
-                .map_or_else(Task::none, crate::manager_setup_app::unfocus_text);
-        }
-
-        if !self.modal_captures_tab()
-            && let Some(task) = self.handle_manager_browser_key(key, modifiers)
-        {
-            return task;
+            return Task::none();
         }
 
         // Selection / clipboard chords; see `clipboard_chord`.
@@ -1626,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn manager_ctrl_g_uses_production_bel_even_in_win32_mode() {
+    fn ctrl_g_uses_production_bel_even_in_win32_mode() {
         let key = keyboard::Key::Character("g".into());
         for win32_input_mode in [false, true] {
             for decckm in [false, true] {

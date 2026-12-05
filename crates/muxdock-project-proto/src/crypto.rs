@@ -4,6 +4,14 @@
 //! the relay routing ID. A malicious relay cannot restore an old channel by
 //! replaying its connection ID. The invite pins the Host's static public key;
 //! the Host binds the authenticated device key to project capabilities.
+//!
+//! When both endpoint nonces carry [`HYBRID_NONCE_TAG`], the first frame in
+//! each direction upgrades the channel (ADR-0271): the Host offers ephemeral
+//! P-256 and ML-KEM-768 keys, the peer answers with its ephemeral P-256 key
+//! and an ML-KEM ciphertext, and both switch to keys derived from the static
+//! ECDH, ephemeral ECDH and ML-KEM secrets together. Recorded traffic then
+//! stays confidential against a future quantum computer, and a later identity
+//! key compromise no longer exposes it.
 
 use aes_gcm::{
     Aes256Gcm,
@@ -13,6 +21,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hkdf::{
     Hkdf,
     hmac::{Hmac, Mac},
+};
+use ml_kem::{
+    B32, DecapsulationKey768, EncapsulationKey768, Key, Seed,
+    kem::{Decapsulate, KeyExport},
+    ml_kem_768::Ciphertext as KemCiphertext,
 };
 use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
 use serde::{Deserialize, Serialize};
@@ -26,6 +39,14 @@ const DATA_DOMAIN: &[u8] = b"muxdock-project/data/v1\0";
 const PROOF_DOMAIN: &[u8] = b"muxdock-project/host-proof/v1\0";
 const HOST_DIRECTION: &[u8] = b"host-to-peer";
 const PEER_DIRECTION: &[u8] = b"peer-to-host";
+const HYBRID_DOMAIN: &[u8] = b"muxdock-project/hybrid/v1\0";
+/// Leading bytes of an endpoint nonce whose sender performs the hybrid upgrade.
+///
+/// Nonces are part of the channel binding, so a relay that strips the tag
+/// changes the keys and the channel fails closed.
+pub const HYBRID_NONCE_TAG: [u8; 16] = *b"mxpq-mlkem768-v1";
+const ENCAPSULATION_KEY_BYTES: usize = 1184;
+const KEM_CIPHERTEXT_BYTES: usize = 1088;
 // Well below JavaScript's safe-integer boundary and bounded AES-GCM key usage.
 const MAX_CHANNEL_FRAMES: u64 = 1 << 32;
 
@@ -38,6 +59,7 @@ pub enum CryptoError {
     Replay,
     TooLarge,
     Exhausted,
+    Handshake,
 }
 
 impl fmt::Display for CryptoError {
@@ -50,6 +72,7 @@ impl fmt::Display for CryptoError {
             Self::Replay => "unexpected or replayed frame sequence",
             Self::TooLarge => "encrypted frame exceeds size limit",
             Self::Exhausted => "channel sequence exhausted; reconnect required",
+            Self::Handshake => "unexpected or malformed post-quantum upgrade",
         })
     }
 }
@@ -167,6 +190,96 @@ pub struct ChannelContext {
     pub host_nonce: String,
 }
 
+impl ChannelContext {
+    /// Both endpoints advertised the hybrid post-quantum upgrade.
+    #[must_use]
+    pub fn hybrid(&self) -> bool {
+        offers_hybrid(&self.peer_nonce) && offers_hybrid(&self.host_nonce)
+    }
+}
+
+/// A fresh endpoint nonce that advertises the hybrid upgrade: the 16-byte
+/// [`HYBRID_NONCE_TAG`] followed by 128 random bits, as 64 hex characters.
+/// # Errors
+/// Returns an error if OS randomness is unavailable.
+pub fn hybrid_nonce() -> Result<String, CryptoError> {
+    let mut bytes = [0_u8; 32];
+    bytes[..16].copy_from_slice(&HYBRID_NONCE_TAG);
+    getrandom::fill(&mut bytes[16..]).map_err(|_| CryptoError::Random)?;
+    Ok(encode_hex(&bytes))
+}
+
+/// Whether an endpoint nonce advertises the hybrid upgrade.
+#[must_use]
+pub fn offers_hybrid(nonce: &str) -> bool {
+    decode_hex(nonce, 32).is_ok_and(|bytes| bytes[..16] == HYBRID_NONCE_TAG)
+}
+
+/// The Host's first frame on a hybrid channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridOffer {
+    /// Ephemeral P-256 key, uncompressed SEC1 as 130 hex characters.
+    pub ephemeral_public_key: String,
+    /// ML-KEM-768 encapsulation key, standard base64 of 1184 bytes.
+    pub encapsulation_key: String,
+}
+
+/// The peer's first frame on a hybrid channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridAnswer {
+    /// Ephemeral P-256 key, uncompressed SEC1 as 130 hex characters.
+    pub ephemeral_public_key: String,
+    /// ML-KEM-768 ciphertext, standard base64 of 1088 bytes.
+    pub ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HybridMessage {
+    HybridOffer(HybridOffer),
+    HybridAnswer(HybridAnswer),
+}
+
+/// The Host's ephemeral secrets for one hybrid upgrade. Never serialized or
+/// reused: each connection generates its own and drops it after the upgrade.
+pub struct HybridHostSecret {
+    ephemeral: KeyPair,
+    kem: DecapsulationKey768,
+    offer: HybridOffer,
+}
+
+impl HybridHostSecret {
+    /// Generate fresh ephemeral P-256 and ML-KEM-768 keys.
+    /// # Errors
+    /// Returns an error if OS randomness is unavailable.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let ephemeral = KeyPair::generate()?;
+        let mut seed = Zeroizing::new([0_u8; 64]);
+        getrandom::fill(seed.as_mut()).map_err(|_| CryptoError::Random)?;
+        Ok(Self::from_parts(ephemeral, &seed))
+    }
+
+    fn from_parts(ephemeral: KeyPair, seed: &[u8; 64]) -> Self {
+        let kem = DecapsulationKey768::from_seed(Seed::from(*seed));
+        let offer = HybridOffer {
+            ephemeral_public_key: ephemeral.public_key_hex(),
+            encapsulation_key: STANDARD.encode(kem.encapsulation_key().to_bytes()),
+        };
+        Self {
+            ephemeral,
+            kem,
+            offer,
+        }
+    }
+
+    #[must_use]
+    pub const fn offer(&self) -> &HybridOffer {
+        &self.offer
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelSide {
     Host,
@@ -190,6 +303,9 @@ pub struct SecureChannel {
     side: ChannelSide,
     send_seq: u64,
     receive_seq: u64,
+    /// Static ECDH secret, kept until a hybrid upgrade mixes it into new keys.
+    static_shared: Option<Zeroizing<[u8; 32]>>,
+    hybrid: bool,
 }
 
 impl SecureChannel {
@@ -242,6 +358,8 @@ impl SecureChannel {
             ChannelSide::Host => (host_key, peer_key),
             ChannelSide::Peer => (peer_key, host_key),
         };
+        let mut static_shared = Zeroizing::new([0_u8; 32]);
+        static_shared.copy_from_slice(shared.raw_secret_bytes().as_ref());
         Ok(Self {
             send_key,
             receive_key,
@@ -249,7 +367,189 @@ impl SecureChannel {
             side,
             send_seq: 0,
             receive_seq: 0,
+            static_shared: Some(static_shared),
+            hybrid: false,
         })
+    }
+
+    /// Whether this channel completed the hybrid post-quantum upgrade.
+    #[must_use]
+    pub const fn is_hybrid(&self) -> bool {
+        self.hybrid
+    }
+
+    /// Host: seal the offer as the first Host frame of a hybrid channel.
+    /// # Errors
+    /// Rejects a Peer channel, a channel that already sent or received a
+    /// frame, or OS random failures.
+    pub fn seal_hybrid_offer(
+        &mut self,
+        secret: &HybridHostSecret,
+    ) -> Result<SealedFrame, CryptoError> {
+        if self.side != ChannelSide::Host
+            || self.hybrid
+            || self.send_seq != 0
+            || self.receive_seq != 0
+        {
+            return Err(CryptoError::Handshake);
+        }
+        let message = serde_json::to_vec(&HybridMessage::HybridOffer(secret.offer.clone()))
+            .map_err(|_| CryptoError::InvalidEncoding)?;
+        self.seal(&message)
+    }
+
+    /// Host: open the peer's first frame as its answer to the sealed offer and
+    /// switch both directions to the hybrid keys.
+    /// # Errors
+    /// Rejects anything but the expected answer, which leaves the channel
+    /// unusable; the caller must drop the connection.
+    pub fn finish_hybrid(
+        &mut self,
+        secret: &HybridHostSecret,
+        frame: &SealedFrame,
+    ) -> Result<(), CryptoError> {
+        if self.side != ChannelSide::Host
+            || self.hybrid
+            || self.send_seq != 1
+            || self.receive_seq != 0
+        {
+            return Err(CryptoError::Handshake);
+        }
+        let plaintext = self.open(frame)?;
+        let Ok(HybridMessage::HybridAnswer(answer)) = serde_json::from_slice(&plaintext) else {
+            return Err(CryptoError::Handshake);
+        };
+        let peer_ephemeral_bytes = decode_hex(&answer.ephemeral_public_key, 65)?;
+        let peer_ephemeral = parse_public_key(&answer.ephemeral_public_key)?;
+        let ciphertext = decode_exact_base64(&answer.ciphertext, KEM_CIPHERTEXT_BYTES)?;
+        let kem_ciphertext = KemCiphertext::try_from(ciphertext.as_slice())
+            .map_err(|_| CryptoError::InvalidEncoding)?;
+        let kem_shared = secret.kem.decapsulate(&kem_ciphertext);
+        let ephemeral_shared = diffie_hellman(
+            secret.ephemeral.secret.to_nonzero_scalar(),
+            peer_ephemeral.as_affine(),
+        );
+        let transcript = self.hybrid_transcript(
+            &decode_hex(&secret.offer.ephemeral_public_key, 65)?,
+            &decode_exact_base64(&secret.offer.encapsulation_key, ENCAPSULATION_KEY_BYTES)?,
+            &peer_ephemeral_bytes,
+            &ciphertext,
+        );
+        self.switch_to_hybrid(
+            &transcript,
+            ephemeral_shared.raw_secret_bytes().as_ref(),
+            kem_shared.as_ref(),
+        )
+    }
+
+    /// Peer: open the Host's first frame as its hybrid offer, seal the answer
+    /// as the first peer frame, and switch both directions to the hybrid
+    /// keys. Send the returned frame before any request.
+    /// # Errors
+    /// Rejects anything but the expected offer, which leaves the channel
+    /// unusable; the caller must drop the connection.
+    pub fn accept_hybrid_offer(&mut self, frame: &SealedFrame) -> Result<SealedFrame, CryptoError> {
+        let ephemeral = KeyPair::generate()?;
+        let mut message = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(message.as_mut()).map_err(|_| CryptoError::Random)?;
+        self.accept_hybrid_offer_with(frame, &ephemeral, &message)
+    }
+
+    fn accept_hybrid_offer_with(
+        &mut self,
+        frame: &SealedFrame,
+        ephemeral: &KeyPair,
+        message: &[u8; 32],
+    ) -> Result<SealedFrame, CryptoError> {
+        if self.side != ChannelSide::Peer
+            || self.hybrid
+            || self.send_seq != 0
+            || self.receive_seq != 0
+        {
+            return Err(CryptoError::Handshake);
+        }
+        let plaintext = self.open(frame)?;
+        let Ok(HybridMessage::HybridOffer(offer)) = serde_json::from_slice(&plaintext) else {
+            return Err(CryptoError::Handshake);
+        };
+        let host_ephemeral_bytes = decode_hex(&offer.ephemeral_public_key, 65)?;
+        let host_ephemeral = parse_public_key(&offer.ephemeral_public_key)?;
+        let encapsulation_key =
+            decode_exact_base64(&offer.encapsulation_key, ENCAPSULATION_KEY_BYTES)?;
+        let key = Key::<EncapsulationKey768>::try_from(encapsulation_key.as_slice())
+            .map_err(|_| CryptoError::InvalidKey)?;
+        let key = EncapsulationKey768::new(&key).map_err(|_| CryptoError::InvalidKey)?;
+        let (kem_ciphertext, kem_shared) = key.encapsulate_deterministic(&B32::from(*message));
+        let ephemeral_shared = diffie_hellman(
+            ephemeral.secret.to_nonzero_scalar(),
+            host_ephemeral.as_affine(),
+        );
+        let answer = HybridAnswer {
+            ephemeral_public_key: ephemeral.public_key_hex(),
+            ciphertext: STANDARD.encode(kem_ciphertext.as_slice()),
+        };
+        let sealed = self.seal(
+            &serde_json::to_vec(&HybridMessage::HybridAnswer(answer))
+                .map_err(|_| CryptoError::InvalidEncoding)?,
+        )?;
+        let transcript = self.hybrid_transcript(
+            &host_ephemeral_bytes,
+            &encapsulation_key,
+            &decode_hex(&ephemeral.public_key_hex(), 65)?,
+            kem_ciphertext.as_slice(),
+        );
+        self.switch_to_hybrid(
+            &transcript,
+            ephemeral_shared.raw_secret_bytes().as_ref(),
+            kem_shared.as_ref(),
+        )?;
+        Ok(sealed)
+    }
+
+    /// Domain, the v1 binding, then both ephemeral P-256 keys and the ML-KEM
+    /// key and ciphertext in offer/answer order. Every part has a fixed length.
+    fn hybrid_transcript(
+        &self,
+        host_ephemeral: &[u8],
+        encapsulation_key: &[u8],
+        peer_ephemeral: &[u8],
+        ciphertext: &[u8],
+    ) -> Vec<u8> {
+        let mut transcript = HYBRID_DOMAIN.to_vec();
+        transcript.extend_from_slice(&self.context);
+        transcript.extend_from_slice(host_ephemeral);
+        transcript.extend_from_slice(encapsulation_key);
+        transcript.extend_from_slice(peer_ephemeral);
+        transcript.extend_from_slice(ciphertext);
+        transcript
+    }
+
+    fn switch_to_hybrid(
+        &mut self,
+        transcript: &[u8],
+        ephemeral_shared: &[u8],
+        kem_shared: &[u8],
+    ) -> Result<(), CryptoError> {
+        let static_shared = self.static_shared.take().ok_or(CryptoError::Handshake)?;
+        let mut ikm = Zeroizing::new([0_u8; 96]);
+        ikm[..32].copy_from_slice(static_shared.as_ref());
+        ikm[32..64].copy_from_slice(ephemeral_shared);
+        ikm[64..].copy_from_slice(kem_shared);
+        let host_key = derive_key(ikm.as_ref(), transcript, HOST_DIRECTION)?;
+        let peer_key = derive_key(ikm.as_ref(), transcript, PEER_DIRECTION)?;
+        let (send_key, receive_key) = match self.side {
+            ChannelSide::Host => (host_key, peer_key),
+            ChannelSide::Peer => (peer_key, host_key),
+        };
+        let mut context = HYBRID_DOMAIN.to_vec();
+        context.extend_from_slice(&Sha256::digest(transcript));
+        self.send_key = send_key;
+        self.receive_key = receive_key;
+        self.context = context;
+        self.send_seq = 0;
+        self.receive_seq = 0;
+        self.hybrid = true;
+        Ok(())
     }
 
     /// Encrypt the next ordered frame with an independent random nonce.
@@ -264,6 +564,14 @@ impl SecureChannel {
         }
         let mut nonce = [0_u8; 12];
         getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
+        self.seal_with_nonce(plaintext, nonce)
+    }
+
+    fn seal_with_nonce(
+        &mut self,
+        plaintext: &[u8],
+        nonce: [u8; 12],
+    ) -> Result<SealedFrame, CryptoError> {
         let aad = self.aad(true, self.send_seq);
         let cipher = Aes256Gcm::new_from_slice(self.send_key.as_ref())
             .map_err(|_| CryptoError::InvalidKey)?;
@@ -374,6 +682,15 @@ fn derive_key(
     hkdf.expand(info, key.as_mut())
         .map_err(|_| CryptoError::InvalidKey)?;
     Ok(key)
+}
+
+fn decode_exact_base64(text: &str, length: usize) -> Result<Vec<u8>, CryptoError> {
+    let decoded = decode_base64(text, length)?;
+    if decoded.len() == length {
+        Ok(decoded)
+    } else {
+        Err(CryptoError::InvalidEncoding)
+    }
 }
 
 fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>, CryptoError> {
@@ -639,5 +956,315 @@ mod tests {
             host_channel.open(&peer_frame).unwrap().as_slice(),
             text("plaintext").as_bytes()
         );
+    }
+
+    fn hybrid_context() -> ChannelContext {
+        ChannelContext {
+            connection_id: random_secret().unwrap(),
+            peer_nonce: hybrid_nonce().unwrap(),
+            host_nonce: hybrid_nonce().unwrap(),
+        }
+    }
+
+    /// Host and peer channels on a hybrid context, upgraded through real frames.
+    fn hybrid_pair() -> (SecureChannel, SecureChannel) {
+        let host = KeyPair::generate().unwrap();
+        let peer = KeyPair::generate().unwrap();
+        let context = hybrid_context();
+        let mut host_channel =
+            SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap();
+        let mut peer_channel =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap();
+        let secret = HybridHostSecret::generate().unwrap();
+        let offer = host_channel.seal_hybrid_offer(&secret).unwrap();
+        let answer = peer_channel.accept_hybrid_offer(&offer).unwrap();
+        host_channel.finish_hybrid(&secret, &answer).unwrap();
+        (host_channel, peer_channel)
+    }
+
+    #[test]
+    fn hybrid_nonce_carries_the_tag_and_random_nonces_do_not() {
+        let nonce = hybrid_nonce().unwrap();
+        assert!(offers_hybrid(&nonce));
+        assert_ne!(nonce, hybrid_nonce().unwrap());
+        assert!(!offers_hybrid(&random_secret().unwrap()));
+        assert!(!offers_hybrid("not hex"));
+        assert!(hybrid_context().hybrid());
+        assert!(!context().hybrid());
+        let mut one_sided = hybrid_context();
+        one_sided.host_nonce = random_secret().unwrap();
+        assert!(!one_sided.hybrid());
+    }
+
+    #[test]
+    fn hybrid_upgrade_switches_both_directions_to_fresh_keys() {
+        let host = KeyPair::generate().unwrap();
+        let peer = KeyPair::generate().unwrap();
+        let context = hybrid_context();
+        let mut host_channel =
+            SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap();
+        let mut peer_channel =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap();
+        let classical_send = *host_channel.send_key;
+        let secret = HybridHostSecret::generate().unwrap();
+        let offer = host_channel.seal_hybrid_offer(&secret).unwrap();
+        let answer = peer_channel.accept_hybrid_offer(&offer).unwrap();
+        host_channel.finish_hybrid(&secret, &answer).unwrap();
+        assert!(host_channel.is_hybrid() && peer_channel.is_hybrid());
+        assert_ne!(*host_channel.send_key, classical_send);
+        assert_eq!(*host_channel.send_key, *peer_channel.receive_key);
+        assert_eq!(*peer_channel.send_key, *host_channel.receive_key);
+        assert!(host_channel.static_shared.is_none() && peer_channel.static_shared.is_none());
+
+        let request = peer_channel.seal(b"join project").unwrap();
+        assert_eq!(request.seq, 0);
+        assert_eq!(
+            host_channel.open(&request).unwrap().as_slice(),
+            b"join project"
+        );
+        let response = host_channel.seal(b"joined").unwrap();
+        assert_eq!(peer_channel.open(&response).unwrap().as_slice(), b"joined");
+        // A frame under the classical keys no longer authenticates.
+        let mut classical =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap();
+        let mut stale = classical.seal(b"join project").unwrap();
+        stale.seq = host_channel.receive_seq;
+        assert_eq!(
+            host_channel.open(&stale).unwrap_err(),
+            CryptoError::Authentication
+        );
+    }
+
+    #[test]
+    fn hybrid_upgrade_rejects_wrong_order_tampering_and_repeats() {
+        let host = KeyPair::generate().unwrap();
+        let peer = KeyPair::generate().unwrap();
+        let context = hybrid_context();
+        let new_pair = || {
+            (
+                SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap(),
+                SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap(),
+            )
+        };
+        let secret = HybridHostSecret::generate().unwrap();
+
+        // Only the Host offers, only first; the Host finishes only after offering.
+        let (mut host_channel, mut peer_channel) = new_pair();
+        assert_eq!(
+            peer_channel.seal_hybrid_offer(&secret).unwrap_err(),
+            CryptoError::Handshake
+        );
+        let request = peer_channel.seal(b"request").unwrap();
+        assert_eq!(
+            host_channel.finish_hybrid(&secret, &request).unwrap_err(),
+            CryptoError::Handshake
+        );
+
+        // A request in place of the answer, or an event in place of the offer.
+        let (mut host_channel, mut peer_channel) = new_pair();
+        let offer = host_channel.seal_hybrid_offer(&secret).unwrap();
+        let not_an_answer = peer_channel
+            .seal(br#"{"id":"1","command":{"type":"list_projects"}}"#)
+            .unwrap();
+        assert_eq!(
+            host_channel
+                .finish_hybrid(&secret, &not_an_answer)
+                .unwrap_err(),
+            CryptoError::Handshake
+        );
+        let (mut host_channel, mut peer_channel_b) = new_pair();
+        let event = host_channel
+            .seal(br#"{"type":"event","event":{}}"#)
+            .unwrap();
+        assert_eq!(
+            peer_channel_b.accept_hybrid_offer(&event).unwrap_err(),
+            CryptoError::Handshake
+        );
+
+        // A tampered answer fails authentication and never upgrades.
+        let (mut host_channel, mut peer_channel) = new_pair();
+        let offer_b = host_channel.seal_hybrid_offer(&secret).unwrap();
+        let mut answer = peer_channel.accept_hybrid_offer(&offer_b).unwrap();
+        let mut bytes = STANDARD.decode(&answer.ciphertext).unwrap();
+        bytes[40] ^= 1;
+        answer.ciphertext = STANDARD.encode(bytes);
+        assert_eq!(
+            host_channel.finish_hybrid(&secret, &answer).unwrap_err(),
+            CryptoError::Authentication
+        );
+        assert!(!host_channel.is_hybrid());
+
+        // The offer is accepted once.
+        let (_, mut peer_channel) = new_pair();
+        peer_channel.accept_hybrid_offer(&offer).unwrap();
+        assert_eq!(
+            peer_channel.accept_hybrid_offer(&offer).unwrap_err(),
+            CryptoError::Handshake
+        );
+    }
+
+    #[test]
+    fn hybrid_offer_from_a_host_without_the_static_key_fails() {
+        let host = KeyPair::generate().unwrap();
+        let intruder = KeyPair::generate().unwrap();
+        let peer = KeyPair::generate().unwrap();
+        let context = hybrid_context();
+        let mut fake_host =
+            SecureChannel::new_host(&intruder, &peer.public_key_hex(), &context).unwrap();
+        let mut peer_channel =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap();
+        let offer = fake_host
+            .seal_hybrid_offer(&HybridHostSecret::generate().unwrap())
+            .unwrap();
+        assert_eq!(
+            peer_channel.accept_hybrid_offer(&offer).unwrap_err(),
+            CryptoError::Authentication
+        );
+    }
+
+    #[test]
+    fn stripping_the_hybrid_tag_breaks_the_channel_instead_of_downgrading_it() {
+        let host = KeyPair::generate().unwrap();
+        let peer = KeyPair::generate().unwrap();
+        let context = hybrid_context();
+        let mut stripped = context.clone();
+        stripped.host_nonce = format!("{}{}", "00".repeat(16), &context.host_nonce[32..]);
+        assert!(!stripped.hybrid());
+        let mut host_channel =
+            SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap();
+        let mut peer_channel =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &stripped).unwrap();
+        let classical_request = peer_channel.seal(b"request").unwrap();
+        assert_eq!(
+            host_channel.open(&classical_request).unwrap_err(),
+            CryptoError::Authentication
+        );
+    }
+
+    #[test]
+    fn hybrid_channels_keep_replay_and_reflection_protection() {
+        let (mut host, mut peer) = hybrid_pair();
+        let request = peer.seal(b"create session").unwrap();
+        assert!(peer.open(&request).is_err());
+        assert_eq!(host.open(&request).unwrap().as_slice(), b"create session");
+        assert_eq!(host.open(&request).unwrap_err(), CryptoError::Replay);
+    }
+
+    fn fixture_key(byte: u8) -> KeyPair {
+        let mut secret = [0_u8; 32];
+        secret[31] = byte;
+        KeyPair::from_secret_bytes(&secret).unwrap()
+    }
+
+    /// Deterministic TEST DATA ONLY: Rust is the reference the browser
+    /// module (`web/tests/hybrid.test.mjs`) must reproduce.
+    fn hybrid_fixture() -> serde_json::Value {
+        let mlkem: Vec<_> = (0_u8..4)
+            .map(|case| {
+                let seed: [u8; 64] = std::array::from_fn(|index| {
+                    u8::try_from(index).unwrap().wrapping_mul(29) ^ case.wrapping_mul(0x5b)
+                });
+                let message: [u8; 32] = std::array::from_fn(|index| {
+                    u8::try_from(index)
+                        .unwrap()
+                        .wrapping_mul(7)
+                        .wrapping_add(case)
+                });
+                let decapsulation = DecapsulationKey768::from_seed(Seed::from(seed));
+                let encapsulation = decapsulation.encapsulation_key();
+                let (ciphertext, shared) =
+                    encapsulation.encapsulate_deterministic(&B32::from(message));
+                assert_eq!(decapsulation.decapsulate(&ciphertext), shared);
+                serde_json::json!({
+                    "seed": encode_hex(&seed),
+                    "encapsulation_key": STANDARD.encode(encapsulation.to_bytes()),
+                    "message": encode_hex(&message),
+                    "ciphertext": STANDARD.encode(ciphertext.as_slice()),
+                    "shared_secret": encode_hex(shared.as_slice()),
+                })
+            })
+            .collect();
+
+        let host = fixture_key(1);
+        let peer = fixture_key(2);
+        let host_ephemeral = fixture_key(5);
+        let peer_ephemeral = fixture_key(6);
+        let tag = encode_hex(&HYBRID_NONCE_TAG);
+        let context = ChannelContext {
+            connection_id: "11".repeat(32),
+            peer_nonce: format!("{tag}{}", "22".repeat(16)),
+            host_nonce: format!("{tag}{}", "33".repeat(16)),
+        };
+        let kem_seed: [u8; 64] = std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let kem_message = [0x42_u8; 32];
+        let mut host_channel =
+            SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap();
+        let mut peer_channel =
+            SecureChannel::new_peer(&peer, &host.public_key_hex(), &context).unwrap();
+        let mut answer_reader =
+            SecureChannel::new_host(&host, &peer.public_key_hex(), &context).unwrap();
+        let secret = HybridHostSecret::from_parts(fixture_key(5), &kem_seed);
+        let offer_message =
+            serde_json::to_vec(&HybridMessage::HybridOffer(secret.offer().clone())).unwrap();
+        let offer_frame = host_channel
+            .seal_with_nonce(&offer_message, [0; 12])
+            .unwrap();
+        let answer_frame = peer_channel
+            .accept_hybrid_offer_with(&offer_frame, &peer_ephemeral, &kem_message)
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_slice(&answer_reader.open(&answer_frame).unwrap()).unwrap();
+        host_channel.finish_hybrid(&secret, &answer_frame).unwrap();
+        let plaintext = "MuxDock shared project 测试";
+        let host_frame = host_channel
+            .seal_with_nonce(plaintext.as_bytes(), [0; 12])
+            .unwrap();
+        let peer_frame = peer_channel
+            .seal_with_nonce(plaintext.as_bytes(), [0; 12])
+            .unwrap();
+        serde_json::json!({
+            "mlkem768": mlkem,
+            "channel": {
+                "host_secret": encode_hex(&host.secret_bytes()[..]),
+                "peer_secret": encode_hex(&peer.secret_bytes()[..]),
+                "host_ephemeral_secret": encode_hex(&host_ephemeral.secret_bytes()[..]),
+                "peer_ephemeral_secret": encode_hex(&peer_ephemeral.secret_bytes()[..]),
+                "host_public_key": host.public_key_hex(),
+                "peer_public_key": peer.public_key_hex(),
+                "peer_ephemeral_public_key": peer_ephemeral.public_key_hex(),
+                "context": context,
+                "kem_seed": encode_hex(&kem_seed),
+                "kem_message": encode_hex(&kem_message),
+                "offer": serde_json::from_slice::<serde_json::Value>(&offer_message).unwrap(),
+                "answer": answer,
+                "offer_frame": offer_frame,
+                "binding": encode_hex(&host_channel.context),
+                "host_to_peer_key": encode_hex(host_channel.send_key.as_ref()),
+                "peer_to_host_key": encode_hex(peer_channel.send_key.as_ref()),
+                "plaintext": plaintext,
+                "host_frame": host_frame,
+                "peer_frame": peer_frame,
+            },
+        })
+    }
+
+    #[test]
+    fn hybrid_fixture_matches_the_rust_reference() {
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/hybrid-v1.json")).unwrap();
+        assert_eq!(hybrid_fixture(), checked_in);
+    }
+
+    /// `cargo test -p muxdock-project-proto write_hybrid_fixture -- --ignored`
+    /// deliberately regenerates the checked-in fixture.
+    #[test]
+    #[ignore = "writes tests/hybrid-v1.json"]
+    fn write_hybrid_fixture() {
+        let text = serde_json::to_string_pretty(&hybrid_fixture()).unwrap() + "\n";
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hybrid-v1.json"),
+            text,
+        )
+        .unwrap();
     }
 }

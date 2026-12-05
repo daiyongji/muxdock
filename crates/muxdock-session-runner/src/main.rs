@@ -1,5 +1,11 @@
 use std::{io, path::PathBuf};
 
+// musl's allocator keeps freed memory; the Host allocates through mimalloc on
+// Linux so a long-running process returns it (ADR-0272).
+#[global_allocator]
+static ALLOCATOR: muxdock_platform::host_allocator::HostAllocator =
+    muxdock_platform::host_allocator::HostAllocator;
+
 fn main() {
     if let Err(error) = main_result() {
         eprintln!("muxdock-session-runner: {error}");

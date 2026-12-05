@@ -426,3 +426,29 @@ fn real_unix_pty_waiting_for_dsr_starts_without_clients() -> TestResult {
     wait_output(&runtime, "DSR_REPLY=\u{1b}[1;1R")?;
     Ok(())
 }
+
+#[test]
+fn compressed_snapshot_carries_the_same_terminal_state_and_cut() -> TestResult {
+    let mut terminal = terminal();
+    for line in 0..200 {
+        let data = format!("line {line}: {}\r\n", "terminal output ".repeat(4)).into_bytes();
+        terminal.parser.feed(&data);
+        terminal.push(TerminalEvent::Output { data });
+    }
+    let snapshot = terminal
+        .parser
+        .export_terminal_bootstrap(TerminalSeq::new(terminal.seq))?;
+    let compressed = compress(&snapshot)?;
+    assert_eq!(compressed.base_terminal_seq, terminal.seq);
+    assert_eq!(compressed.payload.decode()?, snapshot);
+    let json = serde_json::to_vec(&compressed)?;
+    assert!(json.len() * 4 < serde_json::to_vec(&snapshot)?.len());
+    let reply: RunnerReply =
+        serde_json::from_slice(&serde_json::to_vec(&RunnerReply::CompressedSnapshot {
+            snapshot: compressed.clone(),
+        })?)?;
+    assert!(
+        matches!(reply, RunnerReply::CompressedSnapshot { snapshot } if snapshot == compressed)
+    );
+    Ok(())
+}

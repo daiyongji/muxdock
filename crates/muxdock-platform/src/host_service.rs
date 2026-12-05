@@ -318,8 +318,16 @@ impl LocalListener {
         self.endpoint.clone()
     }
 
+    /// Accept one connection as a blocking stream.
+    ///
+    /// On macOS (and Windows) an accepted socket inherits the listener's
+    /// non-blocking mode, which Linux does not do. The runner's listener is
+    /// non-blocking, so on macOS a reply larger than the socket buffer failed
+    /// with `WouldBlock` halfway and the client read a truncated frame.
     pub fn accept(&self) -> io::Result<LocalStream> {
-        self.inner.accept().map(|(inner, _)| LocalStream { inner })
+        let (inner, _) = self.inner.accept()?;
+        inner.set_nonblocking(false)?;
+        Ok(LocalStream { inner })
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -541,6 +549,46 @@ mod tests {
         stream.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"pong");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn accepted_stream_blocks_even_when_the_listener_does_not() {
+        let temporary = tempfile::tempdir().unwrap();
+        let listener =
+            LocalListener::bind(&temporary.path().canonicalize().unwrap().join("runner.sock"))
+                .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.endpoint();
+        let reader = thread::spawn(move || {
+            let mut stream = LocalStream::connect(&endpoint).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // Let the writer fill the socket buffer before anything is read.
+            thread::sleep(Duration::from_millis(200));
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            bytes.len()
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                accepted => break accepted.unwrap(),
+            }
+        };
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let payload = vec![7_u8; 4 * 1024 * 1024];
+        stream.write_all(&payload).unwrap();
+        drop(stream);
+        assert_eq!(reader.join().unwrap(), payload.len());
     }
 
     #[cfg(not(unix))]

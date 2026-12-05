@@ -37,7 +37,8 @@ wasm-bindgen = "=0.2.130"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3.33"
 muxdock-broker = { path = "../muxdock-broker" }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# AWS-LC with `prefer-post-quantum` offers hybrid X25519MLKEM768 first (ADR-0270).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 url = "2.5.8"

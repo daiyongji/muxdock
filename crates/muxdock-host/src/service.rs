@@ -6,7 +6,10 @@ use crate::{
 };
 use muxdock_project_proto::{
     api::{ApiError, ErrorCode, Event, HostMessage, ParticipantRole, Request, Response},
-    crypto::{ChannelContext, KeyPair, SecureChannel, host_id, random_secret},
+    crypto::{
+        ChannelContext, HybridHostSecret, KeyPair, SecureChannel, host_id, hybrid_nonce,
+        offers_hybrid,
+    },
     relay::{ClientToRelay, RelayToClient},
 };
 use std::{
@@ -36,6 +39,9 @@ pub(crate) struct Peer {
     pub authorization: Option<Authorization>,
     pub attached: BTreeMap<String, (String, u64)>,
     pub connected_at_ms: u64,
+    /// Ephemeral secrets of a hybrid upgrade whose answer has not arrived
+    /// (ADR-0271). Nothing but the offer is sent to the peer meanwhile.
+    pub hybrid: Option<HybridHostSecret>,
 }
 
 /// Controller state is serialized on its async actor, including permission changes.
@@ -125,6 +131,9 @@ impl HostService {
         let Some(peer) = self.peers.get_mut(connection) else {
             return false;
         };
+        if peer.hybrid.is_some() {
+            return false;
+        }
         let Ok(bytes) = serde_json::to_vec(message) else {
             return false;
         };
@@ -255,39 +264,73 @@ impl HostService {
         }
     }
 
+    /// Create the Host end of a new peer channel and, when the peer's nonce
+    /// asks for it, send the hybrid offer right behind the hello (ADR-0271).
+    async fn peer_joined(
+        &mut self,
+        connection_id: String,
+        mut device_public_key: String,
+        peer_nonce: String,
+    ) -> io::Result<()> {
+        self.disconnected(&connection_id).await;
+        device_public_key.make_ascii_lowercase();
+        // Always advertise the hybrid upgrade; it runs only when the
+        // peer's nonce advertises it too (older clients stay classical).
+        let host_nonce = hybrid_nonce().map_err(io::Error::other)?;
+        let peer_upgrades = offers_hybrid(&peer_nonce);
+        let context = ChannelContext {
+            connection_id: connection_id.clone(),
+            peer_nonce,
+            host_nonce: host_nonce.clone(),
+        };
+        let mut channel = SecureChannel::new_host(&self.key, &device_public_key, &context)
+            .map_err(io::Error::other)?;
+        let (hybrid, offer) = if peer_upgrades {
+            let secret = HybridHostSecret::generate().map_err(io::Error::other)?;
+            let offer = channel
+                .seal_hybrid_offer(&secret)
+                .map_err(io::Error::other)?;
+            (Some(secret), Some(offer))
+        } else {
+            (None, None)
+        };
+        self.peers.insert(
+            connection_id.clone(),
+            Peer {
+                public_key: device_public_key,
+                channel,
+                authorization: None,
+                attached: BTreeMap::new(),
+                connected_at_ms: now_ms(),
+                hybrid,
+            },
+        );
+        if !self.send_relay(ClientToRelay::ToPeerHello {
+            connection_id: connection_id.clone(),
+            host_nonce,
+        }) {
+            return Err(io::Error::other("Host relay queue full"));
+        }
+        if let Some(frame) = offer
+            && !self.send_relay(ClientToRelay::ToPeer {
+                connection_id,
+                frame,
+            })
+        {
+            return Err(io::Error::other("Host relay queue full"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn incoming(&mut self, message: RelayToClient) -> io::Result<()> {
         match message {
             RelayToClient::PeerJoined {
                 connection_id,
-                mut device_public_key,
+                device_public_key,
                 peer_nonce,
             } => {
-                self.disconnected(&connection_id).await;
-                device_public_key.make_ascii_lowercase();
-                let host_nonce = random_secret().map_err(io::Error::other)?;
-                let context = ChannelContext {
-                    connection_id: connection_id.clone(),
-                    peer_nonce,
-                    host_nonce: host_nonce.clone(),
-                };
-                let channel = SecureChannel::new_host(&self.key, &device_public_key, &context)
-                    .map_err(io::Error::other)?;
-                self.peers.insert(
-                    connection_id.clone(),
-                    Peer {
-                        public_key: device_public_key,
-                        channel,
-                        authorization: None,
-                        attached: BTreeMap::new(),
-                        connected_at_ms: now_ms(),
-                    },
-                );
-                if !self.send_relay(ClientToRelay::ToPeerHello {
-                    connection_id,
-                    host_nonce,
-                }) {
-                    return Err(io::Error::other("Host relay queue full"));
-                }
+                self.peer_joined(connection_id, device_public_key, peer_nonce)
+                    .await?;
             }
             RelayToClient::PeerLeft { connection_id } => self.disconnected(&connection_id).await,
             RelayToClient::PeerList { connection_ids } => {
@@ -311,6 +354,13 @@ impl HostService {
                 let Some(peer) = self.peers.get_mut(&connection_id) else {
                     return Ok(());
                 };
+                if let Some(secret) = peer.hybrid.take() {
+                    if peer.channel.finish_hybrid(&secret, &frame).is_err() {
+                        self.disconnected(&connection_id).await;
+                        self.send_relay(ClientToRelay::DisconnectPeer { connection_id });
+                    }
+                    return self.transport_health();
+                }
                 let request = peer
                     .channel
                     .open(&frame)

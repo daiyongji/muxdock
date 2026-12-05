@@ -138,6 +138,7 @@ pub fn router(
         .route("/projects/", get(index))
         .route("/projects/app.js", get(app_script))
         .route("/projects/crypto.js", get(crypto_script))
+        .route("/projects/mlkem.js", get(mlkem_script))
         .route("/projects/style.css", get(stylesheet))
         .with_state(relay)
 }
@@ -173,6 +174,12 @@ async fn crypto_script() -> impl IntoResponse {
     asset(
         "text/javascript; charset=utf-8",
         include_str!("../../muxdock-project-client/web/crypto.js"),
+    )
+}
+async fn mlkem_script() -> impl IntoResponse {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../../muxdock-project-client/web/mlkem.js"),
     )
 }
 async fn stylesheet() -> impl IntoResponse {

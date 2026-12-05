@@ -13,6 +13,7 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 base64 = "0.23.1"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
+ml-kem = { version = "0.3.4", default-features = false, features = ["hazmat", "zeroize"] }
 muxdock-share-proto = { path = "../muxdock-share-proto" }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] }
 serde = { version = "1", features = ["derive"] }

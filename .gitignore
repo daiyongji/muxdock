@@ -34,9 +34,13 @@ Thumbs.db
 *_dev.bat
 *.log
 
-# Claude Code local tooling (per-user, not project state)
+# Claude Code local tooling (per-user, not project state), except the
+# project skill for UI tests (ADR-0268)
 /.agents/
-/.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/muxdock-ui-test/
 /skills-lock.json
 
 # Brainstorming visual companion

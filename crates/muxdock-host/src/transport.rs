@@ -24,7 +24,7 @@ impl Drop for RelayWriter {
 }
 
 pub async fn serve(host: &mut HostService) -> io::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_tls_crypto_provider();
     let mut delay = 1;
     loop {
         let connection = connected(host);

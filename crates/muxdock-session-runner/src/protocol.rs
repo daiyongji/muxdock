@@ -1,5 +1,6 @@
 //! Authenticated, bounded, single-request local runner IPC.
 
+use muxdock_project_proto::snapshot::SnapshotPayload;
 use muxdock_share_proto::snapshot::TerminalBootstrapV1;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
@@ -86,7 +87,10 @@ pub enum RunnerCommand {
     /// Kill the owned PTY child. Status remains stopping until exit is observed.
     Stop,
     Status,
+    /// Full terminal state as JSON; kept for controllers before ADR-0273.
     Snapshot,
+    /// Terminal state already compressed for the project channel (ADR-0273).
+    CompressedSnapshot,
     Read {
         after_seq: u64,
         max_bytes: usize,
@@ -119,6 +123,22 @@ pub struct RunnerStatus {
     pub controller_generation: u64,
 }
 
+/// A terminal bootstrap as the Host forwards it, plus the sequence it was cut at.
+///
+/// The runner compresses its own state, so an attach moves about 0.1 MB
+/// instead of the ~14 MB JSON of a long session (ADR-0273). An exited run
+/// keeps the same value in [`COMPRESSED_SNAPSHOT_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressedSnapshot {
+    pub base_terminal_seq: u64,
+    pub payload: SnapshotPayload,
+}
+
+/// Final terminal state of an exited run (runners since ADR-0273).
+pub const COMPRESSED_SNAPSHOT_FILE: &str = "snapshot.compressed.json";
+/// Final terminal state written by runners before ADR-0273.
+pub const LEGACY_SNAPSHOT_FILE: &str = "snapshot.json";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerEvent {
     pub seq: u64,
@@ -141,6 +161,9 @@ pub enum RunnerReply {
     },
     Snapshot {
         snapshot: Box<TerminalBootstrapV1>,
+    },
+    CompressedSnapshot {
+        snapshot: CompressedSnapshot,
     },
     Events {
         events: Vec<RunnerEvent>,

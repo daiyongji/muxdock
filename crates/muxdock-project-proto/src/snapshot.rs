@@ -67,10 +67,10 @@ impl SnapshotPayload {
         })
     }
 
-    /// Validate sizes/hash and decompress using the existing bounded codec.
+    /// Check the metadata and the encoded length without decompressing.
     /// # Errors
-    /// Rejects bad metadata, base64, hashes, compression or terminal state.
-    pub fn decode(&self) -> Result<TerminalBootstrapV1, SnapshotPayloadError> {
+    /// Rejects bad metadata, out-of-range sizes or a base64 length mismatch.
+    pub fn descriptor(&self) -> Result<SnapshotDescriptorV1, SnapshotPayloadError> {
         let sha256 = decode_hex(&self.sha256, 32)
             .map_err(|_| SnapshotPayloadError::Encoding)?
             .try_into()
@@ -87,6 +87,14 @@ impl SnapshotPayload {
         if self.compressed_base64.len() != compressed_size.div_ceil(3) * 4 {
             return Err(SnapshotPayloadError::Encoding);
         }
+        Ok(descriptor)
+    }
+
+    /// Validate sizes/hash and decompress using the existing bounded codec.
+    /// # Errors
+    /// Rejects bad metadata, base64, hashes, compression or terminal state.
+    pub fn decode(&self) -> Result<TerminalBootstrapV1, SnapshotPayloadError> {
+        let descriptor = self.descriptor()?;
         let bytes = Zeroizing::new(
             STANDARD
                 .decode(&self.compressed_base64)
@@ -135,6 +143,10 @@ mod tests {
     fn rejects_base64_size_mismatch_before_decompression() {
         let mut payload = payload();
         payload.compressed_base64 = "A".repeat(1024);
+        assert!(matches!(
+            payload.descriptor(),
+            Err(SnapshotPayloadError::Encoding)
+        ));
         assert!(matches!(
             payload.decode(),
             Err(SnapshotPayloadError::Encoding)

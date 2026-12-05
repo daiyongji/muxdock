@@ -8,7 +8,6 @@ use muxdock_core::MutexExt;
 use muxdock_core::agent::AgentAdapter;
 use muxdock_core::dock::{SessionId, View};
 use muxdock_core::profile::Profile;
-use muxdock_core::session_link::{self, SessionLinkFrame};
 use muxdock_core::tool::ToolKind;
 use muxdock_core::vt::shared_screen::SharedScreen;
 use muxdock_core::vt::{ScreenBuffer, ScreenSize, ScrollbackViewportAnchor, VtParser};
@@ -76,6 +75,12 @@ pub struct SessionActivity {
     /// A Live Share viewer pressed Enter while held. The app takes the request
     /// on its next wake and relaunches the pane.
     relaunch_requested: AtomicBool,
+    /// Epoch milliseconds of the last human input, 0 = never. Set only by
+    /// [`Self::write_user_input`] (desktop keys, paste, IME commit, Live Share
+    /// viewer input); scheduled input, capacity retries and Session Connect
+    /// write around it. Session Connect waits a few seconds after it before
+    /// typing into the session (ADR-0267, spec 6.4).
+    last_human_input_ms: AtomicU64,
 }
 
 impl SessionActivity {
@@ -107,8 +112,42 @@ impl SessionActivity {
         self.waiting.store(false, Ordering::SeqCst);
     }
 
+    /// Record that a person typed or pasted into the session now. Automatic
+    /// writers (scheduled input, capacity retry, Session Connect) never call it.
+    pub fn note_human_input(&self) {
+        let now_ms = u64::try_from(crate::config::epoch_ms()).unwrap_or(0);
+        self.note_human_input_at(now_ms);
+    }
+
+    fn note_human_input_at(&self, now_ms: u64) {
+        // 0 means "never", so a clock at the epoch still records an input.
+        self.last_human_input_ms
+            .store(now_ms.max(1), Ordering::SeqCst);
+    }
+
+    /// Epoch milliseconds of the last human input, 0 = never. Session Connect
+    /// resets its loop guard when this changes (ADR-0267, spec 6.6).
+    pub fn last_human_input_ms(&self) -> u64 {
+        self.last_human_input_ms.load(Ordering::SeqCst)
+    }
+
+    /// Milliseconds from the last human input to `now_ms` (epoch ms); `None`
+    /// when nobody has typed into the session. A clock that stepped back
+    /// reads as 0.
+    pub fn ms_since_human_input(&self, now_ms: u64) -> Option<u64> {
+        match self.last_human_input_ms.load(Ordering::SeqCst) {
+            0 => None,
+            last => Some(now_ms.saturating_sub(last)),
+        }
+    }
+
     /// Atomically withdraw staged automatic text before forwarding a user's
     /// input. Remote input must obey the same ownership rule as desktop keys.
+    ///
+    /// Every caller forwards something a person did: desktop keys, paste, IME
+    /// commits, inserted prompts and attachment references, and Live Share
+    /// viewer input. So this is where human input time is recorded
+    /// ([`Self::note_human_input`]); automatic text must not come through here.
     #[allow(clippy::significant_drop_tightening)] // Retry ownership must span the PTY write.
     pub fn write_user_input(
         &self,
@@ -136,13 +175,14 @@ impl SessionActivity {
         writer.write_all(bytes)?;
         writer.flush()?;
         self.note_user_input();
+        self.note_human_input();
         Ok(())
     }
 
     /// Input typed by a Live Share viewer. The same as [`Self::write_user_input`],
     /// except that Enter on a held pane asks the app to relaunch it, like Enter
-    /// on the desktop (ADR-0264). Automated writers (peer messages, attachment
-    /// references) use `write_user_input` and never relaunch a pane.
+    /// on the desktop (ADR-0264). Attachment references a viewer uploaded use
+    /// `write_user_input` and never relaunch a pane.
     pub fn write_viewer_input(
         &self,
         screen: &Mutex<ScreenBuffer>,
@@ -521,6 +561,10 @@ impl ScreenSemanticFingerprint {
 struct ScreenSemanticTracking {
     tool: ToolKind,
     fingerprint: ScreenSemanticFingerprint,
+    /// This Codex session has titled itself with the running spinner, so its
+    /// plain title means Idle. Never set with `[tui] animations = false`
+    /// (ADR-0274).
+    codex_title_spinner_seen: bool,
 }
 
 impl Default for HostRelayState {
@@ -564,11 +608,6 @@ pub struct TerminalRuntime {
     /// configured once the session's real tool identity is known; plain visual
     /// output remains unclassified until then.
     screen_semantics: Mutex<Option<ScreenSemanticTracking>>,
-    /// Complete line buffer for the provider-neutral MuxDock peer frame.
-    /// Keeping it beside the parser handles PTY reads that split a frame at
-    /// any byte boundary without changing the terminal parser's byte stream.
-    session_link_input: Mutex<Vec<u8>>,
-    session_link_notifier: Mutex<Option<Arc<dyn Fn(SessionLinkFrame) + Send + Sync>>>,
     /// The PTY reader whose output this runtime takes. A relaunch in the same
     /// pane moves it on, so the old reader's late bytes are dropped (ADR-0264).
     reader_epoch: AtomicU64,
@@ -599,8 +638,6 @@ impl TerminalRuntime {
             title_pending: AtomicBool::new(false),
             native_visual_notifier: Mutex::new(None),
             screen_semantics: Mutex::new(None),
-            session_link_input: Mutex::new(Vec::new()),
-            session_link_notifier: Mutex::new(None),
             reader_epoch: AtomicU64::new(0),
         })
     }
@@ -638,8 +675,6 @@ impl TerminalRuntime {
                 title_pending: AtomicBool::new(false),
                 native_visual_notifier: Mutex::new(None),
                 screen_semantics: Mutex::new(None),
-                session_link_input: Mutex::new(Vec::new()),
-                session_link_notifier: Mutex::new(None),
                 reader_epoch: AtomicU64::new(0),
             }),
         ))
@@ -670,15 +705,7 @@ impl TerminalRuntime {
         drop(screen);
         self.visual_pending.store(false, Ordering::Relaxed);
         self.title_pending.store(false, Ordering::Relaxed);
-        self.session_link_input.lock_or_recover().clear();
         Ok(base_terminal_seq)
-    }
-
-    /// Install the callback for valid `MUXDOCK_MSG_V1` frames emitted by this
-    /// session. The callback runs on the PTY reader thread and must return
-    /// quickly; it should only enqueue or perform bounded peer input.
-    pub fn set_session_link_notifier(&self, notifier: Arc<dyn Fn(SessionLinkFrame) + Send + Sync>) {
-        *self.session_link_notifier.lock_or_recover() = Some(notifier);
     }
 
     #[must_use]
@@ -740,10 +767,16 @@ impl TerminalRuntime {
         let parser_guard = self.parser.lock_or_recover();
         let screen = self.screen.lock_or_recover();
         let fingerprint = ScreenSemanticFingerprint::capture(tool, &screen);
+        let codex_title_spinner_seen = tool == ToolKind::Codex
+            && muxdock_core::agent_dock::title_state::codex_title_shows_spinner(screen.title());
         drop(screen);
         let mut tracking = self.screen_semantics.lock_or_recover();
         if tracking.as_ref().is_none_or(|current| current.tool != tool) {
-            *tracking = Some(ScreenSemanticTracking { tool, fingerprint });
+            *tracking = Some(ScreenSemanticTracking {
+                tool,
+                fingerprint,
+                codex_title_spinner_seen,
+            });
         }
         drop(tracking);
         drop(parser_guard);
@@ -757,24 +790,26 @@ impl TerminalRuntime {
     /// observing an in-flight grid with a stale/new baseline mismatch.
     pub(crate) fn screen_semantics_for_status(&self, tool: ToolKind) -> (bool, bool) {
         let screen = self.screen.lock_or_recover();
+        let guard = self.screen_semantics.lock_or_recover();
+        let tracking = guard.as_ref().filter(|tracking| tracking.tool == tool);
         let fingerprint = if tool == ToolKind::Codex
-            && muxdock_core::agent_dock::title_state::parse_codex_title_state(screen.title())
-                .is_some()
-        {
+            && muxdock_core::agent_dock::title_state::codex_title_is_authoritative(
+                screen.title(),
+                tracking.is_some_and(|tracking| tracking.codex_title_spinner_seen),
+            ) {
             // ADR-0103: the recognized Codex title is authoritative. Keep the
             // raw committed fingerprint internally for title-less fallback,
             // but never let a stale grid marker override Idle/Waiting here.
+            // A plain title counts only once a spinner proved this Codex
+            // titles its turns (ADR-0274).
             ScreenSemanticFingerprint::default()
         } else {
-            let tracking = self.screen_semantics.lock_or_recover();
-            tracking
-                .as_ref()
-                .filter(|tracking| tracking.tool == tool)
-                .map_or_else(
-                    || ScreenSemanticFingerprint::capture(tool, &screen),
-                    |tracking| tracking.fingerprint,
-                )
+            tracking.map_or_else(
+                || ScreenSemanticFingerprint::capture(tool, &screen),
+                |tracking| tracking.fingerprint,
+            )
         };
+        drop(guard);
         drop(screen);
         (fingerprint.busy, fingerprint.background_shell_wait)
     }
@@ -862,10 +897,12 @@ impl TerminalRuntime {
     /// Parse and relay PTY output. Callers that already arrange their own UI
     /// wake-up (for example Live Share tests/transport paths) do not need the
     /// per-feed classification used by the local reader thread.
+    #[cfg(test)]
     pub fn feed_output(&self, bytes: &[u8]) {
         let _ = self.feed_output_classified(bytes);
     }
 
+    #[cfg(test)]
     fn feed_output_classified(&self, bytes: &[u8]) -> FeedChange {
         let mut relay = self.relay.lock_or_recover();
         let change = self.feed_output_locked(&mut relay, bytes);
@@ -919,7 +956,6 @@ impl TerminalRuntime {
     pub(crate) fn begin_relaunch(&self) {
         let mut relay = self.relay.lock_or_recover();
         self.reader_epoch.fetch_add(1, Ordering::SeqCst);
-        self.session_link_input.lock_or_recover().clear();
         let _change = self.feed_output_locked(&mut relay, RELAUNCH_RESET);
         drop(relay);
     }
@@ -950,8 +986,23 @@ impl TerminalRuntime {
         self.relay.lock_or_recover().coalesce_window = window;
     }
 
+    /// Remember that this Codex session titles its turns with the running
+    /// spinner, from then on making its plain title an authoritative Idle.
+    fn note_codex_title_spinner(&self, screen: &ScreenBuffer) {
+        if !muxdock_core::agent_dock::title_state::codex_title_shows_spinner(screen.title()) {
+            return;
+        }
+        if let Some(tracking) = self
+            .screen_semantics
+            .lock_or_recover()
+            .as_mut()
+            .filter(|tracking| tracking.tool == ToolKind::Codex)
+        {
+            tracking.codex_title_spinner_seen = true;
+        }
+    }
+
     fn parse_output_classified(&self, bytes: &[u8]) -> FeedChange {
-        self.observe_session_link_frames(bytes);
         let mut parser = self.parser.lock_or_recover();
         let (before, synchronized_before) = {
             let screen = self.screen.lock_or_recover();
@@ -961,6 +1012,10 @@ impl TerminalRuntime {
         let screen = self.screen.lock_or_recover();
         let after = screen.revision();
         let visual = after.visual_changed_since(before);
+        let title = after.title_changed_since(before);
+        if title {
+            self.note_codex_title_spinner(&screen);
+        }
         let synchronized_output = screen.modes().synchronized_output;
         // DEC synchronized output is one logical terminal frame. Keep the
         // committed Agent Dock fingerprint stable while that frame is open,
@@ -983,11 +1038,14 @@ impl TerminalRuntime {
                     // Running, and Waiting. Keep its raw committed grid snapshot
                     // available to status consumers, but do not let that duplicate
                     // signal wake iced while a recognized title is authoritative.
+                    // Without animations the title is never authoritative for
+                    // Idle, and the grid marker wakes as before ADR-0103
+                    // (ADR-0274).
                     let authoritative_codex_title = tracking.tool == ToolKind::Codex
-                        && muxdock_core::agent_dock::title_state::parse_codex_title_state(
+                        && muxdock_core::agent_dock::title_state::codex_title_is_authoritative(
                             screen.title(),
-                        )
-                        .is_some();
+                            tracking.codex_title_spinner_seen,
+                        );
                     if !changed
                         || (authoritative_codex_title
                             && !capacity_retry_changed
@@ -1011,42 +1069,9 @@ impl TerminalRuntime {
         drop(parser);
         FeedChange {
             visual,
-            title: after.title_changed_since(before),
+            title,
             screen_semantic,
             synchronized_output,
-        }
-    }
-
-    fn observe_session_link_frames(&self, bytes: &[u8]) {
-        let frames = {
-            let mut input = self.session_link_input.lock_or_recover();
-            input.extend_from_slice(bytes);
-            // A normal terminal can keep a partial line open, but never let it
-            // retain unbounded output while waiting for a newline.
-            if input.len() > session_link::MAX_FRAME_BYTES.saturating_mul(2) {
-                if let Some(newline) = input.iter().rposition(|byte| *byte == b'\n') {
-                    input.drain(..=newline);
-                } else {
-                    input.clear();
-                }
-            }
-            let mut frames = Vec::new();
-            while let Some(newline) = input.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = input.drain(..=newline).collect();
-                if line.starts_with(session_link::FRAME_PREFIX.as_bytes())
-                    && let Ok(frame) = session_link::decode(&line)
-                {
-                    frames.push(frame);
-                }
-            }
-            drop(input);
-            frames
-        };
-        let notifier = self.session_link_notifier.lock_or_recover().clone();
-        if let Some(notifier) = notifier {
-            for frame in frames {
-                notifier(frame);
-            }
         }
     }
 
@@ -1152,69 +1177,6 @@ impl TerminalRuntime {
         }
         drop(relay);
         (true, viewport)
-    }
-
-    /// Owned Manager output uses the same ordering boundary as reader feeds.
-    /// Apply the real resize first; a failed/possibly partial OS resize leaves
-    /// our screen unchanged and the next explicit request still reaches the PTY.
-    pub(crate) fn resize_native_terminal(
-        &self,
-        size: ScreenSize,
-        resize_pty: &mut dyn FnMut() -> std::io::Result<()>,
-    ) -> std::io::Result<bool> {
-        let mut relay = self.relay.lock_or_recover();
-        let parser = self.parser.lock_or_recover();
-        resize_pty()?;
-        let changed = {
-            let mut screen = self.screen.lock_or_recover();
-            let changed = screen.size() != size;
-            if changed {
-                screen.resize(size);
-            }
-            changed
-        };
-        drop(parser);
-        if !changed {
-            return Ok(false);
-        }
-        flush_host_output_locked(&mut relay, Instant::now());
-        if let Some(sender) = relay.sender.clone() {
-            match relay.sequencer.next_resize() {
-                Ok(event) => {
-                    let outbound = HostTerminalOutbound::Resize {
-                        terminal_seq: event.terminal_seq(),
-                        cols: size.cols,
-                        rows: size.rows,
-                    };
-                    if sender.try_send(outbound).is_err() {
-                        record_host_relay_failure(
-                            &mut relay,
-                            true,
-                            "host relay resize queue is full",
-                        );
-                    }
-                }
-                Err(_) => record_host_relay_failure(
-                    &mut relay,
-                    false,
-                    "terminal resize sequence is exhausted",
-                ),
-            }
-        } else if relay.active && relay.failure.is_some() {
-            let _ = relay.sequencer.next_resize();
-        }
-        drop(relay);
-        Ok(true)
-    }
-
-    pub(crate) fn feed_native_terminal(&self, bytes: &[u8]) {
-        let change = self.feed_output_classified(bytes);
-        match self.should_notify_after_feed(change, false) {
-            FeedNotification::None => {}
-            FeedNotification::RoutineVisual => crate::redraw_signal::notify_terminal(),
-            FeedNotification::CoalescedSemantic => crate::redraw_signal::notify_terminal_semantic(),
-            FeedNotification::UrgentSemantic => crate::redraw_signal::notify(),
-        }
     }
 
     pub fn attach_host_share(
@@ -1515,7 +1477,7 @@ pub fn spawn_reader_thread(
 }
 
 fn ensure_session_creation_allowed() -> Result<(), String> {
-    if muxdock_platform::app_scope::is_isolated() {
+    if !crate::app_isolation_policy::current().live_sessions() {
         return Err("Terminal creation is disabled in isolated GUI mode.".to_owned());
     }
     Ok(())
@@ -1535,8 +1497,28 @@ pub fn spawn_demo_session(
     ),
     String,
 > {
+    spawn_shell_in(size, terminal_appearance, None)
+}
+
+/// A plain shell, started in `cwd` when given.
+pub fn spawn_shell_in(
+    size: PtySize,
+    terminal_appearance: TerminalAppearance,
+    cwd: Option<&std::path::Path>,
+) -> Result<
+    (
+        Box<dyn Write + Send>,
+        Box<dyn Pty>,
+        Arc<Mutex<ScreenBuffer>>,
+        String,
+        String,
+        String,
+    ),
+    String,
+> {
     ensure_session_creation_allowed()?;
-    let cmd = fallback_command_with_terminal_appearance(terminal_appearance);
+    let mut cmd = fallback_command_with_terminal_appearance(terminal_appearance);
+    cmd.cwd = cwd.map(std::path::Path::to_path_buf);
     spawn_with_command(&cmd, "shell".to_string(), size)
 }
 
@@ -2022,7 +2004,7 @@ mod tests {
             .write_viewer_input(&screen, &writer, b"abc")
             .unwrap();
         assert!(!activity.take_relaunch_request(), "other keys are dropped");
-        // A peer message or attachment reference never relaunches a pane.
+        // An attachment reference never relaunches a pane.
         activity
             .write_user_input(&screen, &writer, b"note\r")
             .unwrap();
@@ -2052,6 +2034,75 @@ mod tests {
         );
         activity.write_user_input(&screen, &writer, b"x").unwrap();
         assert_eq!(*output.lock().unwrap(), b"x");
+    }
+
+    #[test]
+    fn human_input_time_reads_none_until_noted_and_never_goes_negative() {
+        let activity = SessionActivity::default();
+        assert_eq!(activity.ms_since_human_input(5_000), None);
+        activity.note_human_input_at(2_000);
+        assert_eq!(activity.ms_since_human_input(5_000), Some(3_000));
+        assert_eq!(
+            activity.ms_since_human_input(1_000),
+            Some(0),
+            "a clock that stepped back reads as just now"
+        );
+        activity.note_human_input_at(0);
+        assert_eq!(
+            activity.ms_since_human_input(10),
+            Some(9),
+            "an input at the epoch still counts as an input"
+        );
+    }
+
+    #[test]
+    fn note_human_input_records_the_wall_clock() {
+        let activity = SessionActivity::default();
+        let before = u64::try_from(crate::config::epoch_ms()).unwrap();
+        activity.note_human_input();
+        let after = u64::try_from(crate::config::epoch_ms()).unwrap();
+        let since = activity.ms_since_human_input(after).unwrap();
+        assert!(since <= after - before, "{since} ms is older than the call");
+    }
+
+    #[test]
+    fn desktop_and_viewer_input_mark_human_input_but_automatic_writes_do_not() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        })));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer: Mutex<Box<dyn Write + Send>> =
+            Mutex::new(Box::new(InputCapture(Arc::clone(&output))));
+        let activity = SessionActivity::default();
+
+        // Scheduled input and Test Loop injections only clear "needs input";
+        // capacity retries write through their own path.
+        activity.note_user_input();
+        activity
+            .write_capacity_retry(&screen, &writer, 1, true)
+            .unwrap();
+        activity.cancel_capacity_retry(&screen, &writer).unwrap();
+        assert_eq!(activity.ms_since_human_input(u64::MAX), None);
+
+        // Input to a held pane never reaches anyone.
+        activity.set_held(true);
+        activity
+            .write_viewer_input(&screen, &writer, b"abc")
+            .unwrap();
+        assert_eq!(activity.ms_since_human_input(u64::MAX), None);
+        activity.set_held(false);
+
+        activity.write_user_input(&screen, &writer, b"x").unwrap();
+        let desktop = activity.ms_since_human_input(u64::MAX);
+        assert!(desktop.is_some(), "desktop input is human input");
+
+        let viewer = SessionActivity::default();
+        viewer.write_viewer_input(&screen, &writer, b"y").unwrap();
+        assert!(
+            viewer.ms_since_human_input(u64::MAX).is_some(),
+            "Live Share viewer input is human input"
+        );
     }
 
     #[test]
@@ -2976,6 +3027,63 @@ mod tests {
             feed_notification(&runtime, b"\x1b[2;1H\x1b[2K"),
             FeedNotification::None,
             "the delayed grid clear must not need a second iced wake"
+        );
+    }
+
+    #[test]
+    fn codex_plain_title_without_a_spinner_keeps_the_grid_busy_signal() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 80,
+            rows: 3,
+        })));
+        let runtime = TerminalRuntime::new(screen);
+        runtime.set_screen_semantic_tool(ToolKind::Codex);
+        runtime.set_native_visual_notifier(Some(Arc::new(|| true)));
+
+        // `[tui] animations = false`: Codex titles the running turn with its
+        // thread name and never draws a spinner.
+        feed_notification(&runtime, b"\x1b]0;Run sleep command | project\x07");
+        assert_eq!(
+            feed_notification(&runtime, b"\x1b[2;1HWorking (5s - esc to interrupt)"),
+            FeedNotification::UrgentSemantic,
+            "without a title spinner the grid marker is the run signal"
+        );
+        assert_eq!(
+            runtime.screen_semantics_for_status(ToolKind::Codex),
+            (true, false),
+            "a plain title must not hide the running turn"
+        );
+        assert_eq!(
+            feed_notification(&runtime, b"\x1b[2;1H\x1b[2K"),
+            FeedNotification::UrgentSemantic,
+            "the end of the turn must still wake the status chrome"
+        );
+        assert_eq!(
+            runtime.screen_semantics_for_status(ToolKind::Codex),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn codex_spinner_before_configuration_makes_the_plain_title_authoritative() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 80,
+            rows: 3,
+        })));
+        let runtime = TerminalRuntime::new(screen);
+        feed_notification(&runtime, "\x1b]0;⠋ Working | project\x07".as_bytes());
+        runtime.set_screen_semantic_tool(ToolKind::Codex);
+        runtime.set_native_visual_notifier(Some(Arc::new(|| true)));
+
+        feed_notification(&runtime, b"\x1b]0;project\x07");
+        assert_eq!(
+            feed_notification(&runtime, b"\x1b[2;1Hesc to interrupt"),
+            FeedNotification::None,
+            "a spinner seen before configuration still proves the title"
+        );
+        assert_eq!(
+            runtime.screen_semantics_for_status(ToolKind::Codex),
+            (false, false)
         );
     }
 

@@ -256,10 +256,6 @@ fn app_scope_global_fixture_child() -> TestResult {
     let _settings = crate::settings::FileSettings::new();
     let _sessions = crate::session_store::FileSessionStore::new();
     assert!(root.join("data/sessions").is_dir());
-    let managers = crate::manager_workspace_store::FileManagerWorkspaces::in_app_data()
-        .ok_or("Manager path unavailable")?;
-    assert_eq!(managers.root(), root.join("data/managers"));
-    assert!(!managers.root().exists());
     assert!(install_isolated(&root.join("second")).is_err());
     assert!(!root.join("second").exists());
     Ok(())

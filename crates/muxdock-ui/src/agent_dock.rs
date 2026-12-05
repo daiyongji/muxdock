@@ -14,17 +14,18 @@ use muxdock_core::agent_dock::session_actions::{
     MigrationChecklist, MigrationChecklistItem, SessionActionModel, session_prompt_display,
 };
 use muxdock_core::agent_dock::{
-    AgentDockEntry, AgentStatus, ChildAgentInfo, ChildAgentStatus, GitInfo, LiveShareStatus,
-    SessionUsage,
+    AgentDockEntry, AgentStatus, ChildAgentInfo, ChildAgentStatus, ConnectionLine, GitInfo,
+    LiveShareStatus, SessionUsage,
 };
 use muxdock_core::launch_preset::BindingScope;
 use muxdock_core::project_view::{AgentTool, ProjectTarget};
 use muxdock_core::scheduled_input::{ScheduledInput, ScheduledInputState};
+use muxdock_core::settings::UiLanguage;
 use muxdock_core::tool::ToolKind;
 use muxdock_theme::ThemeTokens;
 
 use crate::badges::status_dot;
-use crate::i18n::{tr, tr_owned};
+use crate::i18n::{language, tr, tr_owned, translate};
 use crate::layout::LayoutScale;
 use crate::sparkle::running_sparkle;
 use crate::style::{SemanticTone, agent_tone, icon_button_style, with_alpha};
@@ -42,6 +43,7 @@ pub fn agent_dock_view<'a, Message: Clone + 'a, S: std::hash::BuildHasher>(
     on_select: impl Fn(usize) -> Message + Clone + 'a,
     on_actions: impl Fn(usize) -> Message + Clone + 'a,
     on_toggle_children: impl Fn(usize) -> Message + Clone + 'a,
+    on_connections: impl Fn(usize) -> Message + Clone + 'a,
     expanded_children: &std::collections::HashSet<usize, S>,
     selected_idx: Option<usize>,
     side_panel_width: f32,
@@ -71,12 +73,14 @@ pub fn agent_dock_view<'a, Message: Clone + 'a, S: std::hash::BuildHasher>(
             let on_click = on_select.clone()(entry.session_idx);
             let on_actions = on_actions.clone()(entry.session_idx);
             let on_toggle_children = on_toggle_children.clone()(entry.session_idx);
+            let on_connections = on_connections.clone()(entry.session_idx);
             let selected = selected_idx == Some(entry.session_idx);
             cards = cards.push(agent_card(
                 entry,
                 on_click,
                 on_actions,
                 on_toggle_children,
+                on_connections,
                 expanded_children.contains(&entry.session_idx),
                 selected,
                 side_panel_width,
@@ -449,9 +453,6 @@ pub fn session_actions_overlay<'a, Message: Clone + 'a>(
     on_more: Message,
     on_delete_prompt: impl Fn(usize) -> Message + Clone + 'a,
     on_connect: Message,
-    catalog_published: bool,
-    on_catalog_toggle: Message,
-    on_catalog_edit: Message,
     // `Err` carries why this session cannot take scheduled input; the row
     // then stays visible but disabled, with that reason under its label.
     on_schedule: Result<Message, &'static str>,
@@ -462,13 +463,6 @@ pub fn session_actions_overlay<'a, Message: Clone + 'a>(
     let mut col = column![].spacing(scale.padding_xs());
 
     col = col.push(session_connect_action_row(on_connect, theme, scale));
-    col = col.push(session_catalog_action_row(
-        catalog_published,
-        on_catalog_toggle,
-        on_catalog_edit,
-        theme,
-        scale,
-    ));
     col = col.push(menu_divider(theme, scale));
     col = col.push(session_schedule_action_row(on_schedule, theme, scale));
     col = col.push(menu_divider(theme, scale));
@@ -561,55 +555,6 @@ fn session_connect_action_row<'a, Message: Clone + 'a>(
     .style(icon_button_style(theme, false, scale))
     .on_press(on_press)
     .into()
-}
-
-fn session_catalog_action_row<'a, Message: Clone + 'a>(
-    published: bool,
-    on_press: Message,
-    on_edit: Message,
-    theme: &'a ThemeTokens,
-    scale: LayoutScale,
-) -> Element<'a, Message> {
-    let label = if published {
-        tr("Remove from Session Catalog")
-    } else {
-        tr("Publish to Session Catalog")
-    };
-    let publish: Element<'a, Message> = button(
-        row![
-            text(if published { "✓" } else { "○" })
-                .size(scale.text_size_md())
-                .color(theme.accent.to_iced()),
-            text(label)
-                .size(scale.text_size_sm())
-                .color(theme.text_primary.to_iced()),
-        ]
-        .spacing(scale.padding_sm())
-        .align_y(iced::Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([scale.padding_xs(), scale.padding_sm()]))
-    .style(icon_button_style(theme, false, scale))
-    .on_press(on_press)
-    .into();
-    let edit: Element<'a, Message> = button(
-        row![
-            text("✎")
-                .size(scale.text_size_md())
-                .color(theme.text_muted.to_iced()),
-            text(tr("Edit role and purpose"))
-                .size(scale.text_size_sm())
-                .color(theme.text_primary.to_iced()),
-        ]
-        .spacing(scale.padding_sm())
-        .align_y(iced::Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([scale.padding_xs(), scale.padding_sm()]))
-    .style(icon_button_style(theme, false, scale))
-    .on_press(on_edit)
-    .into();
-    column![publish, edit].spacing(scale.padding_xs()).into()
 }
 
 fn session_schedule_action_row<'a, Message: Clone + 'a>(
@@ -1487,6 +1432,7 @@ fn agent_card<'a, Message: Clone + 'a>(
     on_click: Message,
     on_actions: Message,
     on_toggle_children: Message,
+    on_connections: Message,
     children_expanded: bool,
     selected: bool,
     side_panel_width: f32,
@@ -1683,6 +1629,16 @@ fn agent_card<'a, Message: Clone + 'a>(
         card_col = card_col.push(scheduled_input_line(schedule, theme, layout_scale));
     }
 
+    // Session Connect peers (ADR-0267); the line opens the connect dialog.
+    if let Some(ref connections) = entry.connections {
+        card_col = card_col.push(connection_line(
+            connections,
+            on_connections,
+            theme,
+            layout_scale,
+        ));
+    }
+
     // Balance fallback row (when present).
     if let Some(ref bal) = entry.balance {
         let balance_text = format_balance(bal);
@@ -1835,6 +1791,74 @@ fn agent_card<'a, Message: Clone + 'a>(
         .align_y(iced::alignment::Vertical::Top);
 
     stack![select_button, action_layer].into()
+}
+
+/// The card's Session Connect line (ADR-0267), e.g. "⇄ vega, kestrel (paused)
+/// · 2 waiting" in English and "⇄ vega、kestrel（已暂停） · 2 条等待中" in
+/// Simplified Chinese, in the current UI language.
+#[must_use]
+pub fn connection_line_text(line: &ConnectionLine) -> String {
+    connection_line_text_in(language(), line)
+}
+
+fn connection_line_text_in(lang: UiLanguage, line: &ConnectionLine) -> String {
+    let separator = match lang {
+        UiLanguage::English => ", ",
+        UiLanguage::SimplifiedChinese => "、",
+    };
+    let peers = line
+        .peers
+        .iter()
+        .map(|name| {
+            if line.paused.contains(name) {
+                translate(lang, "{peer} (paused)").replace("{peer}", name)
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(separator);
+    let mut label = format!("⇄ {peers}");
+    if line.waiting > 0 {
+        let waiting = translate(lang, "{n} waiting").replace("{n}", &line.waiting.to_string());
+        let _ = write!(label, " · {waiting}");
+    }
+    label.trim_end().to_string()
+}
+
+/// Muted, clickable Session Connect line. Its own button captures the press,
+/// so clicking it opens the connect dialog without selecting the card.
+fn connection_line<'a, Message: Clone + 'a>(
+    line: &ConnectionLine,
+    on_press: Message,
+    theme: &ThemeTokens,
+    layout_scale: LayoutScale,
+) -> Element<'a, Message> {
+    let hover = theme.hover.to_iced();
+    let radius = layout_scale.border_radius_sm();
+    button(
+        text(connection_line_text(line))
+            .size(layout_scale.text_size_sm())
+            .color(theme.text_muted.to_iced()),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: layout_scale.padding_xs(),
+        right: layout_scale.padding_xs(),
+        bottom: layout_scale.padding_xs(),
+        left: 0.0,
+    })
+    .style(move |_theme, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then_some(iced::Background::Color(hover)),
+        border: iced::Border {
+            radius: radius.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .on_press(on_press)
+    .into()
 }
 
 fn scheduled_input_line<'a, Message: 'a>(
@@ -2746,9 +2770,6 @@ mod tests {
                 (),
                 |_| (),
                 (),
-                false,
-                (),
-                (),
                 schedule,
                 (),
                 &theme,
@@ -2987,10 +3008,23 @@ mod tests {
             model: None,
             effort: None,
             live_share: None,
+            connections: None,
         };
         // Builds without panic (layout/paint needs a GPU; not exercised here).
-        let _: iced::Element<'_, ()> =
-            agent_card(&base, (), (), (), false, false, 300.0, &theme, ls, 0, &[]);
+        let _: iced::Element<'_, ()> = agent_card(
+            &base,
+            (),
+            (),
+            (),
+            (),
+            false,
+            false,
+            300.0,
+            &theme,
+            ls,
+            0,
+            &[],
+        );
         let sharing = AgentDockEntry {
             live_share: Some(LiveShareStatus::Sharing {
                 connected_viewers: 2,
@@ -3000,6 +3034,7 @@ mod tests {
         };
         let _: iced::Element<'_, ()> = agent_card(
             &sharing,
+            (),
             (),
             (),
             (),
@@ -3015,8 +3050,20 @@ mod tests {
             status: AgentStatus::Idle,
             ..base
         };
-        let _: iced::Element<'_, ()> =
-            agent_card(&idle, (), (), (), false, true, 300.0, &theme, ls, 0, &[]);
+        let _: iced::Element<'_, ()> = agent_card(
+            &idle,
+            (),
+            (),
+            (),
+            (),
+            false,
+            true,
+            300.0,
+            &theme,
+            ls,
+            0,
+            &[],
+        );
     }
 
     #[test]
@@ -3058,19 +3105,33 @@ mod tests {
             model: None,
             effort: None,
             live_share: None,
+            connections: None,
         };
         let single = mk(SubagentActivity {
             kinds: vec!["Explore".into()],
             description: Some("map UI".into()),
         });
-        let _: iced::Element<'_, ()> =
-            agent_card(&single, (), (), (), false, false, 300.0, &theme, ls, 0, &[]);
+        let _: iced::Element<'_, ()> = agent_card(
+            &single,
+            (),
+            (),
+            (),
+            (),
+            false,
+            false,
+            300.0,
+            &theme,
+            ls,
+            0,
+            &[],
+        );
         let parallel = mk(SubagentActivity {
             kinds: vec!["Explore".into(), "Plan".into()],
             description: None,
         });
         let _: iced::Element<'_, ()> = agent_card(
             &parallel,
+            (),
             (),
             (),
             (),
@@ -3147,10 +3208,116 @@ mod tests {
             model: None,
             effort: None,
             live_share: None,
+            connections: None,
         };
-        let _: iced::Element<'_, ()> =
-            agent_card(&entry, (), (), (), false, false, 300.0, &theme, ls, 0, &[]);
-        let _: iced::Element<'_, ()> =
-            agent_card(&entry, (), (), (), true, false, 300.0, &theme, ls, 0, &[]);
+        let _: iced::Element<'_, ()> = agent_card(
+            &entry,
+            (),
+            (),
+            (),
+            (),
+            false,
+            false,
+            300.0,
+            &theme,
+            ls,
+            0,
+            &[],
+        );
+        let _: iced::Element<'_, ()> = agent_card(
+            &entry,
+            (),
+            (),
+            (),
+            (),
+            true,
+            false,
+            300.0,
+            &theme,
+            ls,
+            0,
+            &[],
+        );
+    }
+
+    #[test]
+    fn connection_line_text_lists_peers_waiting_and_paused_in_each_language() {
+        let line = ConnectionLine {
+            peers: vec!["vega".into(), "kestrel".into()],
+            waiting: 0,
+            paused: Vec::new(),
+        };
+        assert_eq!(
+            connection_line_text_in(UiLanguage::English, &line),
+            "⇄ vega, kestrel"
+        );
+        assert_eq!(
+            connection_line_text_in(UiLanguage::SimplifiedChinese, &line),
+            "⇄ vega、kestrel"
+        );
+
+        let busy = ConnectionLine {
+            waiting: 2,
+            paused: vec!["kestrel".into()],
+            ..line
+        };
+        assert_eq!(
+            connection_line_text_in(UiLanguage::English, &busy),
+            "⇄ vega, kestrel (paused) · 2 waiting"
+        );
+        assert_eq!(
+            connection_line_text_in(UiLanguage::SimplifiedChinese, &busy),
+            "⇄ vega、kestrel（已暂停） · 2 条等待中"
+        );
+    }
+
+    #[test]
+    fn agent_card_builds_with_connection_line() {
+        use muxdock_core::agent_dock::{AgentDockEntry, AgentStatus, HostInfo};
+        use muxdock_core::profile::{AgentKind, TargetKind};
+        use muxdock_core::tool::ToolKind;
+        let theme = dark_plus();
+        let entry = AgentDockEntry {
+            session_idx: 3,
+            agent_kind: AgentKind::ClaudeCode,
+            tool: ToolKind::ClaudeCode,
+            status: AgentStatus::Idle,
+            cwd: "d:/git/orchard".into(),
+            host: HostInfo {
+                label: "localhost".into(),
+                target_kind: TargetKind::Local,
+            },
+            provider: None,
+            balance: None,
+            started_at: std::time::SystemTime::now(),
+            last_activity: std::time::SystemTime::now(),
+            git: None,
+            usage: None,
+            context_used_percent: None,
+            subscription: None,
+            activity: None,
+            model: None,
+            effort: None,
+            live_share: None,
+            connections: Some(ConnectionLine {
+                peers: vec!["vega".into(), "kestrel".into()],
+                waiting: 1,
+                paused: vec!["vega".into()],
+            }),
+        };
+        let _: iced::Element<'_, u8> = agent_card(
+            &entry,
+            0,
+            1,
+            2,
+            3,
+            false,
+            false,
+            300.0,
+            &theme,
+            LayoutScale::identity(),
+            0,
+            &[],
+        );
     }
 }

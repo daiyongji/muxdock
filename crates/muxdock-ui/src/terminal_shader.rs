@@ -173,7 +173,6 @@ pub struct TerminalShader {
     state: TerminalStateHandle,
     atlas_recovery_wake: Option<fn()>,
     surface_probe: Option<muxdock_platform::terminal_surface::TerminalSurfaceProbeLease>,
-    surface_trailing_overlay_width: f32,
     native_frame_pump: Option<NativeTerminalFramePump>,
     native_frame_production_enabled: bool,
     native_physical_scale: f32,
@@ -213,7 +212,6 @@ impl TerminalShader {
             state,
             atlas_recovery_wake: None,
             surface_probe: None,
-            surface_trailing_overlay_width: 0.0,
             native_frame_pump: None,
             native_frame_production_enabled: false,
             native_physical_scale: 1.0,
@@ -290,17 +288,16 @@ impl TerminalShader {
         self
     }
 
-    /// Attach the opt-in native pane coexistence probe to this widget while
-    /// reserving a trailing logical-pixel lane for iced-owned pane overlays.
-    /// The portable shader and its full grid bounds remain unchanged.
+    /// Attach the opt-in native pane coexistence probe to this widget. The
+    /// surface covers exactly the widget bounds, which are the grid bounds;
+    /// iced-owned pane overlays such as the scrollbar live in the layout's
+    /// padding beside them (ADR-0269).
     #[must_use]
     pub fn with_terminal_surface_probe(
         mut self,
         probe: muxdock_platform::terminal_surface::TerminalSurfaceProbeLease,
-        trailing_overlay_width: f32,
     ) -> Self {
         self.surface_probe = Some(probe);
-        self.surface_trailing_overlay_width = trailing_overlay_width;
         self
     }
 
@@ -315,13 +312,11 @@ impl TerminalShader {
         pump: NativeTerminalFramePump,
         physical_scale: f32,
         physical_viewport: [u32; 2],
-        trailing_overlay_width: f32,
     ) -> Self {
         self.native_frame_pump = Some(pump);
         self.native_frame_production_enabled = true;
         self.native_physical_scale = physical_scale;
         self.native_physical_viewport = physical_viewport;
-        self.surface_trailing_overlay_width = trailing_overlay_width;
         self
     }
 
@@ -445,32 +440,17 @@ fn primitive_atlas_is_compatible(atlas: &GlyphAtlas, primitive_version: u64) -> 
     )
 }
 
-fn reserve_trailing_lane(bounds: Rectangle, trailing_width: f32) -> Option<Rectangle> {
-    if ![
-        bounds.x,
-        bounds.y,
-        bounds.width,
-        bounds.height,
-        trailing_width,
-    ]
-    .into_iter()
-    .all(f32::is_finite)
-        || trailing_width < 0.0
-    {
-        return None;
-    }
-
-    let width = bounds.width - trailing_width;
-    (width > 0.0 && bounds.height > 0.0).then_some(Rectangle { width, ..bounds })
-}
-
-fn fully_visible_surface_bounds(
-    bounds: Rectangle,
-    trailing_width: f32,
-    viewport: &Rectangle,
-) -> Option<Rectangle> {
-    let reserved = reserve_trailing_lane(bounds, trailing_width)?;
-    (reserved.intersection(viewport) == Some(reserved)).then_some(reserved)
+/// The native surface's rectangle: the whole widget bounds, which the PTY grid
+/// is sized from, and only when the viewport shows all of it.
+fn fully_visible_surface_bounds(bounds: Rectangle, viewport: &Rectangle) -> Option<Rectangle> {
+    let finite = [bounds.x, bounds.y, bounds.width, bounds.height]
+        .into_iter()
+        .all(f32::is_finite);
+    (finite
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+        && bounds.intersection(viewport) == Some(bounds))
+    .then_some(bounds)
 }
 
 // Manual impl: GlyphAtlas inside `atlas` doesn't derive Debug, and
@@ -2291,11 +2271,7 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let surface_visible_bounds = fully_visible_surface_bounds(
-            bounds,
-            self.inner.surface_trailing_overlay_width,
-            viewport,
-        );
+        let surface_visible_bounds = fully_visible_surface_bounds(bounds, viewport);
         let geometry = TerminalFrameGeometry {
             bounds,
             surface_bounds: surface_visible_bounds,
@@ -4676,7 +4652,7 @@ mod bounds_tests {
     use super::{
         RelayFit, bounds_to_grid, canonical_grid_render_scale, canonical_visible_cell,
         fully_visible_surface_bounds, grid_view, relay_view_params, relay_wheel_pan_cols,
-        reserve_trailing_lane, viewport_origin_row,
+        viewport_origin_row,
     };
     use crate::terminal_state::TerminalState;
     use iced::{Rectangle, mouse::ScrollDelta};
@@ -5026,82 +5002,90 @@ mod bounds_tests {
     }
 
     #[test]
-    fn native_surface_reserves_the_scrollbar_lane_before_viewport_clipping() {
+    fn native_surface_covers_the_grid_bounds_only_when_fully_visible() {
         let bounds = Rectangle {
             x: 100.0,
             y: 50.0,
             width: 800.0,
             height: 600.0,
         };
-        let reserved = Rectangle {
-            width: 788.0,
-            ..bounds
-        };
-        assert_eq!(reserve_trailing_lane(bounds, 12.0), Some(reserved));
-        assert_eq!(
-            muxdock_platform::terminal_surface::PhysicalPaneRect::from_logical(
-                reserved.x,
-                reserved.y,
-                reserved.width,
-                reserved.height,
-                1.25,
-            ),
-            Some(muxdock_platform::terminal_surface::PhysicalPaneRect {
-                x: 125,
-                y: 63,
-                width: 985,
-                height: 750,
-            })
-        );
-
-        let viewport_before_lane = Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 700.0,
-            height: 800.0,
-        };
-        assert_eq!(
-            fully_visible_surface_bounds(bounds, 12.0, &viewport_before_lane),
-            None
-        );
-
         let full_viewport = Rectangle {
             x: 0.0,
             y: 0.0,
             width: 1_000.0,
             height: 800.0,
         };
+        // The surface is exactly the grid bounds: no lane is cut off the
+        // last column (ADR-0269).
         assert_eq!(
-            fully_visible_surface_bounds(bounds, 12.0, &full_viewport),
-            Some(reserved)
+            fully_visible_surface_bounds(bounds, &full_viewport),
+            Some(bounds)
         );
-
-        let viewport_only_lane = Rectangle {
-            x: 890.0,
+        assert_eq!(
+            muxdock_platform::terminal_surface::PhysicalPaneRect::from_logical(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                1.25,
+            ),
+            Some(muxdock_platform::terminal_surface::PhysicalPaneRect {
+                x: 125,
+                y: 63,
+                width: 1_000,
+                height: 750,
+            })
+        );
+        let clipped_viewport = Rectangle {
+            x: 0.0,
             y: 0.0,
-            width: 10.0,
+            width: 890.0,
             height: 800.0,
         };
         assert_eq!(
-            fully_visible_surface_bounds(bounds, 12.0, &viewport_only_lane),
+            fully_visible_surface_bounds(bounds, &clipped_viewport),
             None
         );
     }
 
     #[test]
-    fn native_surface_trailing_lane_rejects_unsafe_geometry() {
+    fn native_surface_rejects_unsafe_geometry() {
+        let viewport = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1_000.0,
+            height: 800.0,
+        };
         let bounds = Rectangle {
             x: 100.0,
             y: 50.0,
             width: 800.0,
             height: 600.0,
         };
-
-        assert_eq!(reserve_trailing_lane(bounds, 0.0), Some(bounds));
-        assert_eq!(reserve_trailing_lane(bounds, bounds.width), None);
-        assert_eq!(reserve_trailing_lane(bounds, bounds.width + 1.0), None);
-        assert_eq!(reserve_trailing_lane(bounds, -1.0), None);
-        assert_eq!(reserve_trailing_lane(bounds, f32::NAN), None);
+        for bad in [
+            Rectangle {
+                width: 0.0,
+                ..bounds
+            },
+            Rectangle {
+                height: 0.0,
+                ..bounds
+            },
+            Rectangle {
+                width: f32::NAN,
+                ..bounds
+            },
+            Rectangle {
+                x: f32::INFINITY,
+                ..bounds
+            },
+        ] {
+            assert_eq!(
+                fully_visible_surface_bounds(bad, &viewport),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 }
 

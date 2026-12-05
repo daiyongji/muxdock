@@ -50,7 +50,8 @@ or the macOS `.dmg` (Apple silicon or Intel), from
 <https://www.muxdock.com/download>. Release notes are at
 <https://www.muxdock.com/changelog>. The Windows builds are not code-signed yet,
 so Smart App Control on Windows 11 may block the first start; the download page
-explains what to do.
+explains what to do. How the packages are built and signed is described in the
+[code signing policy](https://www.muxdock.com/code-signing/).
 
 ## Build
 

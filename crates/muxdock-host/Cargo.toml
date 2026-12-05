@@ -22,7 +22,8 @@ sha2 = "0.11"
 subtle = "2.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# AWS-LC with `prefer-post-quantum` offers hybrid X25519MLKEM768 first (ADR-0270).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 toml = { version = "1.1.4", default-features = false, features = ["parse", "display", "serde"] }
 url = "2"
 zeroize = "1"

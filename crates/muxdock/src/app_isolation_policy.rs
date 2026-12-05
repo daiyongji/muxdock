@@ -1,34 +1,64 @@
-//! Startup and background-work policy for the isolated Manager GUI scope.
+//! Startup and background-work policy for the isolated GUI scopes.
 //!
 //! This is application routing, not an operating-system sandbox. Explicit
 //! unrelated file or desktop actions remain outside its validation contract.
+//!
+//! Three scopes: the user's normal app, the isolated GUI (ADR-0140: fresh app
+//! storage, no terminals, no external work) and the UI test scope (ADR-0268:
+//! fresh app storage, but real terminals, remote I/O and external work, so
+//! Claude Code can drive a test instance).
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use muxdock_platform::{InMemorySecretStore, SecretStore};
+
+static UI_TEST: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     isolated: bool,
+    ui_test: bool,
 }
 
 pub fn current() -> Policy {
+    let isolated = muxdock_platform::app_scope::is_isolated();
     Policy {
-        isolated: muxdock_platform::app_scope::is_isolated(),
+        isolated,
+        ui_test: isolated && UI_TEST.load(Ordering::Relaxed),
     }
 }
 
+/// Selects the UI test scope. Only meaningful after the isolated root is
+/// installed; a normal process ignores it.
+pub fn enable_ui_test() {
+    UI_TEST.store(true, Ordering::Relaxed);
+}
+
 impl Policy {
+    pub const fn ui_test(self) -> bool {
+        self.ui_test
+    }
+
+    /// Background reads, polls and network work on the user's behalf.
     pub const fn external_work(self) -> bool {
-        !self.isolated
+        !self.isolated || self.ui_test
+    }
+
+    /// Terminal and Agent sessions, and the remote I/O they need (SSH status,
+    /// helper, transcript and history reads).
+    pub const fn live_sessions(self) -> bool {
+        !self.isolated || self.ui_test
     }
 
     pub const fn automatic_updates(self, configured: bool) -> bool {
-        self.external_work() && configured
+        !self.isolated && configured
     }
 
     pub const fn restore_on_open(self, main_window: bool, disabled_by_env: bool) -> bool {
-        self.external_work() && main_window && !disabled_by_env
+        !self.isolated && main_window && !disabled_by_env
     }
 
     /// A stale deferred restore cannot survive an isolated scale event.
@@ -62,18 +92,54 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    const USER: Policy = Policy {
+        isolated: false,
+        ui_test: false,
+    };
+    const ISOLATED: Policy = Policy {
+        isolated: true,
+        ui_test: false,
+    };
+    const UI_TEST_SCOPE: Policy = Policy {
+        isolated: true,
+        ui_test: true,
+    };
+
+    #[test]
+    fn ui_test_scope_runs_sessions_and_external_work_but_never_updates_or_restores() {
+        assert!(UI_TEST_SCOPE.ui_test());
+        assert!(UI_TEST_SCOPE.external_work());
+        assert!(UI_TEST_SCOPE.live_sessions());
+        for configured in [false, true] {
+            assert!(!UI_TEST_SCOPE.automatic_updates(configured));
+            for main_window in [false, true] {
+                assert!(!UI_TEST_SCOPE.restore_on_open(main_window, configured));
+            }
+        }
+        assert!(!USER.ui_test());
+        assert!(!ISOLATED.ui_test());
+    }
+
     #[test]
     fn isolated_policy_blocks_external_work_updates_and_restore() {
-        let isolated = Policy { isolated: true };
+        let isolated = Policy {
+            isolated: true,
+            ui_test: false,
+        };
         assert!(!isolated.external_work());
+        assert!(!isolated.live_sessions());
         for configured in [false, true] {
             assert!(!isolated.automatic_updates(configured));
             for main_window in [false, true] {
                 assert!(!isolated.restore_on_open(main_window, configured));
             }
         }
-        let user = Policy { isolated: false };
+        let user = Policy {
+            isolated: false,
+            ui_test: false,
+        };
         assert!(user.external_work());
+        assert!(user.live_sessions());
         assert!(user.automatic_updates(true));
         assert!(!user.automatic_updates(false));
         assert!(user.restore_on_open(true, false));
@@ -84,9 +150,12 @@ mod tests {
     #[test]
     fn isolated_scale_discards_restore_while_user_scale_consumes_matching_window_once() {
         let mut pending = Some(41);
-        assert!(!Policy { isolated: true }.take_restore(&mut pending, 7));
+        assert!(!ISOLATED.take_restore(&mut pending, 7));
         assert_eq!(pending, None);
-        let user = Policy { isolated: false };
+        pending = Some(41);
+        assert!(!UI_TEST_SCOPE.take_restore(&mut pending, 7));
+        assert_eq!(pending, None);
+        let user = USER;
         pending = Some(41);
         assert!(!user.take_restore(&mut pending, 7));
         assert_eq!(pending, Some(41));
@@ -101,13 +170,19 @@ mod tests {
         let calls = Cell::new(0);
         let user: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         user.set("provider:fixture", "user fixture")?;
-        let isolated = Policy { isolated: true }.credentials(|| {
+        let ui_test = UI_TEST_SCOPE.credentials(|| {
+            calls.set(calls.get() + 1);
+            Arc::clone(&user)
+        });
+        assert_eq!(calls.get(), 0);
+        assert_eq!(ui_test.get("provider:fixture")?, None);
+        let isolated = ISOLATED.credentials(|| {
             calls.set(calls.get() + 1);
             Arc::clone(&user)
         });
         assert_eq!(calls.get(), 0);
         assert_eq!(isolated.get("provider:fixture")?, None);
-        let selected = Policy { isolated: false }.credentials(|| {
+        let selected = USER.credentials(|| {
             calls.set(calls.get() + 1);
             Arc::clone(&user)
         });
@@ -124,7 +199,7 @@ mod tests {
     fn cloned_isolated_credentials_share_worker_changes_without_cross_scope_leaks()
     -> Result<(), Box<dyn std::error::Error>> {
         let make = || -> Arc<dyn SecretStore> { Arc::new(InMemorySecretStore::new()) };
-        let policy = Policy { isolated: true };
+        let policy = ISOLATED;
         let store = policy.credentials(make);
         let separate = policy.credentials(make);
         store.set("invite:fixture", "initial")?;

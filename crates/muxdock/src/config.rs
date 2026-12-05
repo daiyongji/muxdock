@@ -230,7 +230,7 @@ pub fn load_project_catalog() -> LoadedProjectCatalog {
 
 pub fn load_project_sessions(project: &Project) -> Vec<ToolGroupState> {
     session_history_for_scope(
-        muxdock_platform::app_scope::is_isolated(),
+        !crate::app_isolation_policy::current().live_sessions(),
         || match &project.target {
             ProjectTarget::Local | ProjectTarget::Wsl { .. } => load_local_or_wsl_sessions(project),
             ProjectTarget::Ssh { host, user, port } => {
@@ -500,7 +500,7 @@ fn start_background_install(key: &HostKey, arch: RemoteArch) {
 /// so a new release on a slow link does not blank the dock until the upload
 /// lands.
 fn bootstrap_remote(host_arg: &str, port: Option<u16>) -> Option<HelperChoice> {
-    remote_io_for_scope(muxdock_platform::app_scope::is_isolated(), || {
+    remote_io_for_scope(!crate::app_isolation_policy::current().live_sessions(), || {
         let key: HostKey = (host_arg.to_string(), port);
         let cached = BOOTSTRAP_CACHE
             .lock()
@@ -1773,6 +1773,160 @@ fn remote_codex_status_script(
     )
 }
 
+/// The transcript a Session Connect SSH read targets (ADR-0267, spec 5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptSpec {
+    /// `$HOME/.claude/projects/<encoded project_path>/<session_id>.jsonl`.
+    Claude {
+        project_path: String,
+        session_id: String,
+    },
+    /// The newest `$CODEX_HOME/sessions/*/*/*/*-<session_id>.jsonl` rollout,
+    /// resolved like [`remote_codex_status`]'s exact-id lookup.
+    Codex { session_id: String },
+}
+
+/// Bytes read from a remote transcript by [`remote_transcript_delta`], the SSH
+/// counterpart of `muxdock_core::session_connect::Delta`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDelta {
+    /// The raw bytes from the requested offset, at most `cap` of them. They may
+    /// end mid-line; the reader advances by `session_connect::complete_prefix`.
+    pub bytes: Vec<u8>,
+    /// The file's length when the read started. Below the requested offset it
+    /// means the file was truncated or replaced.
+    pub file_len: u64,
+}
+
+/// Opens the requested byte range in [`remote_transcript_delta_script`]'s
+/// reply, after the file-size line.
+const TRANSCRIPT_DELTA_SENTINEL: &str = "===MUXDOCK-TXDELTA===";
+/// The error [`remote_transcript_delta`] gives when the transcript does not
+/// exist, so a caller can tell a fresh session from a failed read.
+pub const TRANSCRIPT_MISSING_ERROR: &str = "the transcript does not exist on the remote host";
+
+/// The whole reply of [`remote_transcript_delta_script`] when the transcript
+/// does not exist.
+const TRANSCRIPT_DELTA_MISSING: &str = "===MUXDOCK-TXNONE===";
+
+/// Build the one-command script behind [`remote_transcript_delta`]; `None`
+/// when the session id fails [`is_safe_session_id`].
+///
+/// The reply is the file size (`wc -c`), the sentinel line, then at most `cap`
+/// bytes from `offset` (`tail -c +N | head -c cap`), or only the missing
+/// marker when there is no such transcript. An offset at or past the end gives
+/// no bytes and the real size, like `session_connect::read_local_delta`.
+fn remote_transcript_delta_script(
+    spec: &TranscriptSpec,
+    offset: u64,
+    cap: usize,
+) -> Option<String> {
+    let resolve = match spec {
+        TranscriptSpec::Claude {
+            project_path,
+            session_id,
+        } => {
+            if !is_safe_session_id(session_id) {
+                return None;
+            }
+            let dir = sh_double_quote_escape(&muxdock_core::project_view::encode_project_path(
+                project_path,
+            ));
+            format!("f=\"$HOME/.claude/projects/{dir}/{session_id}.jsonl\"; ")
+        }
+        TranscriptSpec::Codex { session_id } => {
+            if !is_safe_session_id(session_id) {
+                return None;
+            }
+            format!(
+                "CDIR=\"${{CODEX_HOME:-$HOME/.codex}}\"; \
+                 f=$(ls -1t \"$CDIR\"/sessions/*/*/*/*-{session_id}.jsonl 2>/dev/null | head -n 1); "
+            )
+        }
+    };
+    let start = offset.saturating_add(1);
+    Some(format!(
+        "{resolve}if [ -n \"$f\" ] && [ -f \"$f\" ]; then \
+           wc -c < \"$f\"; echo '{TRANSCRIPT_DELTA_SENTINEL}'; \
+           tail -c +{start} \"$f\" 2>/dev/null | head -c {cap}; \
+         else echo '{TRANSCRIPT_DELTA_MISSING}'; fi"
+    ))
+}
+
+/// Parse [`remote_transcript_delta_script`]'s reply. The bytes after the
+/// sentinel line are kept raw (a transcript may hold any UTF-8, and `cap` can
+/// split a character). Shell start-up noise before the size line is ignored.
+fn parse_remote_transcript_delta(stdout: &[u8]) -> Result<RemoteDelta, String> {
+    let sentinel = format!("{TRANSCRIPT_DELTA_SENTINEL}\n");
+    let Some(at) = line_start_of(stdout, sentinel.as_bytes()) else {
+        if line_start_of(stdout, format!("{TRANSCRIPT_DELTA_MISSING}\n").as_bytes()).is_some() {
+            return Err(TRANSCRIPT_MISSING_ERROR.to_owned());
+        }
+        return Err(format!(
+            "unexpected transcript reply: {:?}",
+            String::from_utf8_lossy(&stdout[..stdout.len().min(120)])
+        ));
+    };
+    let head = String::from_utf8_lossy(&stdout[..at]);
+    let size_line = head
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .ok_or_else(|| "the transcript size is missing (unreadable file?)".to_owned())?;
+    let file_len = size_line
+        .parse::<u64>()
+        .map_err(|_| format!("the transcript size is not a number: {size_line:?}"))?;
+    Ok(RemoteDelta {
+        bytes: stdout[at + sentinel.len()..].to_vec(),
+        file_len,
+    })
+}
+
+/// Offset of the first line of `haystack` that starts with `line`.
+fn line_start_of(haystack: &[u8], line: &[u8]) -> Option<usize> {
+    std::iter::once(0)
+        .chain(
+            haystack
+                .iter()
+                .enumerate()
+                .filter(|&(_, &byte)| byte == b'\n')
+                .map(|(index, _)| index + 1),
+        )
+        .find(|&start| haystack[start..].starts_with(line))
+}
+
+/// Read at most `cap` bytes of an SSH session's transcript from `offset`
+/// (Session Connect, spec 5.2): one script through the pooled remote shell
+/// ([`ssh_script_output`], ADR-0218), so a read starts no new process.
+///
+/// # Errors
+///
+/// The session id is unsafe, ssh or the script failed, the transcript does not
+/// exist, or the reply is malformed.
+pub fn remote_transcript_delta(
+    host_arg: &str,
+    port: Option<u16>,
+    spec: &TranscriptSpec,
+    offset: u64,
+    cap: usize,
+) -> Result<RemoteDelta, String> {
+    let script = remote_transcript_delta_script(spec, offset, cap)
+        .ok_or_else(|| "the session id is not a safe shell token".to_owned())?;
+    let out = ssh_script_output(host_arg, port, &script)
+        .map_err(|error| format!("ssh {host_arg}: {error}"))?;
+    if !out.success() {
+        return Err(format!(
+            "transcript read on {host_arg} exited {:?}: {}",
+            out.exit_code,
+            String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ));
+    }
+    parse_remote_transcript_delta(&out.stdout)
+}
+
 /// Read one SSH OpenCode session's Agent Dock telemetry through the remote
 /// helper. SQLite is intentionally queried on the owning host; no database or
 /// prompt content crosses machines beyond the compact card fields.
@@ -2268,12 +2422,15 @@ fn install_helper(
 }
 
 fn spawn_helper(host_arg: &str, port: Option<u16>, tag: &str) -> Result<RemoteClient, RemoteError> {
-    remote_io_for_scope(muxdock_platform::app_scope::is_isolated(), || {
-        let cmd = ssh_command(host_arg, port, &exec_command(tag));
-        let mut client = RemoteClient::from_command(cmd)?;
-        client.set_call_timeout(probe_timeout());
-        Ok(client)
-    })
+    remote_io_for_scope(
+        !crate::app_isolation_policy::current().live_sessions(),
+        || {
+            let cmd = ssh_command(host_arg, port, &exec_command(tag));
+            let mut client = RemoteClient::from_command(cmd)?;
+            client.set_call_timeout(probe_timeout());
+            Ok(client)
+        },
+    )
     .map_err(RemoteError::Io)?
 }
 
@@ -2327,21 +2484,24 @@ fn ssh_script_output(
 ) -> std::io::Result<muxdock_platform::remote_shell::ShellOutput> {
     use muxdock_platform::remote_shell::{PERSISTENT_SHELL_COMMAND, PooledRun, run_pooled};
 
-    remote_io_for_scope(muxdock_platform::app_scope::is_isolated(), || {
-        let key = format!("{host_arg}#{}", port.map_or(0, u32::from));
-        let spawn = || ssh_command(host_arg, port, PERSISTENT_SHELL_COMMAND);
-        match run_pooled(&key, spawn, script, probe_timeout()) {
-            PooledRun::Done(output) => Ok(output),
-            PooledRun::Failed(error) => {
-                remote_log!(
-                    "[muxdock] {} persistent shell host={host_arg} failed: {error}",
-                    log_ts()
-                );
-                Err(error)
+    remote_io_for_scope(
+        !crate::app_isolation_policy::current().live_sessions(),
+        || {
+            let key = format!("{host_arg}#{}", port.map_or(0, u32::from));
+            let spawn = || ssh_command(host_arg, port, PERSISTENT_SHELL_COMMAND);
+            match run_pooled(&key, spawn, script, probe_timeout()) {
+                PooledRun::Done(output) => Ok(output),
+                PooledRun::Failed(error) => {
+                    remote_log!(
+                        "[muxdock] {} persistent shell host={host_arg} failed: {error}",
+                        log_ts()
+                    );
+                    Err(error)
+                }
+                PooledRun::Fallback => ssh_script_output_once(host_arg, port, script),
             }
-            PooledRun::Fallback => ssh_script_output_once(host_arg, port, script),
-        }
-    })?
+        },
+    )?
 }
 
 /// One `ssh host script` round-trip, the pre-ADR-0218 path.
@@ -4365,6 +4525,163 @@ mod tests {
         assert!(!is_safe_session_id("a;rm -rf")); // shell metacharacters
         assert!(!is_safe_session_id("a/../b")); // path traversal / slash
         assert!(!is_safe_session_id("$(x)"));
+    }
+
+    // -- Session Connect transcript delta ------------------------------------
+
+    fn claude_spec(project_path: &str, session_id: &str) -> TranscriptSpec {
+        TranscriptSpec::Claude {
+            project_path: project_path.to_owned(),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn transcript_delta_script_reads_the_claude_range() {
+        let script = remote_transcript_delta_script(
+            &claude_spec("/git/mytrade", "6c7f2da6-ab_1"),
+            100,
+            4096,
+        )
+        .unwrap();
+        assert!(
+            script.starts_with("f=\"$HOME/.claude/projects/-git-mytrade/6c7f2da6-ab_1.jsonl\"; "),
+            "script: {script}"
+        );
+        for part in [
+            "if [ -n \"$f\" ] && [ -f \"$f\" ]; then wc -c < \"$f\"; ",
+            &format!("echo '{TRANSCRIPT_DELTA_SENTINEL}'; "),
+            "tail -c +101 \"$f\" 2>/dev/null | head -c 4096; ",
+            &format!("else echo '{TRANSCRIPT_DELTA_MISSING}'; fi"),
+        ] {
+            assert!(script.contains(part), "missing {part:?} in {script}");
+        }
+        assert!(!script.contains("; ;"), "script: {script}");
+    }
+
+    #[test]
+    fn transcript_delta_script_escapes_the_claude_project_dir() {
+        let script =
+            remote_transcript_delta_script(&claude_spec("/srv/a$b`c\"d", "abc"), 0, 1).unwrap();
+        assert!(
+            script.contains("projects/-srv-a\\$b\\`c\\\"d/abc.jsonl"),
+            "script: {script}"
+        );
+    }
+
+    #[test]
+    fn transcript_delta_script_reads_the_newest_codex_rollout() {
+        let id = "019ece2b-d4ea-7821-9165-854a02ce4571";
+        let script = remote_transcript_delta_script(
+            &TranscriptSpec::Codex {
+                session_id: id.to_owned(),
+            },
+            0,
+            1_048_576,
+        )
+        .unwrap();
+        assert!(
+            script.starts_with(&format!(
+                "CDIR=\"${{CODEX_HOME:-$HOME/.codex}}\"; \
+                 f=$(ls -1t \"$CDIR\"/sessions/*/*/*/*-{id}.jsonl 2>/dev/null | head -n 1); if "
+            )),
+            "script: {script}"
+        );
+        assert!(
+            script.contains("tail -c +1 \"$f\" 2>/dev/null | head -c 1048576; "),
+            "script: {script}"
+        );
+        assert!(!script.contains("; ;"), "script: {script}");
+    }
+
+    #[test]
+    fn transcript_delta_script_rejects_unsafe_session_ids() {
+        for id in ["", "a b", "a;rm -rf", "a/../b", "$(x)", "\"x\""] {
+            assert_eq!(
+                remote_transcript_delta_script(&claude_spec("/git/orchard", id), 0, 1),
+                None,
+                "{id:?}"
+            );
+            assert_eq!(
+                remote_transcript_delta_script(
+                    &TranscriptSpec::Codex {
+                        session_id: id.to_owned()
+                    },
+                    0,
+                    1
+                ),
+                None,
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_delta_script_saturates_the_start_offset() {
+        let script =
+            remote_transcript_delta_script(&claude_spec("/git/orchard", "abc"), u64::MAX, 1)
+                .unwrap();
+        assert!(
+            script.contains(&format!("tail -c +{} ", u64::MAX)),
+            "script: {script}"
+        );
+    }
+
+    #[test]
+    fn parse_transcript_delta_keeps_raw_bytes_after_the_first_sentinel() {
+        // The range ends mid-character and itself quotes the sentinel line.
+        let mut reply = format!("1234\n{TRANSCRIPT_DELTA_SENTINEL}\n{{\"a\":1}}\n").into_bytes();
+        let body_start = reply.len() - "{\"a\":1}\n".len();
+        reply.extend_from_slice(format!("{TRANSCRIPT_DELTA_SENTINEL}\n").as_bytes());
+        reply.extend_from_slice(&[0xe4, 0xb8]);
+        let delta = parse_remote_transcript_delta(&reply).unwrap();
+        assert_eq!(delta.file_len, 1234);
+        assert_eq!(delta.bytes, reply[body_start..].to_vec());
+    }
+
+    #[test]
+    fn parse_transcript_delta_reads_padded_sizes_after_shell_noise() {
+        // BSD `wc -c` pads the count; a chatty rc file may print first.
+        let reply = format!("welcome to vega\n      42\n{TRANSCRIPT_DELTA_SENTINEL}\nxyz");
+        let delta = parse_remote_transcript_delta(reply.as_bytes()).unwrap();
+        assert_eq!(delta.file_len, 42);
+        assert_eq!(delta.bytes, b"xyz");
+    }
+
+    #[test]
+    fn parse_transcript_delta_accepts_an_empty_range() {
+        let reply = format!("42\n{TRANSCRIPT_DELTA_SENTINEL}\n");
+        assert_eq!(
+            parse_remote_transcript_delta(reply.as_bytes()),
+            Ok(RemoteDelta {
+                bytes: Vec::new(),
+                file_len: 42,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_transcript_delta_reports_a_missing_transcript() {
+        let reply = format!("{TRANSCRIPT_DELTA_MISSING}\n");
+        let error = parse_remote_transcript_delta(reply.as_bytes()).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
+    }
+
+    #[test]
+    fn parse_transcript_delta_rejects_garbage() {
+        for reply in [
+            String::new(),
+            "sh: wc: not found\n".to_owned(),
+            format!("{TRANSCRIPT_DELTA_SENTINEL}\nbody"),
+            format!("twelve\n{TRANSCRIPT_DELTA_SENTINEL}\nbody"),
+            format!("12\nx{TRANSCRIPT_DELTA_SENTINEL}\nbody"),
+            format!("12\n{TRANSCRIPT_DELTA_SENTINEL}"),
+        ] {
+            assert!(
+                parse_remote_transcript_delta(reply.as_bytes()).is_err(),
+                "accepted {reply:?}"
+            );
+        }
     }
 
     #[test]

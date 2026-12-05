@@ -35,6 +35,10 @@ struct Admission {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_broker("ws://127.0.0.1:9/projects/v1/ws")
+    }
+
+    fn with_broker(broker_url: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let state_dir = root.join("state");
@@ -46,7 +50,7 @@ impl Fixture {
         let runner = root.join("not-an-executable");
         fs::write(&runner, b"host authorization fixture").unwrap();
         let config = HostConfig {
-            broker_url: "ws://127.0.0.1:9/projects/v1/ws".into(),
+            broker_url: broker_url.into(),
             web_url: "http://127.0.0.1:9/projects".into(),
             allowed_roots: vec![projects.clone()],
             runner_executable: runner,
@@ -105,6 +109,7 @@ impl Fixture {
                 authorization: None,
                 attached: BTreeMap::new(),
                 connected_at_ms: now_ms(),
+                hybrid: None,
             },
         );
         id
@@ -1503,4 +1508,328 @@ async fn upload_limits_and_idle_timeout() {
         .await
         .unwrap();
     drop(fixture);
+}
+
+// Nursery false positive: each test uses its fixture (which owns the Host's
+// temporary state directory) through its last statement.
+#[allow(clippy::significant_drop_tightening)]
+mod hybrid {
+    use super::Fixture;
+    use crate::service::Outbound;
+    use muxdock_project_proto::{
+        api::{ApiResult, Command, HostMessage, Request},
+        crypto::{
+            ChannelContext, KeyPair, SealedFrame, SecureChannel, hybrid_nonce, random_secret,
+        },
+        relay::{ClientToRelay, RelayToClient},
+    };
+    use tokio::sync::mpsc;
+
+    fn wire(fixture: &mut Fixture) -> mpsc::Receiver<Outbound> {
+        let (sender, receiver) = mpsc::channel(16);
+        fixture.host.outgoing = Some(sender);
+        receiver
+    }
+
+    async fn join(
+        fixture: &mut Fixture,
+        outbound: &mut mpsc::Receiver<Outbound>,
+        device: &KeyPair,
+        peer_nonce: String,
+    ) -> (String, ChannelContext) {
+        let connection_id = random_secret().unwrap();
+        fixture
+            .host
+            .incoming(RelayToClient::PeerJoined {
+                connection_id: connection_id.clone(),
+                device_public_key: device.public_key_hex(),
+                peer_nonce: peer_nonce.clone(),
+            })
+            .await
+            .unwrap();
+        let ClientToRelay::ToPeerHello { host_nonce, .. } = outbound.recv().await.unwrap().packet
+        else {
+            panic!("expected the Host hello first")
+        };
+        let context = ChannelContext {
+            connection_id: connection_id.clone(),
+            peer_nonce,
+            host_nonce,
+        };
+        (connection_id, context)
+    }
+
+    async fn send(fixture: &mut Fixture, connection_id: &str, frame: SealedFrame) {
+        fixture
+            .host
+            .incoming(RelayToClient::FromPeer {
+                connection_id: connection_id.into(),
+                frame,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn admin_round_trip(
+        fixture: &mut Fixture,
+        outbound: &mut mpsc::Receiver<Outbound>,
+        connection_id: &str,
+        peer: &mut SecureChannel,
+    ) {
+        let request = Request {
+            id: "request-1".into(),
+            command: Command::AdminAuth {
+                admin_secret: fixture.admin_secret.clone(),
+            },
+        };
+        let frame = peer.seal(&serde_json::to_vec(&request).unwrap()).unwrap();
+        send(fixture, connection_id, frame).await;
+        let ClientToRelay::ToPeer { frame, .. } = outbound.recv().await.unwrap().packet else {
+            panic!("expected a response frame")
+        };
+        let HostMessage::Response { response } =
+            serde_json::from_slice(&peer.open(&frame).unwrap()).unwrap()
+        else {
+            panic!("expected a response")
+        };
+        assert!(matches!(response.result, Ok(ApiResult::AdminAuthenticated)));
+    }
+
+    #[tokio::test]
+    async fn hybrid_peer_gets_an_offer_and_its_answer_upgrades_the_channel() {
+        let mut fixture = Fixture::new();
+        let mut outbound = wire(&mut fixture);
+        let device = KeyPair::generate().unwrap();
+        let (connection_id, context) = join(
+            &mut fixture,
+            &mut outbound,
+            &device,
+            hybrid_nonce().unwrap(),
+        )
+        .await;
+        assert!(context.hybrid());
+        let ClientToRelay::ToPeer { frame: offer, .. } = outbound.recv().await.unwrap().packet
+        else {
+            panic!("expected the hybrid offer right behind the hello")
+        };
+        let mut peer =
+            SecureChannel::new_peer(&device, &fixture.host.key.public_key_hex(), &context).unwrap();
+        let answer = peer.accept_hybrid_offer(&offer).unwrap();
+        send(&mut fixture, &connection_id, answer).await;
+        assert!(fixture.host.peers[&connection_id].channel.is_hybrid());
+        assert!(fixture.host.peers[&connection_id].hybrid.is_none());
+        admin_round_trip(&mut fixture, &mut outbound, &connection_id, &mut peer).await;
+    }
+
+    #[tokio::test]
+    async fn classical_peer_still_connects_to_a_hybrid_host() {
+        let mut fixture = Fixture::new();
+        let mut outbound = wire(&mut fixture);
+        let device = KeyPair::generate().unwrap();
+        let (connection_id, context) = join(
+            &mut fixture,
+            &mut outbound,
+            &device,
+            random_secret().unwrap(),
+        )
+        .await;
+        assert!(!context.hybrid());
+        assert!(
+            outbound.try_recv().is_err(),
+            "no offer for a classical peer"
+        );
+        let mut peer =
+            SecureChannel::new_peer(&device, &fixture.host.key.public_key_hex(), &context).unwrap();
+        admin_round_trip(&mut fixture, &mut outbound, &connection_id, &mut peer).await;
+        assert!(!fixture.host.peers[&connection_id].channel.is_hybrid());
+    }
+
+    #[tokio::test]
+    async fn hybrid_peer_that_skips_the_answer_is_disconnected() {
+        let mut fixture = Fixture::new();
+        let mut outbound = wire(&mut fixture);
+        let device = KeyPair::generate().unwrap();
+        let (connection_id, context) = join(
+            &mut fixture,
+            &mut outbound,
+            &device,
+            hybrid_nonce().unwrap(),
+        )
+        .await;
+        let _offer = outbound.recv().await.unwrap();
+        let mut peer =
+            SecureChannel::new_peer(&device, &fixture.host.key.public_key_hex(), &context).unwrap();
+        let request = Request {
+            id: "request-1".into(),
+            command: Command::AdminAuth {
+                admin_secret: fixture.admin_secret.clone(),
+            },
+        };
+        let frame = peer.seal(&serde_json::to_vec(&request).unwrap()).unwrap();
+        send(&mut fixture, &connection_id, frame).await;
+        assert!(!fixture.host.peers.contains_key(&connection_id));
+        assert!(matches!(
+            outbound.recv().await.unwrap().packet,
+            ClientToRelay::DisconnectPeer { .. }
+        ));
+    }
+
+    /// Real relay, real Host transport, real native client: both ends tag
+    /// their nonces, so the channel must upgrade for the request to succeed.
+    #[tokio::test]
+    async fn relay_carries_the_hybrid_upgrade_between_native_client_and_host() {
+        use muxdock_broker::{config::BrokerConfig, server};
+        use muxdock_project_client::{ClientOptions, connect_endpoint};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut config = BrokerConfig::default();
+        config.server.listen = address;
+        config.server.public_ws_url = format!("ws://{address}/ws");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let broker = tokio::spawn(server::serve_with_shutdown(listener, config, async move {
+            let _ = stopped.await;
+        }));
+        let endpoint = format!("ws://{address}/projects/v1/ws");
+        let mut fixture = Fixture::with_broker(&endpoint);
+        let host_public = fixture.host.key.public_key_hex();
+        let admin_secret = fixture.admin_secret.clone();
+        let client = async {
+            let device = KeyPair::generate().unwrap();
+            // The Host registers asynchronously; retry until the route exists.
+            for _ in 0..100 {
+                if let Ok(connection) =
+                    connect_endpoint(&endpoint, &host_public, &device, ClientOptions::default())
+                        .await
+                {
+                    return connection
+                        .handle
+                        .request(Command::AdminAuth {
+                            admin_secret: admin_secret.clone(),
+                        })
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the Host never registered with the relay");
+        };
+        let result = tokio::select! {
+            result = client => result,
+            served = fixture.host.serve() => panic!("Host transport ended: {served:?}"),
+        };
+        assert!(matches!(result, Ok(ApiResult::AdminAuthenticated)));
+        assert!(
+            fixture
+                .host
+                .peers
+                .values()
+                .any(|peer| peer.channel.is_hybrid()),
+            "the Host side of the channel upgraded"
+        );
+        stop.send(()).unwrap();
+        broker.await.unwrap().unwrap();
+    }
+}
+
+/// Exited runs bootstrap from the runner's final state on disk (ADR-0273).
+// Nursery false positive, as for `hybrid`: the fixture owns the state directory.
+#[allow(clippy::significant_drop_tightening)]
+mod bootstrap {
+    use super::{Fixture, session_record};
+    use muxdock_core::vt::{ScreenBuffer, ScreenSize, VtParser};
+    use muxdock_platform::host_service::write_private_atomic;
+    use muxdock_project_proto::{
+        api::{ErrorCode, SessionStatus},
+        snapshot::SnapshotPayload,
+    };
+    use muxdock_session_runner::protocol::{
+        COMPRESSED_SNAPSHOT_FILE, CompressedSnapshot, LEGACY_SNAPSHOT_FILE,
+    };
+    use muxdock_share_proto::{payload::TerminalSeq, snapshot::TerminalBootstrapV1};
+
+    fn terminal_state(seq: u64) -> TerminalBootstrapV1 {
+        let mut parser = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 80, rows: 24 }));
+        parser.feed("final output · 最后的输出\r\n$ ".as_bytes());
+        parser
+            .export_terminal_bootstrap(TerminalSeq::new(seq))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exited_run_bootstraps_from_the_compressed_file() {
+        let mut fixture = Fixture::new();
+        let record = session_record("owner", "project-a", SessionStatus::Exited);
+        let directory = fixture.host.run_directory(&record.dto.run_id);
+        let state = terminal_state(42);
+        let stored = CompressedSnapshot {
+            base_terminal_seq: 42,
+            payload: SnapshotPayload::encode(&state).unwrap(),
+        };
+        write_private_atomic(
+            &directory.join(COMPRESSED_SNAPSHOT_FILE),
+            &serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        let (after, payload) = fixture
+            .host
+            .bootstrap(&record.dto.session_id, &record.dto.run_id, &record)
+            .await
+            .unwrap();
+        assert_eq!(after, 42);
+        assert_eq!(payload.decode().unwrap(), state);
+    }
+
+    #[tokio::test]
+    async fn exited_run_from_an_older_runner_still_bootstraps_from_snapshot_json() {
+        let mut fixture = Fixture::new();
+        let record = session_record("owner", "project-a", SessionStatus::Archived);
+        let directory = fixture.host.run_directory(&record.dto.run_id);
+        let state = terminal_state(7);
+        write_private_atomic(
+            &directory.join(LEGACY_SNAPSHOT_FILE),
+            &serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        let (after, payload) = fixture
+            .host
+            .bootstrap(&record.dto.session_id, &record.dto.run_id, &record)
+            .await
+            .unwrap();
+        assert_eq!(after, 7);
+        assert_eq!(payload.decode().unwrap(), state);
+    }
+
+    #[tokio::test]
+    async fn oversized_or_unreachable_bootstraps_are_refused() {
+        let mut fixture = Fixture::new();
+        let record = session_record("owner", "project-a", SessionStatus::Exited);
+        let directory = fixture.host.run_directory(&record.dto.run_id);
+        let mut payload = SnapshotPayload::encode(&terminal_state(1)).unwrap();
+        payload.compressed_base64.push_str("AAAA");
+        write_private_atomic(
+            &directory.join(COMPRESSED_SNAPSHOT_FILE),
+            &serde_json::to_vec(&CompressedSnapshot {
+                base_terminal_seq: 1,
+                payload,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let error = fixture
+            .host
+            .bootstrap(&record.dto.session_id, &record.dto.run_id, &record)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        // A running session never falls back to a file: its runner is the truth.
+        let running = session_record("owner", "project-a", SessionStatus::Running);
+        assert!(
+            fixture
+                .host
+                .bootstrap(&running.dto.session_id, &running.dto.run_id, &running)
+                .await
+                .is_err()
+        );
+    }
 }

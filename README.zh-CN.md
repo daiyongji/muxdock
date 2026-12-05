@@ -39,7 +39,8 @@ MuxDock 让 Claude Code、Codex、OpenCode 等编程 Agent 和普通 shell 并�
 MuxDock 处于预览阶段（0.1.x）。在 <https://www.muxdock.com/zh/download> 下载 Windows
 `.msi` 或便携版 `.zip`，或 macOS `.dmg`（Apple 芯片或 Intel）。更新说明见
 <https://www.muxdock.com/zh/changelog>。Windows 版本暂未做代码签名，Windows 11 的
-智能应用控制（Smart App Control）可能拦截首次启动，下载页有处理办法。
+智能应用控制（Smart App Control）可能拦截首次启动，下载页有处理办法。安装包如何构建和签名，见
+[代码签名政策](https://www.muxdock.com/zh/code-signing/)。
 
 ## 构建
 

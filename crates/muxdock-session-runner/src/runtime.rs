@@ -21,15 +21,17 @@ use muxdock_platform::{
     host_service::{LocalListener, LocalStream, ensure_private_dir, write_private_atomic},
     pty::spawn_service_pty,
 };
-use muxdock_share_proto::payload::TerminalSeq;
+use muxdock_project_proto::snapshot::SnapshotPayload;
+use muxdock_share_proto::{payload::TerminalSeq, snapshot::TerminalBootstrapV1};
 use subtle::ConstantTimeEq;
 
 use crate::{
     native::NativeObserver,
     protocol::{
-        INPUT_MAX_BYTES, IPC_VERSION, LEASE_MAX_MS, READ_MAX_BYTES, REQUEST_MAX_BYTES,
-        RESPONSE_MAX_BYTES, RunState, RunnerCommand, RunnerConfig, RunnerDescriptor, RunnerEvent,
-        RunnerReply, RunnerRequest, RunnerStatus, TerminalEvent,
+        COMPRESSED_SNAPSHOT_FILE, CompressedSnapshot, INPUT_MAX_BYTES, IPC_VERSION, LEASE_MAX_MS,
+        READ_MAX_BYTES, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, RunState, RunnerCommand,
+        RunnerConfig, RunnerDescriptor, RunnerEvent, RunnerReply, RunnerRequest, RunnerStatus,
+        TerminalEvent,
     },
     transport,
 };
@@ -282,8 +284,8 @@ fn serve(directory: &Path, listener: &LocalListener, runtime: &Arc<Runtime>) -> 
         }
     }
     runtime.persist_status()?;
-    if let RunnerReply::Snapshot { snapshot } = runtime.snapshot() {
-        persist(&directory.join("snapshot.json"), &snapshot)?;
+    if let Ok(snapshot) = runtime.compressed_snapshot() {
+        persist(&directory.join(COMPRESSED_SNAPSHOT_FILE), &snapshot)?;
     }
     Ok(())
 }
@@ -403,6 +405,10 @@ impl Runtime {
                 RunnerReply::Status { status }
             }
             RunnerCommand::Snapshot => self.snapshot(),
+            RunnerCommand::CompressedSnapshot => match self.compressed_snapshot() {
+                Ok(snapshot) => RunnerReply::CompressedSnapshot { snapshot },
+                Err(message) => RunnerReply::error("snapshot_error", message),
+            },
             RunnerCommand::Read {
                 after_seq,
                 max_bytes,
@@ -504,6 +510,18 @@ impl Runtime {
         status.host_generation = controller.host_generation;
         status.controller_generation = controller.generation;
         status
+    }
+
+    /// Cut the terminal state under its lock, then compress it outside.
+    fn compressed_snapshot(&self) -> Result<CompressedSnapshot, String> {
+        let snapshot = {
+            let terminal = self.terminal.lock_or_recover();
+            terminal
+                .parser
+                .export_terminal_bootstrap(TerminalSeq::new(terminal.seq))
+                .map_err(|error| error.to_string())?
+        };
+        compress(&snapshot)
     }
 
     fn snapshot(&self) -> RunnerReply {
@@ -639,6 +657,13 @@ fn write_bounded(
         }
     }
     writer.flush()
+}
+
+fn compress(snapshot: &TerminalBootstrapV1) -> Result<CompressedSnapshot, String> {
+    Ok(CompressedSnapshot {
+        base_terminal_seq: snapshot.base_terminal_seq.get(),
+        payload: SnapshotPayload::encode(snapshot).map_err(|error| error.to_string())?,
+    })
 }
 
 fn persist(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {

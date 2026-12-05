@@ -264,10 +264,9 @@ impl MuxDockApp {
             return Task::none();
         }
         if native_overlay_terminal_event_writes_pty(ev)
-            && self.locate_terminal(sidx).is_some_and(|(window, _, _)| {
-                self.manager_browser_owns_keyboard(window)
-                    || self.scheduled_input_overlay_visible_in(window)
-            })
+            && self
+                .locate_terminal(sidx)
+                .is_some_and(|(window, _, _)| self.scheduled_input_overlay_visible_in(window))
         {
             return Task::none();
         }
@@ -660,6 +659,15 @@ impl MuxDockApp {
         self.write_user_input_to_session_pty(session_idx, &bytes);
     }
 
+    /// Synthetic text for session `session_idx` as one paste: clipboard,
+    /// palette, attachment references, scheduled input, Session Connect.
+    ///
+    /// An Agent on an SSH tab gets a bracketed paste sent as key records: mode
+    /// 9001 there belongs to `ssh.exe`, so a plain Win32 key burst reaches the
+    /// remote Agent as raw text with every newline an Enter press. In the first
+    /// SSH live test of Session Connect (2026-12-03) the remote Claude
+    /// submitted a message's header line on its own, then the rest as a second
+    /// prompt.
     pub(crate) fn encoded_text_for_session(
         &self,
         session_idx: usize,
@@ -670,6 +678,15 @@ impl MuxDockApp {
             .screen
             .lock()
             .map_or_default(|screen| *screen.modes());
+        if modes.win32_input_mode
+            && matches!(session.dock_target, crate::session::DockTarget::Ssh { .. })
+            && session.tool != muxdock_core::tool::ToolKind::Shell
+        {
+            return Some(muxdock_core::vt::paste::forwarded_bracketed_paste_bytes(
+                text,
+                session.tool.normalizes_paste_tabs(),
+            ));
+        }
         Some(terminal_paste_bytes(
             text,
             modes.bracketed_paste,

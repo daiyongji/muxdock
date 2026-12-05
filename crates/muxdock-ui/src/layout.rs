@@ -204,6 +204,15 @@ impl LayoutScale {
     pub fn terminal_padding_h(self, platform_padding: f32) -> f32 {
         platform_padding * self.ui_scale
     }
+    /// Right padding of the terminal: at least the scrollbar lane, so the
+    /// scrollbar sits beside the grid instead of over its last column. The
+    /// native terminal surface covers exactly the grid bounds, so text under
+    /// an overlay lane would be clipped there (ADR-0269).
+    #[must_use]
+    pub fn terminal_padding_trailing(self, platform_padding: f32) -> f32 {
+        self.terminal_padding_h(platform_padding)
+            .max(crate::Scrollbar::lane_width(1.0))
+    }
     #[must_use]
     pub fn terminal_padding_v(self, platform_padding: f32) -> f32 {
         platform_padding * self.ui_scale
@@ -584,5 +593,16 @@ mod tests {
         let doubled = LayoutScale::new(2.0);
         assert!((doubled.terminal_padding_h(16.0) - 32.0).abs() < f32::EPSILON);
         assert!((doubled.terminal_padding_v(8.0) - 16.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn trailing_terminal_padding_always_holds_the_scrollbar_lane() {
+        let identity = LayoutScale::identity();
+        let lane = crate::Scrollbar::lane_width(1.0);
+        // Windows has no terminal padding: the lane becomes the right padding.
+        assert!((identity.terminal_padding_trailing(0.0) - lane).abs() < f32::EPSILON);
+        // macOS padding is wider than the lane and stays as it was.
+        assert!((identity.terminal_padding_trailing(16.0) - 16.0).abs() < f32::EPSILON);
+        assert!((LayoutScale::new(2.0).terminal_padding_trailing(8.0) - 16.0).abs() < f32::EPSILON);
     }
 }

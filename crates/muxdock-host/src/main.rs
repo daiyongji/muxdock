@@ -13,9 +13,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// musl's allocator keeps freed memory; the Host allocates through mimalloc on
+// Linux so a long-running process returns it (ADR-0272).
+#[global_allocator]
+static ALLOCATOR: muxdock_platform::host_allocator::HostAllocator =
+    muxdock_platform::host_allocator::HostAllocator;
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    muxdock_host::install_tls_crypto_provider();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(

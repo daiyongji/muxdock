@@ -335,141 +335,6 @@ fn translate_dynamic_zh(source: String) -> String {
 #[allow(clippy::too_many_lines)]
 fn zh_cn(source: &str) -> Option<&'static str> {
     Some(match source {
-        // Manager sidebar snapshots.
-        "Orchestrators" => "Orchestrator 工作台",
-        "Choose existing registry…" => "选择已有管理数据目录…",
-        "Existing Orchestrators" => "已有 Orchestrator",
-        "Open Orchestrator directory" => "打开 Orchestrator 目录",
-        "Open Orchestrator directory…" => "打开 Orchestrator 目录…",
-        "Open an existing Orchestrator directory." => "打开一个已有的 Orchestrator 目录。",
-        "No Orchestrators yet. Create an Orchestrator to begin." => {
-            "还没有 Orchestrator，先创建一个。"
-        }
-        "No Orchestrator was found in that folder. Use Create Orchestrator for a new one." => {
-            "此目录中没有 Orchestrator，新目录请使用创建入口。"
-        }
-        "The Orchestrator directory overlaps application storage. Choose a different Orchestrator folder." => {
-            "Orchestrator 目录与应用内部存储重叠，请选择其他目录。"
-        }
-
-        "Select an Orchestrator to verify its saved records." => {
-            "选择 Orchestrator 后校验其保存记录。"
-        }
-        "Overview" => "概览",
-        "Goals" => "目标",
-        "Tasks" => "任务",
-        "Pending inbox" => "待处理消息",
-        "All messages" => "全部消息",
-        "Queued outbox" => "待接收发件箱",
-        "Received outbox" => "已接收待处理",
-        "Next page" => "下一页",
-        "Summary" => "摘要",
-        "Objective" => "目标说明",
-        "Scope" => "范围",
-        "Acceptance" => "验收条件",
-        "Stored input" => "已保存输入",
-        "Stored report" => "已保存报告",
-        "Dependencies" => "依赖条件",
-        "Message body" => "消息正文",
-        "Stored state" => "已保存状态",
-        "Saved snapshot" => "已保存快照",
-        "Configuration revision" => "配置修订",
-        "Ledger revision" => "账本修订",
-        "Loading saved Orchestrator state…" => "正在读取 Orchestrator 已保存状态…",
-        "Choose a registry containing existing Orchestrators." => {
-            "选择保存了已有 Orchestrator 的管理数据目录。"
-        }
-        "No Orchestrators are registered here." => "此目录中没有已登记的 Orchestrator。",
-        "Select an Orchestrator to view its saved state." => "选择 Orchestrator 查看已保存状态。",
-        "No records in this view." => "此视图中没有记录。",
-        "Orchestrator records could not be read." => "无法读取 Orchestrator 记录。",
-        "This Orchestrator view exceeds the size limit." => "此 Orchestrator 视图超过大小上限。",
-        "Saved state changed. Refresh to start a new page." => {
-            "已保存状态发生变化，请刷新后重新分页。"
-        }
-        "Orchestrator records are damaged or unsupported." => {
-            "Orchestrator 记录已损坏或版本不受支持。"
-        }
-        "Acceptance recorded" => "验收已记录",
-        "Current task phase" => "当前任务阶段",
-        "Current task acceptance" => "当前任务的验收记录",
-        "Awaiting processing" => "等待处理确认",
-        "Cancellation requested" => "已请求取消",
-        "Current revision" => "当前修订",
-        "Delivery recorded" => "已记录投递状态",
-        "Directory reservation recorded" => "目录预留已记录",
-        "Input phase recorded" => "已记录输入阶段",
-        "Intent retired" => "未启动计划已退役",
-        "Launch attempted" => "已尝试启动",
-        "Launch budget" => "启动次数预算",
-        "Linked projects" => "关联项目",
-        "Orchestrator native session" => "Orchestrator 原生会话",
-        "Native session ID" => "原生会话 ID",
-        "Owned child PID" => "所持子进程 PID",
-        "Binding observed" => "已记录绑定观察",
-        "Child exit observed" => "已记录子进程退出",
-        "Directory reserved" => "目录仍被预留",
-        "Message kind" => "消息类型",
-        "Messages" => "消息",
-        "No" => "否",
-        "Origin" => "创建来源",
-        "Previous revision" => "上一修订",
-        "Processing recorded" => "已记录处理状态",
-        "Prompt observation recorded" => "提交观察已记录",
-        "Receipt acknowledged" => "接收已确认",
-        "Recorded launch attempts" => "已记录启动次数",
-        "Report recorded" => "报告已记录",
-        "Runs" => "执行记录",
-        "Selected revision" => "所选修订",
-        "Started receipt recorded" => "开工回执已记录",
-        "Stop evidence recorded" => "停止证据已记录",
-        "Stop observation recorded" => "停止观察已记录",
-        "Stored Runs" => "已保存执行记录",
-        "Stored phase" => "已保存阶段",
-        "Unreceived outbox" => "等待接收确认的发件",
-        "Yes" => "是",
-        "Create Orchestrator" => "创建 Orchestrator",
-        "Add linked projects" => "添加项目关联",
-        "Orchestrator name" => "Orchestrator 名称",
-        "Orchestrator data directory" => "Orchestrator 数据目录",
-        "This Orchestrator data directory is absent. Saving an Orchestrator will create it." => {
-            "该 Orchestrator 数据目录当前不存在，保存 Orchestrator 时将创建。"
-        }
-        "Orchestrator directory" => "Orchestrator 管理目录",
-        "Orchestrator setup saved" => "Orchestrator 配置已保存",
-        "Project links confirmed" => "已核实当前项目关联",
-        "Local management directory" => "本地管理目录",
-        "Preferred Agent" => "首选 Agent",
-        "Reload catalog" => "重新加载项目",
-        "Existing projects" => "已有项目",
-        "Already linked" => "已关联",
-        "Add selected projects" => "关联所选项目",
-        "Retry same request" => "重试原请求",
-        "Existing project links are preserved." => "已有项目关联保持不变。",
-        "Save existing projects in Projects before linking them." => {
-            "请先在“项目”中保存已有项目，再进行关联。"
-        }
-        "Check the Orchestrator name, directory and selected projects." => {
-            "请检查 Orchestrator 名称、目录和所选项目。"
-        }
-        "Saved Orchestrator setup changed. Reload before making another change." => {
-            "Orchestrator 配置已变化，请重新加载后再修改。"
-        }
-        "Orchestrator setup storage is unavailable." => "Orchestrator 配置存储当前不可用。",
-        "Another writer is saving Orchestrator data. Retry the same request." => {
-            "其他操作正在保存 Orchestrator 数据，请重试原请求。"
-        }
-        "Orchestrator setup exceeds the size limit." => "Orchestrator 配置超过大小上限。",
-        "The selected Orchestrator data location changed." => "所选 Orchestrator 数据位置已变化。",
-        "Save projects in Projects, then reload this list to link them." => {
-            "请先在“项目”中保存项目，然后重新加载此列表进行关联。"
-        }
-        "This project catalog contains no projects." => "此项目配置中没有项目。",
-        "Loading Orchestrator setup…" => "正在读取 Orchestrator 配置…",
-        "Saving Orchestrator setup…" => "正在保存 Orchestrator 配置…",
-        "The save result is unknown. Retry uses the same request." => {
-            "保存结果尚未确认，重试会使用原请求。"
-        }
         // Global navigation and common actions.
         "Projects" => "项目",
         "Agents" => "智能体",
@@ -540,7 +405,7 @@ fn zh_cn(source: &str) -> Option<&'static str> {
         "Last sent:" => "上次发送：",
         "Stopped at:" => "停止时间：",
         "Paused plans" => "已暂停计划",
-        "Paused" => "已暂停",
+        "Paused" | "paused" => "已暂停",
         "Skipped" => "已跳过",
         "Stopped" | "stopped" => "已停止",
         "Pause" => "暂停",
@@ -804,7 +669,7 @@ fn zh_cn(source: &str) -> Option<&'static str> {
         "Running" | "running" => "运行中",
         "done" | "Completed" => "已完成",
         "Idle" => "空闲",
-        "Waiting" => "等待中",
+        "Waiting" | "waiting" => "等待中",
         "Waiting for Shell" => "等待 Shell",
         "Error" => "错误",
         "Canceled" => "已取消",
@@ -931,28 +796,26 @@ fn zh_cn(source: &str) -> Option<&'static str> {
         }
         "Choose a new time; the old one has passed" => "原来的时间已经过了，请重新选择执行时间",
         "Connect to session…" => "连接到会话…",
-        "Remove from Session Catalog" => "从会话目录中移除",
-        "Publish to Session Catalog" => "发布到会话目录",
-        "Edit role and purpose" => "编辑角色和用途",
         "Session unavailable" => "会话不可用",
-        "Connect session" => "连接会话",
-        "From:" => "来自：",
-        "No other published sessions" => "没有其他已发布的会话",
-        "Session Catalog metadata" => "会话目录信息",
-        "This information is shown to connected Agents as untrusted context." => {
-            "这些信息会作为不受信任的上下文提供给已连接的智能体。"
+
+        // Session Connect (ADR-0267): dialog, card line, row reasons, notices.
+        "Connect “{name}” to other sessions" => "连接「{name}」到其他会话",
+        "Re-send introduction" => "重新发送说明",
+        "No other Agent sessions" => "没有其他 Agent 会话",
+        "OK" => "确定",
+        "{n} waiting" => "{n} 条等待中",
+        "{peer} (paused)" => "{peer}（已暂停）",
+        "Only Claude Code and Codex sessions can be connected" => {
+            "只能连接 Claude Code 和 Codex 会话"
         }
-        "Role: frontend / backend / reviewer" => "角色：前端 / 后端 / 审查",
-        "Purpose: what this session is doing" => "用途：这个会话在做什么",
-        "Session removed from Session Catalog" => "已从会话目录中移除这个会话",
-        "Session published to Session Catalog" => "已把这个会话发布到会话目录",
-        "Publish this session to Session Catalog first" => "请先把这个会话发布到会话目录",
-        "Session Catalog metadata saved" => "会话目录信息已保存",
-        "Session identity is no longer available" => "这个会话已不可用",
-        "Role contains a character that is not allowed" => "角色里含有不允许的字符",
-        "Purpose contains a character that is not allowed" => "用途里含有不允许的字符",
-        "Role is too long" => "角色太长",
-        "Purpose is too long" => "用途太长",
+        "MuxDock has not found this session's transcript yet" => "MuxDock 还没找到这个会话的记录",
+        "WSL sessions can't be connected yet" => "暂不支持连接 WSL 会话",
+        "This session can't take input" => "这个会话现在不能接收输入",
+        "Connection limit reached" => "已达到连接数上限",
+        "This session can't send: MuxDock has not found its transcript yet" => {
+            "这个会话还不能发消息：MuxDock 还没找到它的记录"
+        }
+        "Introduction queued" => "已排队发送说明",
         "transfer requires a Codex session" => "迁移需要 Codex 会话",
         "no focused session to open from" => "没有可用于打开内容的聚焦会话",
         "can't open session: missing launch context" => "无法打开会话：缺少启动上下文",
@@ -1430,20 +1293,39 @@ mod tests {
     /// were still in English in the Chinese interface.
     #[test]
     fn session_card_menu_and_its_dialogs_are_translated() {
+        for source in ["Connect to session…", "Session unavailable"] {
+            assert_ne!(
+                translate(UiLanguage::SimplifiedChinese, source),
+                source,
+                "untranslated: {source}"
+            );
+        }
+    }
+
+    /// ADR-0267: every Session Connect string (dialog, card line, disabled-row
+    /// reasons, notices) has Simplified Chinese copy.
+    #[test]
+    fn session_connect_copy_is_translated() {
         for source in [
             "Connect to session…",
-            "Publish to Session Catalog",
-            "Remove from Session Catalog",
-            "Edit role and purpose",
-            "Connect session",
-            "No other published sessions",
-            "Session Catalog metadata",
-            "This information is shown to connected Agents as untrusted context.",
-            "Role: frontend / backend / reviewer",
-            "Purpose: what this session is doing",
-            "Session published to Session Catalog",
-            "Session removed from Session Catalog",
-            "Session Catalog metadata saved",
+            "Connect “{name}” to other sessions",
+            "Re-send introduction",
+            "No other Agent sessions",
+            "OK",
+            "Cancel",
+            "waiting",
+            "{n} waiting",
+            "paused",
+            "{peer} (paused)",
+            "Only Claude Code and Codex sessions can be connected",
+            "MuxDock has not found this session's transcript yet",
+            "WSL sessions can't be connected yet",
+            "This session can't take input",
+            "Connection limit reached",
+            "This session can't send: MuxDock has not found its transcript yet",
+            "Connected",
+            "Disconnected",
+            "Introduction queued",
         ] {
             assert_ne!(
                 translate(UiLanguage::SimplifiedChinese, source),
@@ -1451,6 +1333,14 @@ mod tests {
                 "untranslated: {source}"
             );
         }
+        assert_eq!(
+            translate(UiLanguage::SimplifiedChinese, "Connected"),
+            "已连接"
+        );
+        assert_eq!(
+            translate(UiLanguage::SimplifiedChinese, "Disconnected"),
+            "已断开"
+        );
     }
 
     /// 2026-12-01: a Live Share upload card read "Upload failed: attachment
@@ -1616,10 +1506,6 @@ mod tests {
     #[test]
     fn primary_dialog_and_navigation_keys_have_chinese_copy() {
         for key in [
-            "Orchestrators",
-            "Create Orchestrator",
-            "Orchestrator directory",
-            "Open Orchestrator directory",
             "Agent Dock",
             "Projects",
             "Settings",

@@ -77,6 +77,31 @@ pub fn kill_pid(pid: u32) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
 
+/// Force-terminate a process and every process it started (UI test
+/// instances: MuxDock and its terminals). Best-effort, like [`kill_pid`].
+pub fn kill_process_tree(pid: u32) {
+    kill_process_tree_platform(pid);
+}
+
+#[cfg(windows)]
+fn kill_process_tree_platform(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_background_command(&mut cmd);
+    let _ = cmd.status();
+}
+
+#[cfg(not(windows))]
+fn kill_process_tree_platform(pid: u32) {
+    let _ = Command::new("pkill")
+        .args(["-9", "-P", &pid.to_string()])
+        .status();
+    kill_pid(pid);
+}
+
 /// Disarms the kill watchdog on drop. Bind it to a named variable that lives
 /// across the blocking call (`let _kill = arm_kill(..)`); `let _ = arm_kill(..)`
 /// disarms immediately and is useless.

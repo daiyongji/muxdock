@@ -28,9 +28,6 @@ pub mod list;
 pub mod live_share_join_dialog;
 pub mod live_share_start_dialog;
 pub mod location_picker;
-pub mod manager_panel;
-mod manager_setup_focus;
-pub mod manager_setup_panel;
 pub mod modal;
 mod narrow_clip;
 mod native_terminal_frame;
@@ -47,6 +44,7 @@ pub mod relay_wrap;
 pub mod scheduled_input;
 pub mod scrollbar;
 pub mod selection_text;
+pub mod session_connect_dialog;
 pub mod session_history_dialog;
 pub mod session_view;
 pub mod settings_controls;
@@ -121,6 +119,9 @@ pub use scrollbar::Scrollbar;
 pub use selection_text::{
     SelectionEditPlan, build_logical_lines, cursor_adjacent_selection_edit_plan,
     render_selection_to_string,
+};
+pub use session_connect_dialog::{
+    SessionConnectDialogModel, SessionConnectRow, session_connect_dialog,
 };
 pub use session_history_dialog::session_history_dialog;
 pub use session_view::{SESSIONS_VISIBLE_LIMIT, SessionViewState, ToolGroupState, session_view};

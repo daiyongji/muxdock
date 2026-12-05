@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use muxdock_project_proto::api::Response;
+use muxdock_project_proto::{
+    api::Response,
+    crypto::{HybridHostSecret, offers_hybrid},
+};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
@@ -144,6 +147,9 @@ async fn server_handshake(listener: TcpListener, key: KeyPair) -> (ServerSocket,
     };
     assert_eq!(version, PROJECT_PROTOCOL_VERSION);
     assert_eq!(requested_host, host_id(&key.public_key_hex()).unwrap());
+    // The client always asks for the upgrade; this mock is a pre-upgrade Host
+    // (untagged nonce), so the channel stays classical.
+    assert!(offers_hybrid(&peer_nonce));
     let context = ChannelContext {
         connection_id: random_secret().unwrap(),
         peer_nonce,
@@ -164,6 +170,52 @@ async fn server_handshake(listener: TcpListener, key: KeyPair) -> (ServerSocket,
     )
     .await;
     let channel = SecureChannel::new_host(&key, &device_public_key, &context).unwrap();
+    (socket, channel)
+}
+
+/// A current Host: tagged nonce, then the hybrid offer right behind its hello.
+async fn server_hybrid_handshake(
+    listener: TcpListener,
+    key: KeyPair,
+) -> (ServerSocket, SecureChannel) {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut socket = accept_async(tcp).await.unwrap();
+    let ClientToRelay::Join {
+        device_public_key,
+        peer_nonce,
+        ..
+    } = server_receive(&mut socket).await
+    else {
+        unreachable!()
+    };
+    let context = ChannelContext {
+        connection_id: random_secret().unwrap(),
+        peer_nonce,
+        host_nonce: hybrid_nonce().unwrap(),
+    };
+    assert!(context.hybrid());
+    server_send(
+        &mut socket,
+        &RelayToClient::PeerReady {
+            connection_id: context.connection_id.clone(),
+        },
+    )
+    .await;
+    server_send(
+        &mut socket,
+        &RelayToClient::HostHello {
+            host_nonce: context.host_nonce.clone(),
+        },
+    )
+    .await;
+    let mut channel = SecureChannel::new_host(&key, &device_public_key, &context).unwrap();
+    let secret = HybridHostSecret::generate().unwrap();
+    let offer = channel.seal_hybrid_offer(&secret).unwrap();
+    server_send(&mut socket, &RelayToClient::FromHost { frame: offer }).await;
+    let ClientToRelay::ToHost { frame } = server_receive(&mut socket).await else {
+        unreachable!()
+    };
+    channel.finish_hybrid(&secret, &frame).unwrap();
     (socket, channel)
 }
 
@@ -640,4 +692,32 @@ async fn refused_or_short_upload_fails_and_is_aborted_on_the_host() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_host_upgrades_the_channel_before_the_first_request() {
+    let (listener, endpoint, host, public, device) = setup().await;
+    let server = tokio::spawn(async move {
+        let (mut socket, mut channel) = server_hybrid_handshake(listener, host).await;
+        assert!(channel.is_hybrid());
+        let request = server_request(&mut socket, &mut channel).await;
+        assert!(matches!(request.command, Command::ListProjects));
+        server_reply(
+            &mut socket,
+            &mut channel,
+            request.id,
+            ApiResult::Projects {
+                projects: Vec::new(),
+            },
+        )
+        .await;
+    });
+    let client = connect_endpoint(&endpoint, &public, &device, ClientOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.handle.request(Command::ListProjects).await.unwrap(),
+        ApiResult::Projects { .. }
+    ));
+    server.await.unwrap();
 }

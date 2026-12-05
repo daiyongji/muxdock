@@ -11,9 +11,11 @@ use muxdock_project_proto::{
     snapshot::SnapshotPayload,
 };
 use muxdock_session_runner::protocol::{
-    IPC_VERSION, NativeTool, RunState, RunnerCommand, RunnerConfig, RunnerDescriptor, RunnerReply,
-    RunnerRequest, RunnerStatus, TerminalEvent,
+    COMPRESSED_SNAPSHOT_FILE, CompressedSnapshot, IPC_VERSION, LEGACY_SNAPSHOT_FILE, NativeTool,
+    RunState, RunnerCommand, RunnerConfig, RunnerDescriptor, RunnerReply, RunnerRequest,
+    RunnerStatus, TerminalEvent,
 };
+use muxdock_share_proto::snapshot::TerminalBootstrapV1;
 use std::{
     collections::HashMap,
     io,
@@ -367,29 +369,7 @@ impl HostService {
         run: &str,
     ) -> Result<(), ApiError> {
         let record = self.session_access(connection, session, run, false)?;
-        let snapshot = match self.runner(session, RunnerCommand::Snapshot).await {
-            Ok(RunnerReply::Snapshot { snapshot }) => *snapshot,
-            _ if matches!(
-                record.dto.status,
-                SessionStatus::Exited | SessionStatus::Archived
-            ) =>
-            {
-                let bytes = read_bounded(
-                    &self.run_directory(run).join("snapshot.json"),
-                    64 * 1024 * 1024,
-                )
-                .map_err(|_| unavailable())?;
-                serde_json::from_slice(&bytes).map_err(|_| unavailable())?
-            }
-            _ => return Err(unavailable()),
-        };
-        let after = snapshot.base_terminal_seq.get();
-        let snapshot = SnapshotPayload::encode(&snapshot).map_err(|_| {
-            error(
-                ErrorCode::Unavailable,
-                "Terminal snapshot exceeds its supported limit",
-            )
-        })?;
+        let (after, snapshot) = self.bootstrap(session, run, &record).await?;
         self.peers
             .get_mut(connection)
             .ok_or_else(unavailable)?
@@ -420,6 +400,49 @@ impl HostService {
             self.assign_control(session, Some(connection)).await?;
         }
         Ok(())
+    }
+
+    /// The run's terminal bootstrap and the sequence it was cut at.
+    ///
+    /// Current runners compress it themselves (ADR-0273); a runner or an
+    /// exited run from before that still yields the full JSON state, which is
+    /// compressed here.
+    pub(crate) async fn bootstrap(
+        &mut self,
+        session: &str,
+        run: &str,
+        record: &SessionRecord,
+    ) -> Result<(u64, SnapshotPayload), ApiError> {
+        if let Ok(RunnerReply::CompressedSnapshot { snapshot }) = self
+            .runner(session, RunnerCommand::CompressedSnapshot)
+            .await
+        {
+            return checked_bootstrap(snapshot);
+        }
+        if let Ok(RunnerReply::Snapshot { snapshot }) =
+            self.runner(session, RunnerCommand::Snapshot).await
+        {
+            return compressed_bootstrap(&snapshot);
+        }
+        if !matches!(
+            record.dto.status,
+            SessionStatus::Exited | SessionStatus::Archived
+        ) {
+            return Err(unavailable());
+        }
+        let directory = self.run_directory(run);
+        if let Ok(bytes) = read_bounded(
+            &directory.join(COMPRESSED_SNAPSHOT_FILE),
+            COMPRESSED_SNAPSHOT_FILE_MAX_BYTES,
+        ) {
+            let snapshot = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+            return checked_bootstrap(snapshot);
+        }
+        let bytes = read_bounded(&directory.join(LEGACY_SNAPSHOT_FILE), 64 * 1024 * 1024)
+            .map_err(|_| unavailable())?;
+        let snapshot: TerminalBootstrapV1 =
+            serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        compressed_bootstrap(&snapshot)
     }
 
     pub(crate) fn session_access(
@@ -752,6 +775,31 @@ impl HostService {
             }
         }
     }
+}
+
+/// Base64 of the 8 MiB compressed snapshot limit plus its JSON envelope.
+const COMPRESSED_SNAPSHOT_FILE_MAX_BYTES: u64 = 12 * 1024 * 1024;
+
+fn snapshot_too_large() -> ApiError {
+    error(
+        ErrorCode::Unavailable,
+        "Terminal snapshot exceeds its supported limit",
+    )
+}
+
+fn checked_bootstrap(snapshot: CompressedSnapshot) -> Result<(u64, SnapshotPayload), ApiError> {
+    snapshot
+        .payload
+        .descriptor()
+        .map_err(|_| snapshot_too_large())?;
+    Ok((snapshot.base_terminal_seq, snapshot.payload))
+}
+
+fn compressed_bootstrap(
+    snapshot: &TerminalBootstrapV1,
+) -> Result<(u64, SnapshotPayload), ApiError> {
+    let payload = SnapshotPayload::encode(snapshot).map_err(|_| snapshot_too_large())?;
+    Ok((snapshot.base_terminal_seq.get(), payload))
 }
 
 async fn ipc(endpoint: &str, request: RunnerRequest) -> Result<RunnerReply, ApiError> {

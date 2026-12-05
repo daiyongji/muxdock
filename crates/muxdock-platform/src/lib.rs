@@ -44,40 +44,10 @@ pub mod fs_browse;
 pub mod git;
 pub mod git_watch;
 pub mod hidden_common_prompts;
+pub mod host_allocator;
 pub mod host_service;
 pub mod launch;
 pub mod launch_config;
-pub mod manager_activity;
-mod manager_claude_hooks;
-mod manager_context_sources;
-pub mod manager_decisions;
-#[cfg(test)]
-mod manager_dependency_store_tests;
-pub(crate) mod manager_directory_coordinator;
-pub mod manager_dispatcher;
-pub mod manager_execution;
-pub(crate) mod manager_home;
-pub mod manager_intents;
-pub mod manager_local_directory;
-pub mod manager_native_command;
-pub mod manager_native_manager;
-pub mod manager_native_session;
-pub mod manager_native_terminal;
-pub(crate) mod manager_native_transport;
-#[cfg(test)]
-mod manager_owned_test_fixture;
-pub mod manager_planning;
-pub mod manager_project_context;
-pub mod manager_read;
-mod manager_receipt_directory;
-pub mod manager_receipts;
-pub mod manager_requests;
-pub mod manager_session_host;
-pub(crate) mod manager_session_mcp;
-pub mod manager_setup;
-pub mod manager_store;
-pub(crate) mod manager_worker_protocol;
-pub mod manager_workspace_store;
 #[cfg(feature = "desktop")]
 pub mod mouse;
 pub mod mru_store;
@@ -97,7 +67,6 @@ pub mod remote;
 pub mod remote_shell;
 pub mod scheduled_input;
 pub mod secrets;
-pub mod session_catalog_store;
 pub mod session_store;
 pub mod settings;
 #[cfg(feature = "desktop")]
@@ -110,6 +79,8 @@ pub mod test_hint_store;
 #[cfg(feature = "desktop")]
 pub mod text_edit;
 pub mod ui_hints;
+#[cfg(feature = "desktop")]
+pub mod ui_input;
 #[cfg(feature = "desktop")]
 pub mod update;
 #[cfg(feature = "desktop")]
@@ -153,7 +124,6 @@ pub use recent_store::{FileRecentStore, RECENT_CAP, RecentLaunch};
 pub use relaunch::RelaunchInfo;
 pub use scheduled_input::{FileScheduledInputStore, SCHEDULED_INPUT_CAP};
 pub use secrets::{InMemorySecretStore, KeyringSecretStore, SecretError, SecretStore};
-pub use session_catalog_store::FileSessionCatalogStore;
 pub use session_store::FileSessionStore;
 pub use settings::FileSettings;
 #[cfg(feature = "desktop")]

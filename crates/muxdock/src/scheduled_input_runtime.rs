@@ -1,7 +1,9 @@
 //! Checked one-shot and recurring delivery against the exact owned transport.
 
 use std::io;
+use std::time::Duration;
 
+use iced::Task;
 use muxdock_core::MutexExt;
 use muxdock_core::agent_dock::AgentStatus;
 use muxdock_core::scheduled_input::{
@@ -9,7 +11,44 @@ use muxdock_core::scheduled_input::{
 };
 use muxdock_ui::scheduled_input::ScheduledResumeTarget;
 
-use crate::{MuxDockApp, config};
+use crate::{Message, MuxDockApp, config};
+
+/// How long after typing an Agent's text MuxDock presses Enter, as a separate
+/// write. Claude Code treats an Enter that arrives with a multi-line paste as
+/// part of the paste (Session Connect live test, 2026-12-03: the introduction
+/// stayed in the input box). The wait grows a little with the text, up to
+/// [`SUBMIT_DELAY_MAX`].
+pub const SUBMIT_DELAY_BASE: Duration = Duration::from_millis(400);
+pub const SUBMIT_DELAY_MAX: Duration = Duration::from_secs(3);
+
+/// The wait between typing `text` and pressing Enter.
+#[must_use]
+pub fn submit_delay(text: &str) -> Duration {
+    let extra = u64::try_from(text.chars().count() / 50).unwrap_or(u64::MAX);
+    (SUBMIT_DELAY_BASE + Duration::from_millis(extra)).min(SUBMIT_DELAY_MAX)
+}
+
+/// The Enter for text MuxDock typed into an Agent, pressed after `delay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelayedEnter {
+    pub idx: usize,
+    /// When the text was written; a person typing after it cancels the Enter.
+    pub written_ms: u64,
+    pub delay: Duration,
+}
+
+impl DelayedEnter {
+    pub fn task(self) -> Task<Message> {
+        let Self {
+            idx,
+            written_ms,
+            delay,
+        } = self;
+        Task::perform(async move { tokio::time::sleep(delay).await }, move |()| {
+            Message::AgentEnter { idx, written_ms }
+        })
+    }
+}
 
 impl MuxDockApp {
     pub(crate) fn scheduled_readiness_targets(&self) -> std::collections::BTreeSet<usize> {
@@ -155,14 +194,17 @@ impl MuxDockApp {
             );
             return;
         }
-        if let Err(error) = self.write_scheduled_text(session_idx, &text, submit) {
-            eprintln!("[muxdock] scheduled-input write failed: {error}");
-            self.scheduled_delivery_failed(
-                index,
-                history,
-                "Delivery failed or was incomplete. Review the Agent before resuming.",
-            );
-            return;
+        match self.type_agent_text(session_idx, &text, submit) {
+            Ok(enter) => self.delayed_agent_enters.extend(enter),
+            Err(error) => {
+                eprintln!("[muxdock] scheduled-input write failed: {error}");
+                self.scheduled_delivery_failed(
+                    index,
+                    history,
+                    "Delivery failed or was incomplete. Review the Agent before resuming.",
+                );
+                return;
+            }
         }
         if self.scheduled_inputs[index].repeat.is_some() {
             self.finish_scheduled_repeat(index, history, now_ms, true, None);
@@ -228,26 +270,71 @@ impl MuxDockApp {
         }
     }
 
-    fn write_scheduled_text(&mut self, index: usize, text: &str, submit: bool) -> io::Result<()> {
-        let mut bytes = self.encoded_text_for_session(index, text).ok_or_else(|| {
+    /// Type `text` into session `index`; with `submit`, return the Enter to
+    /// press a moment later as its own write. Shared by scheduled input and
+    /// Session Connect (ADR-0267, spec 6.3).
+    pub(crate) fn type_agent_text(
+        &mut self,
+        index: usize,
+        text: &str,
+        submit: bool,
+    ) -> io::Result<Option<DelayedEnter>> {
+        self.write_agent_text(index, text)?;
+        Ok(submit.then(|| DelayedEnter {
+            idx: index,
+            written_ms: u64::try_from(config::epoch_ms()).unwrap_or(0),
+            delay: submit_delay(text),
+        }))
+    }
+
+    /// Type `text` into session `index` as one paste (`encoded_text_for_session`).
+    ///
+    /// The text is automatic: it clears "needs input" like user input but does
+    /// not record human input, so it never delays Session Connect delivery.
+    pub(crate) fn write_agent_text(&mut self, index: usize, text: &str) -> io::Result<()> {
+        let bytes = self.encoded_text_for_session(index, text).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Session is no longer available")
         })?;
-        if submit {
-            let session = self
-                .sessions
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "Session is no longer available")
-                })?;
-            let win32 = session.screen.lock_or_recover().modes().win32_input_mode;
-            // The Unicode encoder maps newline to real VK_RETURN events;
-            // a carriage-return character alone has virtual key zero.
-            bytes.extend(crate::terminal_handler::terminal_text_bytes(
-                if win32 { "\n" } else { "\r" },
-                win32,
-            ));
+        self.write_agent_bytes(index, &bytes)
+    }
+
+    /// Press the Enter for text typed at `written_ms`, unless a person typed
+    /// into the session since then: the Enter would send their text too, so
+    /// the text stays in the input box for them (Session Connect spec 6.3,
+    /// 6.4).
+    pub(crate) fn press_agent_enter(&mut self, idx: usize, written_ms: u64) {
+        let Some(session) = self.sessions.get(idx).and_then(Option::as_ref) else {
+            return;
+        };
+        if session.activity.last_human_input_ms() > written_ms {
+            return;
         }
+        // A failed Enter shows up as a turn that never starts: Session
+        // Connect moves on after `BUSY_WAIT`; a scheduled item was already
+        // recorded as sent with its text.
+        if let Ok(bytes) = self.agent_enter_bytes(idx) {
+            let _ = self.write_agent_bytes(idx, &bytes);
+        }
+    }
+
+    pub(crate) fn agent_enter_bytes(&self, index: usize) -> io::Result<Vec<u8>> {
+        let session = self
+            .sessions
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Session is no longer available")
+            })?;
+        let win32 = session.screen.lock_or_recover().modes().win32_input_mode;
+        // The Unicode encoder maps newline to real VK_RETURN events;
+        // a carriage-return character alone has virtual key zero.
+        Ok(crate::terminal_handler::terminal_text_bytes(
+            if win32 { "\n" } else { "\r" },
+            win32,
+        ))
+    }
+
+    fn write_agent_bytes(&mut self, index: usize, bytes: &[u8]) -> io::Result<()> {
         if let Some(handle) = self.terminal_states.get(&index) {
             handle.lock_or_recover().clear_selection_for_user_input();
         }
@@ -264,12 +351,12 @@ impl MuxDockApp {
                 .writer
                 .lock()
                 .map_err(|_| io::Error::other("Terminal writer is unavailable"))?;
-            writer.write_all(&bytes)?;
+            writer.write_all(bytes)?;
             writer.flush()?;
             drop(writer);
             session.activity.note_user_input();
         }
-        self.observe_codex_pty_input(index, &bytes);
+        self.observe_codex_pty_input(index, bytes);
         Ok(())
     }
 

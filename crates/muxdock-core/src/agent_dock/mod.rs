@@ -568,6 +568,22 @@ pub struct AgentDockEntry {
     pub effort: Option<String>,
     /// Live-session sharing state surfaced directly on the Dock card.
     pub live_share: Option<LiveShareStatus>,
+    /// Session Connect state for the card's connection line (ADR-0267).
+    /// `None` when the session has no connections.
+    pub connections: Option<ConnectionLine>,
+}
+
+/// What an Agent Dock card shows about its Session Connect connections
+/// (ADR-0267): the peers' names, how many items wait to be typed into this
+/// session, and which connections are paused by the loop guard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionLine {
+    /// Names of the connected peers, in connection order.
+    pub peers: Vec<String>,
+    /// Items (introductions, messages, notes) queued for this session.
+    pub waiting: usize,
+    /// Peers whose connection with this session is paused.
+    pub paused: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

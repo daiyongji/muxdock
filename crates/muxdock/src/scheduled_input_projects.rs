@@ -746,7 +746,7 @@ mod tests {
                 attempt: 1,
                 reason: "network changed".into(),
             });
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert!(fixture.output.lock().unwrap().is_empty());
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
@@ -756,7 +756,7 @@ mod tests {
         fixture
             .join
             .set_phase_for_test(crate::live_share::JoinSharePhase::Active);
-        fixture.app.maintain_scheduled_inputs_at(3_000);
+        tick_and_press(&mut fixture.app, 3_000);
         assert_eq!(&*fixture.output.lock().unwrap(), b"hello\r");
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
@@ -774,10 +774,11 @@ mod tests {
                 attempt: 4,
                 reason: "asleep".into(),
             });
-        fixture.app.maintain_scheduled_inputs_at(2_000);
-        fixture
-            .app
-            .maintain_scheduled_inputs_at(2_000 + muxdock_core::scheduled_input::READY_GRACE_MS);
+        tick_and_press(&mut fixture.app, 2_000);
+        tick_and_press(
+            &mut fixture.app,
+            2_000 + muxdock_core::scheduled_input::READY_GRACE_MS,
+        );
         let item = &fixture.app.scheduled_inputs[0];
         assert_eq!(item.state, ScheduledInputState::NeedsAttention);
         assert_eq!(
@@ -790,7 +791,7 @@ mod tests {
         fixture
             .join
             .set_phase_for_test(crate::live_share::JoinSharePhase::Ended("host left".into()));
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert!(fixture.output.lock().unwrap().is_empty());
         let item = &fixture.app.scheduled_inputs[0];
         assert_eq!(item.state, ScheduledInputState::NeedsAttention);
@@ -1369,7 +1370,7 @@ mod tests {
     fn scheduled_repeat_sends_once_per_slot_for_all_agents_and_keeps_history_separate() {
         for agent in [AgentTool::ClaudeCode, AgentTool::Codex, AgentTool::OpenCode] {
             let mut fixture = repeat_fixture(agent);
-            fixture.app.maintain_scheduled_inputs_at(2_000);
+            tick_and_press(&mut fixture.app, 2_000);
             assert_eq!(&*fixture.output.lock().unwrap(), b"hello\r");
             assert_eq!(fixture.app.scheduled_inputs.len(), 2);
             let plan = &fixture.app.scheduled_inputs[0];
@@ -1380,10 +1381,10 @@ mod tests {
             assert_eq!(history.state, ScheduledInputState::Sent);
             assert_eq!(history.repeat_origin.as_deref(), Some("row"));
             assert_eq!(fixture.app.scheduled_input_store.load().len(), 2);
-            fixture.app.maintain_scheduled_inputs_at(2_000);
-            fixture.app.maintain_scheduled_inputs_at(100_000);
+            tick_and_press(&mut fixture.app, 2_000);
+            tick_and_press(&mut fixture.app, 100_000);
             assert_eq!(&*fixture.output.lock().unwrap(), b"hello\r");
-            fixture.app.maintain_scheduled_inputs_at(10_802_000);
+            tick_and_press(&mut fixture.app, 10_802_000);
             assert_eq!(&*fixture.output.lock().unwrap(), b"hello\rhello\r");
             assert_eq!(
                 fixture.app.scheduled_inputs[0]
@@ -1406,7 +1407,7 @@ mod tests {
     fn scheduled_repeat_insert_only_does_not_append_enter() {
         let mut fixture = repeat_fixture(AgentTool::Codex);
         fixture.app.scheduled_inputs[0].submit = false;
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert_eq!(&*fixture.output.lock().unwrap(), b"hello");
     }
 
@@ -1418,14 +1419,15 @@ mod tests {
             .dock_polling
             .live_status
             .insert(0, muxdock_core::agent_dock::AgentStatus::Running);
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
             ScheduledInputState::WaitingForAgent
         );
-        fixture
-            .app
-            .maintain_scheduled_inputs_at(2_000 + muxdock_core::scheduled_input::READY_GRACE_MS);
+        tick_and_press(
+            &mut fixture.app,
+            2_000 + muxdock_core::scheduled_input::READY_GRACE_MS,
+        );
         assert!(fixture.output.lock().unwrap().is_empty());
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
@@ -1448,7 +1450,8 @@ mod tests {
             .unwrap()
             .exited
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        fixture.app.maintain_scheduled_inputs_at(
+        tick_and_press(
+            &mut fixture.app,
             2_000 + muxdock_core::scheduled_input::READY_GRACE_MS + 1,
         );
         assert_eq!(
@@ -1473,7 +1476,7 @@ mod tests {
                     partial_failure,
                     flush_failure: !partial_failure,
                 })));
-            fixture.app.maintain_scheduled_inputs_at(2_000);
+            tick_and_press(&mut fixture.app, 2_000);
             let written = fixture.output.lock().unwrap().clone();
             assert_eq!(
                 fixture.app.scheduled_inputs[0].state,
@@ -1493,7 +1496,7 @@ mod tests {
             );
             let row = fixture.app.scheduled_inputs[1].id.clone();
             drop(fixture.app.update(crate::Message::ScheduledInputRetry(row)));
-            fixture.app.maintain_scheduled_inputs_at(99_999_999);
+            tick_and_press(&mut fixture.app, 99_999_999);
             assert_eq!(*fixture.output.lock().unwrap(), written);
             assert_eq!(
                 fixture.app.scheduled_inputs[1].state,
@@ -1512,20 +1515,20 @@ mod tests {
         fixture.app.scheduled_input_store = muxdock_platform::FileScheduledInputStore::for_path(
             fixture.root.path().join("missing-parent/tasks.json"),
         );
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert!(fixture.output.lock().unwrap().is_empty());
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
             ScheduledInputState::Paused
         );
-        fixture.app.maintain_scheduled_inputs_at(99_999);
+        tick_and_press(&mut fixture.app, 99_999);
         assert!(fixture.output.lock().unwrap().is_empty());
     }
 
     #[test]
     fn scheduled_repeat_resume_requires_current_owned_token_and_freezes_old_history() {
         let mut fixture = repeat_fixture(AgentTool::Codex);
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         let history = fixture.app.scheduled_inputs[1].clone();
         fixture.app.pause_scheduled_repeat("row");
         let project = ssh_project("other-inert-host", "/git/other");
@@ -1596,7 +1599,7 @@ mod tests {
             &mut restored
         ));
         fixture.app.scheduled_inputs = restored;
-        fixture.app.maintain_scheduled_inputs_at(2_000);
+        tick_and_press(&mut fixture.app, 2_000);
         assert!(fixture.output.lock().unwrap().is_empty());
         assert_eq!(
             fixture.app.scheduled_inputs[0].state,
@@ -1684,9 +1687,7 @@ mod tests {
         assert_eq!(plan.repeat.as_ref().unwrap().interval_ms, 3 * 3_600_000);
         assert!(plan.due_at_ms >= before && plan.due_at_ms <= crate::config::epoch_ms());
         assert_eq!(fixture.app.scheduled_input_store.load()[0], *plan);
-        fixture
-            .app
-            .maintain_scheduled_inputs_at(crate::config::epoch_ms());
+        tick_and_press(&mut fixture.app, crate::config::epoch_ms());
         assert_eq!(&*fixture.output.lock().unwrap(), b"continue\r");
         assert_eq!(
             fixture.app.scheduled_inputs[0]
@@ -1748,7 +1749,7 @@ mod tests {
                     screen.csi_dispatch(b'h', &[9001], b"?");
                 }
             }
-            fixture.app.maintain_scheduled_inputs_at(2_000);
+            tick_and_press(&mut fixture.app, 2_000);
             let bytes = fixture.output.lock().unwrap().clone();
             if win32 {
                 assert!(bytes.ends_with(b"\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_"));
@@ -1765,5 +1766,121 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn session_connect_presses_enter_as_its_own_write_unless_a_person_typed() {
+        use muxdock_core::vt::parser::VtSink;
+        const WIN32_ENTER: &[u8] = b"\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_";
+        for win32 in [false, true] {
+            let mut fixture = repeat_fixture(AgentTool::ClaudeCode);
+            {
+                let mut screen = fixture.app.sessions[0]
+                    .as_ref()
+                    .unwrap()
+                    .screen
+                    .lock()
+                    .unwrap();
+                screen.csi_dispatch(b'h', &[2004], b"?");
+                if win32 {
+                    screen.csi_dispatch(b'h', &[9001], b"?");
+                }
+            }
+            fixture
+                .app
+                .write_agent_text(0, "line one\nline two")
+                .unwrap();
+            let typed = fixture.output.lock().unwrap().clone();
+            if win32 {
+                // The fixture is an SSH session: `ssh.exe` owns mode 9001, so
+                // the remote Agent gets a bracketed paste sent as key records.
+                assert_eq!(
+                    typed,
+                    muxdock_core::vt::paste::forwarded_bracketed_paste_bytes(
+                        "line one\nline two",
+                        true
+                    )
+                );
+            } else {
+                assert_eq!(typed, b"\x1b[200~line one\nline two\x1b[201~");
+            }
+
+            fixture.app.press_agent_enter(0, 1);
+            let submitted = fixture.output.lock().unwrap().clone();
+            let enter: &[u8] = if win32 { WIN32_ENTER } else { b"\r" };
+            assert_eq!(&submitted[typed.len()..], enter);
+
+            // A person typed after the item: no Enter, their text stays theirs.
+            fixture.app.sessions[0]
+                .as_ref()
+                .unwrap()
+                .activity
+                .note_human_input();
+            fixture.app.press_agent_enter(0, 1);
+            assert_eq!(fixture.output.lock().unwrap().len(), submitted.len());
+        }
+    }
+
+    /// One scheduler tick, then the Enters it scheduled, pressed at once.
+    fn tick_and_press(app: &mut MuxDockApp, now_ms: i64) {
+        app.maintain_scheduled_inputs_at(now_ms);
+        for enter in std::mem::take(&mut app.delayed_agent_enters) {
+            app.press_agent_enter(enter.idx, enter.written_ms);
+        }
+    }
+
+    #[test]
+    fn scheduled_text_presses_enter_as_its_own_write() {
+        let mut fixture = repeat_fixture(AgentTool::ClaudeCode);
+        fixture.app.maintain_scheduled_inputs_at(2_000);
+        assert_eq!(&*fixture.output.lock().unwrap(), b"hello");
+        let enters = std::mem::take(&mut fixture.app.delayed_agent_enters);
+        assert_eq!(enters.len(), 1);
+        assert_eq!(enters[0].idx, 0);
+        assert_eq!(
+            enters[0].delay,
+            crate::scheduled_input_runtime::submit_delay("hello")
+        );
+        fixture
+            .app
+            .press_agent_enter(enters[0].idx, enters[0].written_ms);
+        assert_eq!(&*fixture.output.lock().unwrap(), b"hello\r");
+    }
+
+    #[test]
+    fn enter_waits_longer_for_longer_texts_up_to_a_cap() {
+        use crate::scheduled_input_runtime::{SUBMIT_DELAY_BASE, SUBMIT_DELAY_MAX, submit_delay};
+        assert_eq!(submit_delay("OK"), SUBMIT_DELAY_BASE);
+        assert_eq!(
+            submit_delay(&"x".repeat(5_000)),
+            SUBMIT_DELAY_BASE + std::time::Duration::from_millis(100)
+        );
+        assert_eq!(submit_delay(&"x".repeat(1_000_000)), SUBMIT_DELAY_MAX);
+    }
+
+    #[test]
+    fn pasting_into_an_ssh_agent_sends_a_forwarded_bracketed_paste() {
+        use muxdock_core::vt::parser::VtSink;
+        let mut fixture = repeat_fixture(AgentTool::ClaudeCode);
+        fixture.app.sessions[0]
+            .as_ref()
+            .unwrap()
+            .screen
+            .lock()
+            .unwrap()
+            .csi_dispatch(b'h', &[9001], b"?");
+        fixture.app.inject_text_to_session_pty(0, "a\nb");
+        assert_eq!(
+            *fixture.output.lock().unwrap(),
+            muxdock_core::vt::paste::forwarded_bracketed_paste_bytes("a\nb", true)
+        );
+        // A shell on an SSH tab keeps the plain key burst.
+        fixture.output.lock().unwrap().clear();
+        fixture.app.sessions[0].as_mut().unwrap().tool = muxdock_core::tool::ToolKind::Shell;
+        fixture.app.inject_text_to_session_pty(0, "a\nb");
+        assert_eq!(
+            *fixture.output.lock().unwrap(),
+            crate::terminal_handler::terminal_paste_bytes("a\nb", false, true, false)
+        );
     }
 }

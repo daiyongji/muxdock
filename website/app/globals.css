@@ -998,6 +998,14 @@ footer { border-top: 1px solid var(--line); background: #080a0e; }
 .release-notes-content ul { padding-left: 22px; color: #b7c1ce; line-height: 1.85; }
 .release-notes-content li + li { margin-top: 10px; }
 .release-notes-content .download-back-link { margin-top: 28px; }
+.code-signing-page .release-notes-content section { border-top: 1px solid var(--line); padding-top: 28px; margin-top: 36px; }
+.code-signing-page .release-notes-content h2 { margin: 0 0 14px; font-size: 24px; }
+.code-signing-page .release-notes-content p { margin: 14px 0; color: #b7c1ce; line-height: 1.8; }
+.code-signing-page .release-notes-content ul { list-style: disc; }
+.code-signing-page .release-notes-content a { color: #d0d7e1; }
+.code-signing-page .release-notes-content code { font-family: var(--mono); font-size: 13px; color: #d0d7e1; overflow-wrap: anywhere; }
+.footer-inner .footer-link { color: #8b96a5; text-decoration: none; }
+.footer-inner .footer-link:hover { color: #d0d7e1; text-decoration: underline; }
 @media (max-width: 720px) {
   .release-notes-page .header-inner { gap: 12px; }
   .release-notes-content { padding-top: 40px; padding-bottom: 56px; }

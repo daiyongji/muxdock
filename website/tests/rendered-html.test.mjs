@@ -230,3 +230,44 @@ test("keeps feature-card copy and diagram labels readable", async () => {
   assert.match(css, /\.remote-details\s*\{[^}]*color:\s*#adb8c6;[^}]*font-size:\s*11px/s);
   assert.match(css, /\.layout-pane span\s*\{[^}]*color:\s*#a7b2c0;[^}]*font-size:\s*9px/s);
 });
+
+test("exports a bilingual code signing policy linked from the home and download pages", async () => {
+  const [en, zh] = await Promise.all([
+    readFile(new URL("../out/code-signing/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../out/zh/code-signing/index.html", import.meta.url), "utf8"),
+  ]);
+  for (const html of [en, zh]) {
+    // Windows packages are unsigned: the policy must not name a signing service.
+    assert.doesNotMatch(html, /SignPath/);
+    assert.match(html, /href="https:\/\/github\.com\/daiyongji"/);
+    assert.match(html, /gh attestation verify/);
+    assert.match(html, /share\.muxdock\.com/);
+    assert.match(html, /href="https:\/\/github\.com\/daiyongji\/muxdock\/blob\/main\/LICENSE"/);
+  }
+  assert.match(en, /<title>Code signing policy — MuxDock<\/title>/);
+  assert.match(en, /Settings → Advanced → Updates → Automatic updates/);
+  assert.match(en, /License and warranty/);
+  assert.match(en, /without warranty of any kind/);
+  assert.match(zh, /<title>代码签名政策 — MuxDock<\/title>/);
+  assert.match(zh, /设置 → 高级 → 更新 → 自动更新/);
+  assert.match(zh, /许可与免责/);
+  assert.match(zh, /不附带任何形式的担保/);
+  for (const route of ["index.html", "download/index.html"]) {
+    const html = await readFile(new URL(`../out/${route}`, import.meta.url), "utf8");
+    assert.match(html, /href="\/code-signing\/"[^>]*>Code signing policy</);
+  }
+  assert.match(en, /Windows packages are not code-signed\./);
+  assert.match(zh, /Windows 安装包没有代码签名。/);
+  const enDownload = await readFile(new URL("../out/download/index.html", import.meta.url), "utf8");
+  assert.match(enDownload, /Windows packages are not code-signed\. When you open one, Windows SmartScreen may warn/);
+  assert.doesNotMatch(enDownload, /SignPath/);
+  assert.match(enDownload, /href="\/code-signing\/"[^>]*>code signing policy</);
+  const zhDownload = await readFile(new URL("../out/zh/download/index.html", import.meta.url), "utf8");
+  assert.match(zhDownload, /Windows 安装包没有代码签名。打开时 Windows SmartScreen 可能提示/);
+  assert.doesNotMatch(zhDownload, /SignPath/);
+  assert.match(zhDownload, /href="\/zh\/code-signing\/"[^>]*>代码签名政策</);
+  for (const route of ["zh/index.html", "zh/download/index.html"]) {
+    const html = await readFile(new URL(`../out/${route}`, import.meta.url), "utf8");
+    assert.match(html, /href="\/zh\/code-signing\/"[^>]*>代码签名政策</);
+  }
+});

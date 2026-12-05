@@ -94,6 +94,7 @@ const copy = {
       mark: "PREVIEW",
     },
     footer: "Agent-native terminal for Windows and macOS.",
+    codeSigning: "Code signing policy",
   },
   zh: {
     labels: {
@@ -183,6 +184,7 @@ const copy = {
       mark: "预览",
     },
     footer: "面向 Windows 与 macOS 的 Agent 原生终端。",
+    codeSigning: "代码签名政策",
   },
 } as const;
 
@@ -581,7 +583,12 @@ export function LandingPage({ locale }: { locale: Locale }) {
         <div className="footer-inner section-shell">
           <Brand homeLabel={t.labels.home} />
           <p>{t.footer}</p>
-          <span>© 2026 MuxDock</span>
+          <span>
+            <Link className="footer-link" href={locale === "zh" ? "/zh/code-signing/" : "/code-signing/"}>
+              {t.codeSigning}
+            </Link>{" "}
+            · © 2026 MuxDock
+          </span>
         </div>
       </footer>
     </main>

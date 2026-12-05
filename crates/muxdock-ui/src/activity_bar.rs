@@ -29,26 +29,15 @@ const AGENT_ICON: &[u8] = br##"
 </svg>
 "##;
 
-const MANAGERS_ICON: &[u8] = br##"
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="8" y="3.5" width="8" height="5" rx="1.5"/>
-  <path d="M12 8.5v4M5.5 16v-3.5h13V16"/>
-  <rect x="2.5" y="16" width="6" height="4.5" rx="1.25"/>
-  <rect x="15.5" y="16" width="6" height="4.5" rx="1.25"/>
-</svg>
-"##;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideViewKind {
     Projects,
     AgentDock,
-    Managers,
 }
 
 pub fn activity_bar<'a, Message: Clone + 'a>(
     projects_open: bool,
     agent_dock_open: bool,
-    managers_open: bool,
     on_toggle: impl Fn(SideViewKind) -> Message + 'a,
     on_settings: Message,
     theme: &'a ThemeTokens,
@@ -70,14 +59,6 @@ pub fn activity_bar<'a, Message: Clone + 'a>(
         theme,
         layout_scale,
     );
-    let managers_btn = activity_button(
-        SideViewKind::Managers,
-        "Orchestrators",
-        managers_open,
-        on_toggle(SideViewKind::Managers),
-        theme,
-        layout_scale,
-    );
     let gear_btn = gear_button(on_settings, theme, layout_scale);
 
     let chrome = workbench_chrome_style(theme, layout_scale);
@@ -89,7 +70,6 @@ pub fn activity_bar<'a, Message: Clone + 'a>(
         column![
             agent_dock_btn,
             projects_btn,
-            managers_btn,
             Space::new().height(Length::Fill),
             gear_btn
         ]
@@ -246,7 +226,6 @@ fn activity_icon_bytes(kind: SideViewKind) -> &'static [u8] {
     match kind {
         SideViewKind::Projects => PROJECTS_ICON,
         SideViewKind::AgentDock => AGENT_ICON,
-        SideViewKind::Managers => MANAGERS_ICON,
     }
 }
 
@@ -279,11 +258,7 @@ mod tests {
 
     #[test]
     fn every_activity_icon_svg_parses() {
-        for kind in [
-            SideViewKind::Projects,
-            SideViewKind::AgentDock,
-            SideViewKind::Managers,
-        ] {
+        for kind in [SideViewKind::Projects, SideViewKind::AgentDock] {
             let opt = resvg::usvg::Options::default();
             let parsed = resvg::usvg::Tree::from_data(activity_icon_bytes(kind), &opt);
             assert!(

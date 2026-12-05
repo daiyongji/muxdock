@@ -63,13 +63,57 @@ with the 16-byte authentication tag appended to ciphertext. Wire frame:
 authentication never advances the receive counter. Reconnect before 2^32 frames.
 
 Static ECDH is authenticated by the invite-pinned Host key and registered device
-capability. It does not provide forward secrecy after an identity-key compromise.
+capability. On its own (a classical channel, see below) it does not provide
+forward secrecy after an identity-key compromise.
 TLS is still required for remote relay/browser endpoints; local loopback `ws`/
 `http` is supported for development. Browser client code itself must come from a
 trusted origin; a compromised page serving the client can access its credentials.
 Web Crypto primitives match the [W3C API](https://www.w3.org/TR/WebCryptoAPI/).
 `tests/webcrypto-v1.json` is independently reproduced with Node Web Crypto by
 `node tests/verify-webcrypto.mjs`; Rust tests check these exact bytes.
+
+## Hybrid post-quantum upgrade
+
+Current endpoints start both nonces with the 16-byte UTF-8 tag
+`mxpq-mlkem768-v1` (hex `6d7870712d6d6c6b656d3736382d7631`) followed by 16
+random bytes. The upgrade runs exactly when both nonces carry the tag; an
+endpoint whose peer did not tag its nonce keeps the classical channel above, so
+older Hosts and clients still interoperate. Nonces are part of the binding, so
+a relay that removes or adds a tag changes the keys and the first frame fails
+authentication: the channel fails closed instead of downgrading. The relay
+protocol and invitations are unchanged.
+
+1. Right after `to_peer_hello`, the Host sends its first frame (sequence 0,
+   classical keys) with plaintext
+   `{"type":"hybrid_offer","ephemeral_public_key":…,"encapsulation_key":…}`:
+   a fresh P-256 key (130 hex characters) and a fresh ML-KEM-768 encapsulation
+   key (standard base64 of 1184 bytes, FIPS 203). The Host sends nothing else
+   on that connection until the answer arrives.
+2. The peer's first frame (sequence 0, classical keys) is
+   `{"type":"hybrid_answer","ephemeral_public_key":…,"ciphertext":…}`: its own
+   fresh P-256 key and the ML-KEM-768 ciphertext (standard base64 of 1088
+   bytes) encapsulated to the offered key. The peer rejects any other first Host
+   frame; the Host disconnects a peer whose first frame is not a valid answer.
+   Unknown fields are rejected.
+3. Both sides compute
+   transcript = UTF8 `muxdock-project/hybrid/v1` + NUL + classical binding +
+   Host ephemeral public bytes (65) + encapsulation key (1184) + peer ephemeral
+   public bytes (65) + ciphertext (1088), and
+   IKM = ECDH(static identity keys) + ECDH(ephemeral keys) + ML-KEM shared
+   secret, 32 bytes each.
+4. Directional keys are HKDF-SHA256 over IKM with salt SHA256(transcript) and
+   the info strings `host-to-peer` / `peer-to-host`. The new binding (AAD
+   prefix) is UTF8 `muxdock-project/hybrid/v1` + NUL + SHA256(transcript).
+   Both sequences restart at 0; framing, AAD layout and limits are unchanged.
+
+Ephemeral keys are generated per connection and dropped after the upgrade, so
+recorded traffic stays confidential after a later identity-key compromise and
+against a future quantum computer (ML-KEM), and remains confidential against
+classical attacks if ML-KEM were broken (ephemeral and static ECDH).
+Authentication is still the static P-256 identities. `tests/hybrid-v1.json` is
+the Rust reference (`write_hybrid_fixture` regenerates it); the browser's
+ML-KEM encapsulation (`web/mlkem.js`) and upgrade reproduce it in
+`web/tests/hybrid.test.mjs`.
 
 ## Commands, events and limits
 

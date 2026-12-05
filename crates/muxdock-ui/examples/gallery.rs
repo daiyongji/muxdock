@@ -58,6 +58,7 @@ fn boot() -> (Gallery, iced::Task<Message>) {
         model: None,
         effort: None,
         live_share: None,
+        connections: None,
     };
     (
         Gallery {
@@ -344,6 +345,7 @@ fn dock_section<'a>(
     container(agent_dock_view(
         entries,
         &[],
+        |_| Message::Noop,
         |_| Message::Noop,
         |_| Message::Noop,
         |_| Message::Noop,

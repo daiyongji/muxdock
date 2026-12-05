@@ -64,6 +64,14 @@ const copy = {
     betaPrompt: "Want to try fixes before the next release?",
     betaLink: "Get the beta build",
     footer: "Agent-native terminal for Windows and macOS.",
+    codeSigning: "Code signing policy",
+    signing: {
+      title: "Code signing",
+      before:
+        "Windows packages are not code-signed. When you open one, Windows SmartScreen may warn “Windows protected your PC”: select More info, then Run anyway. How the packages are built and how updates are signed is described in the ",
+      link: "code signing policy",
+      after: ".",
+    },
   },
   zh: {
     labels: {
@@ -121,6 +129,13 @@ const copy = {
     betaPrompt: "想在下个正式版之前先试用新的修复？",
     betaLink: "下载测试版",
     footer: "面向 Windows 与 macOS 的 Agent 原生终端。",
+    codeSigning: "代码签名政策",
+    signing: {
+      title: "代码签名",
+      before: "Windows 安装包没有代码签名。打开时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点「更多信息」，再点「仍要运行」。安装包如何构建、更新包如何签名，见",
+      link: "代码签名政策",
+      after: "。",
+    },
   },
 } as const;
 
@@ -363,6 +378,15 @@ export function DownloadPage({
           </aside>
         )}
 
+        <aside className="download-note" id="code-signing">
+          <strong>{t.signing.title}</strong>
+          <p>
+            {t.signing.before}
+            <Link href={locale === "zh" ? "/zh/code-signing/" : "/code-signing/"}>{t.signing.link}</Link>
+            {t.signing.after}
+          </p>
+        </aside>
+
         {beta && (
           <p className="download-beta-link">
             {t.betaPrompt}{" "}
@@ -381,7 +405,12 @@ export function DownloadPage({
             <span>MuxDock</span>
           </Link>
           <p>{t.footer}</p>
-          <span>© 2026 MuxDock</span>
+          <span>
+            <Link className="footer-link" href={locale === "zh" ? "/zh/code-signing/" : "/code-signing/"}>
+              {t.codeSigning}
+            </Link>{" "}
+            · © 2026 MuxDock
+          </span>
         </div>
       </footer>
     </main>

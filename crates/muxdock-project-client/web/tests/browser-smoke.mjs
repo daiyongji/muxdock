@@ -9,7 +9,7 @@ import { createDevice, SecureChannel, randomId, inviteUrl, parseInvite } from ".
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const assets = new URL("../", import.meta.url);
 const server = createServer(async (request, response) => {
-  const names = { "/projects": ["index.html", "text/html"], "/projects/style.css": ["style.css", "text/css"], "/projects/app.js": ["app.js", "text/javascript"], "/projects/crypto.js": ["crypto.js", "text/javascript"] };
+  const names = { "/projects": ["index.html", "text/html"], "/projects/style.css": ["style.css", "text/css"], "/projects/app.js": ["app.js", "text/javascript"], "/projects/crypto.js": ["crypto.js", "text/javascript"], "/projects/mlkem.js": ["mlkem.js", "text/javascript"] };
   const asset = names[request.url];
   if (!asset) { response.writeHead(404).end(); return; }
   response.writeHead(200, { "content-type": `${asset[1]}; charset=utf-8`,
