@@ -19,7 +19,7 @@ test("serves a complete Linux Host installer beside bilingual download instructi
 test("exports English as the default MuxDock landing page", async () => {
   const html = await readFile(new URL("../out/index.html", import.meta.url), "utf8");
   assert.match(html, /<html lang="en">/i);
-  assert.match(html, /<title>MuxDock — The native terminal for AI agents<\/title>/i);
+  assert.match(html, /<title>MuxDock — Native terminal for Claude Code, Codex &amp; OpenCode<\/title>/i);
   assert.match(html, /Your AI agents/);
   assert.match(html, /One workbench for the tools you already use/);
   assert.match(html, /Agent Dock/);
@@ -33,15 +33,58 @@ test("exports English as the default MuxDock landing page", async () => {
   assert.match(html, /https:\/\/www\.muxdock\.com\/og\.png/);
   assert.match(html, /<link rel="canonical" href="https:\/\/www\.muxdock\.com\/?"/);
   assert.doesNotMatch(html, /codex-preview|SkeletonPreview|Your site is taking shape/);
+  // The release shipped and the source is public: no "being finished" copy.
+  assert.doesNotMatch(html, /public release is being finished|PUBLIC RELEASE TRACK/i);
+  assert.match(html, /href="https:\/\/github\.com\/daiyongji\/muxdock"/);
+  assert.match(html, /href="\/changelog\/"/);
+  assert.match(html, /id="features"/);
+  assert.match(html, /Shared projects on your own server/);
+  assert.match(html, /Session Connect|SESSION CONNECT/);
+  assert.match(html, /id="faq"/);
+  assert.match(html, /<img[^>]+src="\/screenshots\/muxdock-agent-dock-windows\.webp"[^>]+alt="MuxDock on Windows/);
+  assert.match(html, /<link rel="alternate" hrefLang="x-default" href="https:\/\/www\.muxdock\.com\/"/);
+  assert.match(html, /<meta property="og:image:width" content="1280"/);
+});
+
+/** The schema.org graph of a page, parsed. */
+function structuredData(html) {
+  const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)];
+  assert.equal(blocks.length, 1, "one JSON-LD block");
+  return JSON.parse(blocks[0][1])["@graph"];
+}
+
+test("describes the app, the site and the FAQ as schema.org data in both languages", async () => {
+  for (const [route, lang, faqTitle] of [["index.html", "en", /What is MuxDock\?/], ["zh/index.html", "zh-CN", /MuxDock 是什么？/]]) {
+    const html = await readFile(new URL(`../out/${route}`, import.meta.url), "utf8");
+    const graph = structuredData(html);
+    const app = graph.find((node) => node["@type"] === "SoftwareApplication");
+    assert.equal(app.name, "MuxDock");
+    assert.equal(app.applicationCategory, "DeveloperApplication");
+    assert.equal(app.isAccessibleForFree, true);
+    assert.deepEqual(app.offers, { "@type": "Offer", price: "0", priceCurrency: "USD" });
+    assert.equal(app.inLanguage, lang);
+    assert.match(app.downloadUrl, /^https:\/\/www\.muxdock\.com\/(zh\/)?download\/$/);
+    assert.match(app.softwareVersion, /^\d+\.\d+\.\d+$/);
+    assert.deepEqual(app.sameAs, ["https://github.com/daiyongji/muxdock"]);
+    assert.ok(graph.some((node) => node["@type"] === "WebSite"));
+    const faq = graph.find((node) => node["@type"] === "FAQPage");
+    assert.ok(faq.mainEntity.length >= 6);
+    assert.match(faq.mainEntity[0].name, faqTitle);
+    // Every FAQ answer in the data is also visible on the page.
+    for (const question of faq.mainEntity) {
+      assert.ok(html.includes(question.name.replaceAll("&", "&amp;")), question.name);
+    }
+  }
 });
 
 test("exports a complete Chinese route with reciprocal language navigation", async () => {
   const html = await readFile(new URL("../out/zh/index.html", import.meta.url), "utf8");
   assert.match(html, /<main id="top" lang="zh-CN">/i);
-  assert.match(html, /<title>MuxDock — 为 AI Agent 而生的原生终端<\/title>/i);
+  assert.match(html, /<html lang="zh-CN">/i);
+  assert.match(html, /<title>MuxDock — 为 Claude Code、Codex、OpenCode 打造的原生终端<\/title>/i);
   assert.match(html, /你的 AI Agent/);
   assert.match(html, /一套工作台，连接你已经在用的工具/);
-  assert.match(html, /<a lang="en" href="\/">EN<\/a>/);
+  assert.match(html, /<a lang="en"[^>]*href="\/"[^>]*>EN<\/a>/);
   assert.match(html, /href="\/zh\/download\/"/);
   assert.match(html, /<link rel="canonical" href="https:\/\/www\.muxdock\.com\/zh\/"/);
   assert.match(html, /https:\/\/www\.muxdock\.com\/og\.png/);
@@ -172,9 +215,9 @@ test("exports bilingual beta routes that appear only with a beta build", async (
 
 test("keeps starter artifacts out and ships brand assets", async () => {
   const [page, landingPage, layout, css, packageJson, ogImage] = await Promise.all([
-    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/(en)/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/landing-page.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/site.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     stat(new URL("../out/og.png", import.meta.url)),
@@ -184,7 +227,6 @@ test("keeps starter artifacts out and ships brand assets", async () => {
   assert.match(landingPage, /id="live-share"/);
   assert.match(landingPage, /className="language-switch"/);
   assert.match(layout, /metadataBase/);
-  assert.doesNotMatch(layout, /next\/headers/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(packageJson, /"name": "muxdock-website"/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
@@ -270,4 +312,57 @@ test("exports a bilingual code signing policy linked from the home and download 
     const html = await readFile(new URL(`../out/${route}`, import.meta.url), "utf8");
     assert.match(html, /href="\/zh\/code-signing\/"[^>]*>代码签名政策</);
   }
+});
+
+test("gives every page an <html lang> that matches its language", async () => {
+  for (const route of ["index.html", "download/index.html", "changelog/index.html", "code-signing/index.html", "beta/index.html"]) {
+    const english = await readFile(new URL(`../out/${route}`, import.meta.url), "utf8");
+    const chinese = await readFile(new URL(`../out/zh/${route}`, import.meta.url), "utf8");
+    assert.match(english, /<html lang="en">/, route);
+    assert.match(chinese, /<html lang="zh-CN">/, `zh/${route}`);
+    assert.match(english, /hrefLang="x-default"/, route);
+    assert.match(chinese, /hrefLang="x-default"/, `zh/${route}`);
+  }
+  const notFound = await readFile(new URL("../out/404.html", import.meta.url), "utf8");
+  assert.match(notFound, /<meta name="robots" content="noindex"/);
+  assert.match(notFound, /This page could not be found\./);
+  assert.match(notFound, /href="\/zh\/"/);
+});
+
+test("publishes robots.txt and a bilingual sitemap", async () => {
+  const [robots, sitemap] = await Promise.all([
+    readFile(new URL("../out/robots.txt", import.meta.url), "utf8"),
+    readFile(new URL("../out/sitemap.xml", import.meta.url), "utf8"),
+  ]);
+  assert.match(robots, /^User-Agent: \*$/m);
+  assert.match(robots, /^Allow: \/$/m);
+  assert.match(robots, /^Disallow: \/channels\/$/m);
+  assert.match(robots, /^Sitemap: https:\/\/www\.muxdock\.com\/sitemap\.xml$/m);
+  for (const path of ["/", "/zh/", "/download/", "/zh/download/", "/changelog/", "/zh/changelog/", "/code-signing/", "/zh/code-signing/"]) {
+    assert.match(sitemap, new RegExp(`<loc>https://www\\.muxdock\\.com${path.replaceAll("/", "\\/")}</loc>`), path);
+  }
+  assert.doesNotMatch(sitemap, /\/beta\//);
+  assert.match(sitemap, /hreflang="x-default"/);
+});
+
+test("lists every imported release note, newest first, in both languages", async () => {
+  const notes = JSON.parse(await readFile(new URL("../app/release-notes.json", import.meta.url), "utf8"));
+  assert.ok(notes.length > 0);
+  const [english, chinese] = await Promise.all([
+    readFile(new URL("../out/changelog/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../out/zh/changelog/index.html", import.meta.url), "utf8"),
+  ]);
+  const latest = notes[0].version;
+  assert.match(english, new RegExp(`<title>MuxDock release notes — what&#x27;s new in each version</title>`));
+  assert.match(english, new RegExp(`Latest: v${latest.replaceAll(".", "\\.")}`));
+  let previous = -1;
+  for (const note of notes) {
+    const at = english.indexOf(`id="v${note.version}"`);
+    assert.ok(at > previous, `v${note.version} in order`);
+    previous = at;
+    assert.ok(chinese.includes(`id="v${note.version}"`), `zh v${note.version}`);
+  }
+  assert.match(english, /href="https:\/\/github\.com\/daiyongji\/muxdock"/);
+  assert.match(chinese, /MuxDock 已以 MIT 许可证开源/);
+  assert.doesNotMatch(english, /v0\.1\.4</);
 });

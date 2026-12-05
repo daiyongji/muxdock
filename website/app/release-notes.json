@@ -1,0 +1,314 @@
+[
+  {
+    "version": "0.1.38",
+    "date": "2026-12-05",
+    "en": [
+      "Session Connect: connect running Claude Code and Codex sessions, on this computer or over SSH, with \"Connect to session…\" in the terminal's right-click menu or an Agent card's menu. The connected Agents can send each other messages; MuxDock types each message into the other session once it is idle.",
+      "The Orchestrator has been removed; Session Connect replaces it. Its old data stays on disk and is no longer read.",
+      "Codex cards: a card shows Codex as working during a turn even with `[tui] animations = false`, and it follows `/new` and `/resume` typed after a prompt that MuxDock sent (scheduled input or Session Connect).",
+      "Text that MuxDock types into an Agent over SSH (Ctrl+V, scheduled input, Session Connect) arrives as one paste, and Enter is pressed on its own, so multi-line text is no longer sent early or left unsent.",
+      "Windows: the scrollbar no longer covers the last terminal column.",
+      "The command palette closes on the first Escape.",
+      "Live Share and shared projects prefer post-quantum (hybrid ML-KEM) key exchange. Shared-project channels between current versions also add post-quantum keys end to end.",
+      "Release packages are now built by GitHub Actions from the public source. To check a download: gh attestation verify <file> --repo daiyongji/muxdock"
+    ],
+    "zh": [
+      "会话连接：在终端右键菜单或 Agent 卡片的菜单里选「连接到会话…」，把正在运行的 Claude Code 和 Codex 会话（本机或 SSH）连起来。连上的 Agent 可以互相发消息，MuxDock 会在对方空闲时把消息输入进去。",
+      "移除了 Orchestrator，由会话连接取代。它原来的数据留在磁盘上，不再读取。",
+      "Codex 卡片：即使设置了 `[tui] animations = false`，Codex 运行时卡片也显示为忙碌；MuxDock 发出的提示（定时输入或会话连接）之后再输入 `/new`、`/resume`，卡片也会跟着切换。",
+      "通过 SSH 向 Agent 输入的文本（Ctrl+V、定时输入、会话连接）作为一次粘贴发送，回车单独按下，多行文本不再被提前发送或停在输入框里。",
+      "Windows：滚动条不再挡住终端最后一列。",
+      "命令面板按一次 Esc 就会关闭。",
+      "Live Share 和共享工程优先使用抗量子（混合 ML-KEM）密钥交换。新版本之间的共享工程通道还会在端到端加密中加入抗量子密钥。",
+      "安装包改由 GitHub Actions 从公开源码构建。核对下载文件：gh attestation verify <文件> --repo daiyongji/muxdock"
+    ]
+  },
+  {
+    "version": "0.1.37",
+    "date": "2026-12-03",
+    "en": [
+      "MuxDock is now open source under the MIT license: https://github.com/daiyongji/muxdock",
+      "Live Share: when a shared session has ended, for example because the sharing computer's SSH connection dropped, a viewer can press Enter to start it again on the sharing computer. The share continues in the same tab, so nobody needs a new link. The sharing computer needs v0.1.37.",
+      "Shared projects: a keystroke that the sharing computer refused or did not confirm now shows a short note in that tab's footer for 10 seconds. The tab title no longer says \"出错\" while the tab still works."
+    ],
+    "zh": [
+      "MuxDock 已以 MIT 许可证开源：https://github.com/daiyongji/muxdock",
+      "Live Share：共享的会话结束后（例如共享方的 SSH 连接断开），观看者按回车即可在共享方重新启动它。共享在同一标签页继续，不用重新发链接。共享方需要 v0.1.37。",
+      "共享工程：共享方拒绝或没有确认的按键，现在只在该标签页底部提示 10 秒，标签还能用时标题不再显示“出错”。"
+    ]
+  },
+  {
+    "version": "0.1.36",
+    "date": "2026-12-02",
+    "en": [
+      "SSH session cards use much less traffic in a repository with many changed or untracked files: each check sends the git status only when it changed, and panes in the same repository share it.",
+      "Live Share uploads: a viewer's upload card no longer ends with \"attachment transfer timed out\" while the sharing computer is still filing a large file or copying it on to an SSH host. A finished or failed card and the tab status clear after 10 seconds, and the card details are translated.",
+      "Shared projects: uploads to a distant sharing computer are two to three times faster, still using at most about 30% of the link.",
+      "Copy: when another program holds the clipboard, copying retries. If it still fails, MuxDock shows \"copy failed\" and keeps the selection, instead of failing silently and leaving the previous text to paste."
+    ],
+    "zh": [
+      "仓库里改动或未跟踪的文件很多时，SSH 会话卡片的流量少得多：git 状态只在变化时才传，同一仓库的窗格共用一份。",
+      "Live Share 上传：共享方还在保存大文件、或把文件转存到 SSH 主机时，观看者的上传卡片不再以“附件传输超时”结束。完成或失败的卡片和标签状态 10 秒后清除，卡片详情也显示中文。",
+      "共享工程：往远处的共享方上传快了两三倍，仍最多占用约 30% 的带宽。",
+      "复制：剪贴板被其他程序占用时会重试；仍然失败就提示“复制失败”并保留选区，不再悄悄失败、让下次粘贴贴出旧内容。"
+    ]
+  },
+  {
+    "version": "0.1.35",
+    "date": "2026-12-01",
+    "en": [
+      "Live Share uses much less traffic. Terminal output is compressed, and a busy session's rapid screen updates leave together, a few times a second. Typing still echoes at once. This changes the Live Share protocol: the sharing computer and every viewer need v0.1.35, and shares opened with an older version end when the relay is updated. After updating, share again and send the new link.",
+      "Live Share and shared-project tabs you control: typed characters appear at the cursor at once and Backspace erases at once, while the keys still go straight to the sharing computer.",
+      "Zoomed Live Share and shared-project panes wrap long lines from the first zoom step. Claude Code's footer wraps like text and keeps its right-hand part right-aligned.",
+      "Scheduled input: tasks can be edited, a repeating task can stop after a number of sends or at a set time, and Live Share viewer tabs take scheduled input too.",
+      "Shared projects: dropping or pasting files into a shared-project tab uploads them to the sharing computer, as SSH sessions do. An upload uses at most about 30% of the link, so other sessions on it keep working.",
+      "Join live session: \"Clear unavailable\" forgets every closed or revoked session at once. A joined tab's card line is purple; a share you host stays green.",
+      "Claude Code's prompt, mode line and tool-output markers no longer show as blanks when the configured fonts lack them; an installed font draws them.",
+      "SSH session cards check their hosts with far less traffic: each check sends only what changed."
+    ],
+    "zh": [
+      "Live Share 的流量大幅减少：终端输出经过压缩，忙碌会话里密集的画面刷新会合在一起发，每秒几次；打字回显照样即时。这次改了 Live Share 协议：共享方和每个观看者都需要 v0.1.35，中继更新时用旧版开着的共享会结束。更新后请重新共享，把新链接发给对方。",
+      "Live Share 标签和由你控制的共享工程标签：打的字立刻出现在光标处，退格也立刻删除，按键仍然直接发给共享方。",
+      "放大 Live Share 或共享工程窗格时，第一次放大长行就会折行。Claude Code 底部的状态行按文字折行，右侧部分保持靠右。",
+      "定时输入：任务可以编辑；重复任务可以在发送若干次后或到指定时间停止；Live Share 观看者的标签也能用定时输入。",
+      "共享工程：把文件拖进或粘贴到共享工程标签，会上传到共享方，和 SSH 会话一样。上传最多占用约 30% 的带宽，同一条线路上的其他会话不受影响。",
+      "加入 Live Share 会话：“清除不可用”一次忘掉所有已关闭或已撤销的会话。加入的标签在卡片上显示紫色，自己共享的仍是绿色。",
+      "配置的字体缺少 Claude Code 的提示符、模式行和工具输出标记时，不再显示成空白，会改用系统里装有这些符号的字体。",
+      "SSH 会话卡片查询主机状态时流量少得多：每次只传有变化的部分。"
+    ]
+  },
+  {
+    "version": "0.1.34",
+    "date": "2026-11-27",
+    "en": [
+      "SSH session cards keep their model, context, title and task right after an update. Each update sends a new helper program to every SSH host; until it arrives, the helper already there fills the cards. On a slow or unreliable link the transfer now continues where it stopped instead of starting over.",
+      "Updates: Settings → About shows how much of an update has downloaded, and the status bar shows the percentage.",
+      "Shared projects: a tab that reconnects after a network drop can type again. It used to stay connected but ignore your input. If the tab may not type, it says why and Enter asks again. 打开 on an open tab reconnects it.",
+      "Live Share notices when its relay has gone quiet, for example after a network change, and reconnects.",
+      "Zooming into a Live Share or shared-project pane wraps long lines onto the next rows instead of running them off the right edge. Full-screen programs still scroll sideways.",
+      "Tab titles show up to 24 characters, and the full title appears on hover. Shared-project tabs use shorter status labels such as [共享·控制].",
+      "Codex cards follow /resume to the conversation you resumed, on this computer and on SSH hosts.",
+      "Recent: after a restart the list matches your sessions. A session no longer appears twice, sessions of two hosts with the same project path stay apart, and SSH sessions keep their title.",
+      "MuxDock is now MIT-licensed. Installs include the license and the notices of the libraries it uses."
+    ],
+    "zh": [
+      "更新以后，SSH 会话卡片上的模型、上下文、标题和任务不再消失。每次更新都要把新的辅助程序传到各台 SSH 主机；传完之前，先用主机上已有的那个填卡片。网络慢或不稳时，传输会从中断的地方接着传，不再从头开始。",
+      "更新：设置 → 关于里能看到更新下载了多少，状态栏也会显示百分比。",
+      "共享工程：网络断开后重新连上的标签又能输入了。以前它看起来连着，打字却没有反应。如果这个标签不能输入，会说明原因，按 Enter 再申请一次；在已打开的标签上点“打开”会让它重新连接。",
+      "Live Share 能发现中继没有响应了（比如换了网络之后），并自动重连。",
+      "放大 Live Share 或共享工程的窗格时，长行会折到下一行显示，不再超出右边。全屏程序仍然是左右平移。",
+      "标签标题最多显示 24 个字符，鼠标悬停可以看到完整标题。共享工程标签的状态也改短了，例如 [共享·控制]。",
+      "Codex 卡片会跟着 /resume 切换到你恢复的那段对话，本机和 SSH 主机都是。",
+      "最近会话：重启以后列表和你的会话对得上。同一个会话不再出现两次，两台主机上路径相同的工程不会混在一起，SSH 会话也会保留标题。",
+      "MuxDock 改用 MIT 许可证，安装包里附带许可证和所用开源库的声明。"
+    ]
+  },
+  {
+    "version": "0.1.33",
+    "date": "2026-11-26",
+    "en": [
+      "Shared projects: a tab now notices when its connection has died, for example after the laptop sleeps or changes Wi-Fi, and reconnects by itself. It used to look online while nothing got through, and it gave up after about two minutes. A line under the tab says what is going on, and Enter reconnects at once with the saved credential; the invite link is only needed if the Host no longer accepts this computer.",
+      "Codex: resizing the window no longer fills the history with repeated copies of the conversation.",
+      "Copying a long link or path that Claude Code or Codex wrapped over several rows now gives one line with no added spaces.",
+      "Shared sessions: when a zoomed-in pane has scrolled sideways to follow your typing, a hint in the corner says so and names the shortcut that shows the full width.",
+      "Claude session cards show the conversation's title as /resume shows it (your /rename title, else Claude's own title), instead of a generated name that repeated the card header.",
+      "Sidebar: a card with only one usage limit (for example, weekly only) shows it as a bar at any sidebar width.",
+      "Browser viewer (share.muxdock.com): on a phone, the message box stays above the keyboard, and a 粘贴 (Paste) button sits in 语音's place while you type. This part is already live; reload the page to get it."
+    ],
+    "zh": [
+      "共享工程：连接断了以后（比如笔记本合盖睡眠、切换 Wi-Fi），标签现在能发现并自动重连。以前它看起来还在线，其实什么都发不出去，而且重试约两分钟就停了。标签下方会显示当前状态，按 Enter 用已保存的凭据立即重连；只有主机不再接受这台电脑时，才需要用邀请链接重新加入。",
+      "Codex：调整窗口大小时，历史记录里不再出现一遍又一遍重复的对话内容。",
+      "复制 Claude Code 或 Codex 折成几行显示的长链接或路径，现在得到的是一整行，前面不再多出空格。",
+      "共享会话：放大后的窗格为了跟上输入而向右移动时，左上角会提示，并告诉你用哪个快捷键看全宽。",
+      "Claude 会话卡片显示的标题和 /resume 列表里一样（有 /rename 的名字就用它，否则用 Claude 自动起的标题），不再是和卡片标题重复的自动生成名。",
+      "侧边栏：只有一项额度（比如只有周额度）的卡片，在任何侧边栏宽度下都显示为进度条。",
+      "浏览器查看端（share.muxdock.com）：在手机上，输入框会停在键盘上方；打字时“语音”的位置换成“粘贴”按钮。这部分已经上线，刷新页面即可。"
+    ]
+  },
+  {
+    "version": "0.1.32",
+    "date": "2026-11-21",
+    "en": [
+      "Join live session: the recent sessions list no longer covers the Forget buttons. With more saved sessions than fit, the scrollbar used to sit on the right edge of every row, over Forget and the status text. It now has its own gutter and appears only when the list scrolls. The list is also only as tall as its rows, so a short list leaves no blank space.",
+      "Browser viewer (share.muxdock.com): on a phone, \"Edit in terminal\" lets you fix text that was typed on the computer but not sent yet. The edit bar has ← → and ⌫, and tapping them keeps the phone keyboard open. This part is already live; reload the page to get it."
+    ],
+    "zh": [
+      "加入实时会话：最近会话列表不再挡住“忘记”按钮。保存的会话多到需要滚动时，滚动条以前盖在每一行的右边，挡住“忘记”和状态文字。现在滚动条有自己的位置，只在列表需要滚动时出现。列表高度也跟着行数走，会话少时不再留空白。",
+      "浏览器查看端（share.muxdock.com）：在手机上点“在终端里编辑 · 方向键／确认”，可以修改电脑上已经输入、还没发送的文字。编辑栏有 ← → 和 ⌫，点按时手机键盘不会收起。这部分已经上线，刷新页面即可。"
+    ]
+  },
+  {
+    "version": "0.1.31",
+    "date": "2026-11-17",
+    "en": [
+      "Zooming a shared pane keeps its input in view. When you zoomed into a Live Share or shared-project pane with Ctrl+wheel, a session with little output (for example a freshly started agent) had its input box pushed off the top of the pane. The pane now crops the blank rows below the content first.",
+      "Typing in a zoomed shared pane shows the start of the line. The pane used to stay scrolled to the right after you typed, hiding the first columns of every line. It now returns to the left edge whenever the cursor fits there, and moves in larger steps when you type past the right edge.",
+      "Settings no longer looks like the whole window. It opens as a card below the title bar, so the window's own buttons stay where they are. The header shows \"Settings › <page>\", and the close button is labelled \"Close settings\".",
+      "Add project dialog: both steps now share one layout and the app's text size, Save is the main button, the directory comes before the name (which is filled in from it), there is a back button, and an empty SSH section offers \"Add SSH host\".",
+      "The sidebar width hint now says to double-click the divider to restore the default width.",
+      "Agent Dock: plans without a 5-hour limit no longer show a permanent \"5h 0%\" meter."
+    ],
+    "zh": [
+      "放大共享窗格时输入框不再消失。用 Ctrl+滚轮放大 Live Share 或共享项目窗格时，内容很少的会话（例如刚启动的智能体）的输入框会被推出窗格顶部。现在会先裁掉内容下方的空行。",
+      "在放大的共享窗格里打字时能看到行首。以前打字后画面停在右侧，每行最左边几列都被挡住。现在只要光标能显示得下，画面就回到最左边；打字超出右边时按较大的步长平移。",
+      "设置不再像是整个窗口。它以卡片形式出现在标题栏下方，窗口自己的按钮保持原位。标题显示“设置 › 页面名”，关闭按钮写明“关闭设置”。",
+      "添加项目对话框：两步使用同一布局和应用的字号，“保存”是主按钮，目录排在名称前面（名称会自动取目录名），有返回按钮，没有 SSH 主机时可直接“添加 SSH 主机”。",
+      "侧栏宽度提示改为说明双击分隔线可恢复默认宽度。",
+      "Agent Dock：没有 5 小时额度的套餐不再一直显示“5h 0%”。"
+    ]
+  },
+  {
+    "version": "0.1.30",
+    "date": "2026-11-14",
+    "en": [
+      "Fewer background processes. The Agent Dock no longer starts a new `ssh` every few seconds for each SSH agent pane: each SSH host now keeps one connection open for status checks. Local git status runs only after the repository changes, or every 5 minutes. On Windows, the old polling started about 3 processes per second, and each process start can leave kernel memory behind that only a reboot frees (several GB a day). SSH hosts also no longer see a new login every 4 seconds for each pane.",
+      "Shared Project setup: the help text now points to the official relay, `wss://share.muxdock.com/projects/v1/ws`, so you no longer need to run your own relay to host a project."
+    ],
+    "zh": [
+      "后台进程更少。Agent Dock 不再为每个 SSH Agent 窗格每隔几秒新开一个 `ssh`：每台 SSH 主机现在只保持一条连接用来查询状态。本地 git 状态只在仓库有改动后才读取，否则每 5 分钟读取一次。在 Windows 上，旧的轮询每秒大约启动 3 个进程，而每次启动进程都可能留下只有重启才能释放的内核内存（每天可达数 GB）。SSH 主机上也不再出现每个窗格每 4 秒一次的新登录。",
+      "共享项目设置：帮助文字现在指向官方中继 `wss://share.muxdock.com/projects/v1/ws`，托管项目不再需要自建中继。"
+    ]
+  },
+  {
+    "version": "0.1.29",
+    "date": "2026-11-08",
+    "en": [
+      "Live Share: a shared terminal now zooms on its own. Ctrl+wheel, Ctrl+= and Ctrl+- in a shared pane no longer change the font of your local terminals, and zooming a local terminal no longer changes the shared pane. In v0.1.28, zooming in a shared pane could make local terminal text huge.",
+      "Live Share: a shared terminal can zoom in past the size that shows the whole shared screen. The bottom lines stay in view; Shift+wheel or a horizontal swipe moves left and right, and typing brings the cursor back into view. Ctrl+0 returns to the full view.",
+      "Includes the v0.1.28 changes: the installer no longer starts MuxDock when it finishes, a font-size sample in Settings, and a sidebar that can be dragged down to the activity bar."
+    ],
+    "zh": [
+      "实时共享：共享终端现在单独缩放。在共享窗格里按 Ctrl+滚轮、Ctrl+= 或 Ctrl+-，不再改变本地终端的字号；缩放本地终端也不再影响共享窗格。在 v0.1.28 中，放大共享窗格可能让本地终端的文字变得非常大。",
+      "实时共享：共享终端可以放大到超过\"刚好显示整个共享屏幕\"的大小。底部几行始终可见；Shift+滚轮或左右滑动触控板可以左右移动，打字时会自动回到光标所在位置。Ctrl+0 回到完整视图。",
+      "包含 v0.1.28 的改动：安装程序结束时不再启动 MuxDock，设置里新增字号样例，侧边栏可以一直拖到贴住活动栏。"
+    ]
+  },
+  {
+    "version": "0.1.28",
+    "date": "2026-11-08",
+    "en": [
+      "Windows: the installer no longer offers to start MuxDock when it finishes; start it from the Start menu. A MuxDock started by the installer made every terminal refuse folder junctions (for example pnpm `node_modules`) with an \"untrusted mount point\" error. In-app updates now restart MuxDock through Explorer for the same reason.",
+      "Live Share: zooming in on a shared terminal stops once the whole shared grid fits the pane, so no cell is cut off.",
+      "Live Share: changing the interface scale no longer shrinks the text of a shared terminal.",
+      "Settings: a sample in front of the font-size control shows the terminal font at the size the terminal will actually use.",
+      "The Projects / Agent Dock sidebar can be dragged as narrow as you like, down to the activity bar. Below its usual width it shows the first characters of each name instead of squeezing the layout."
+    ],
+    "zh": [
+      "Windows：安装程序结束时不再提供\"启动 MuxDock\"选项，请从开始菜单启动。由安装程序启动的 MuxDock 会让所有终端无法访问目录联接（例如 pnpm 的 `node_modules`），并报\"不受信任的装入点\"错误。出于同样原因，应用内更新现在通过资源管理器重新启动 MuxDock。",
+      "实时共享：放大共享终端时，整个共享网格刚好放进窗格就不再继续放大，不会有单元格被裁掉。",
+      "实时共享：调整界面缩放后，共享终端的文字不再变小。",
+      "设置：字号控件前面新增一个样例，按终端实际使用的大小显示终端字体。",
+      "项目 / Agent Dock 侧边栏可以随意拖窄，一直拖到贴住活动栏。窄于通常宽度时，显示每个名称的前几个字，而不是把布局挤乱。"
+    ]
+  },
+  {
+    "version": "0.1.27",
+    "date": "2026-11-06",
+    "en": [
+      "Codex: the automatic `continue` after a model-capacity error is sent only once the turn has ended. It no longer types into a turn that Codex is still retrying on its own.",
+      "Codex: Agent Dock task lines, prompt history, and session titles read prompts from current Codex versions again, and the action line shows the running command or the file being patched.",
+      "SSH Codex cards keep their session, model, and context when the project directory is not a git repository.",
+      "The Projects panel and shared-project overlay use themed icon buttons, aligned rows, and readable status labels. The overlay explains how to create a shared project."
+    ],
+    "zh": [
+      "Codex：模型容量错误后的自动 `continue` 只在本轮结束后发送，不再在 Codex 自己重试时插入正在进行的回合。",
+      "Codex：Agent Dock 任务行、提示历史和会话标题重新能读取新版 Codex 的提示，动作行会显示正在运行的命令或正在修改的文件。",
+      "项目目录不是 git 仓库时，SSH Codex 卡片仍保留会话、模型和上下文信息。",
+      "项目面板和共享项目浮层改用主题化图标按钮，各行对齐，状态标签更易读；浮层说明了如何创建共享项目。"
+    ]
+  },
+  {
+    "version": "0.1.26",
+    "date": "2026-11-04",
+    "en": [
+      "Closing a tab now releases its terminal process, SSH connection, and scrollback buffer promptly instead of holding them until MuxDock exits.",
+      "Text committed through an input method stays visible while a Live Share relay redraws, and clears as soon as the terminal echoes it.",
+      "Ctrl+wheel now zooms even when a finished selection remains; it scrolls only while a selection is being dragged."
+    ],
+    "zh": [
+      "关闭标签页后会及时释放终端进程、SSH 连接和滚动缓冲区，不再一直保留到退出 MuxDock。",
+      "输入法上屏的文字在实时共享中继重绘时保持显示，终端回显后立即消失。",
+      "留有已完成的选区时，Ctrl+滚轮也能正常缩放；只有正在拖选时才保持滚动。"
+    ]
+  },
+  {
+    "version": "0.1.23",
+    "date": "2026-11-01",
+    "en": [
+      "Right-clicking an ended Live Share relay and choosing Reconnect now reuses that session's saved invite automatically instead of opening an empty join dialog.",
+      "Relay viewers now paint ordered host echo frames immediately, avoiding the high-cost-window repaint cadence that made shared-mode typing and deletion appear delayed.",
+      "Codex capacity retry now stops after one automatic attempt until the visible capacity error clears, preventing repeated `continue` submissions during a network or provider outage.",
+      "The Windows release is built with the signed updater configuration so future direct-download releases can be discovered from About."
+    ],
+    "zh": [
+      "实时共享中继结束后，右键选择“重新连接”会自动复用该会话保存的邀请，不再打开一个空的加入对话框。",
+      "共享客户端收到主端回显后立即绘制，避免高分辨率窗口的重绘节流造成输入和删除延迟显示。",
+      "Codex 容量重试在错误提示消失前只自动发送一次，网络或服务异常时不会持续重复发送 `continue`。",
+      "Windows 版本带有签名在线更新配置，后续直装版本可从“关于”中检查更新。"
+    ]
+  },
+  {
+    "version": "0.1.22",
+    "date": "2026-10-31",
+    "en": [
+      "Selection auto-scroll now arms before the pointer leaves the terminal pane, so dragging toward the top edge continues extending the selection.",
+      "Codex Mentions compact three-option popups no longer block left/right draft cursor movement.",
+      "Continue remains unchanged in this Preview; the capacity retry change is deferred for separate verification."
+    ],
+    "zh": [
+      "鼠标拖选靠近终端顶部边缘时会提前触发自动滚动，向上翻页选择可以继续。",
+      "Codex Mentions 紧凑三项弹窗不再阻塞左右方向键移动输入光标。",
+      "本预览版不改变 Continue 行为，容量重试改动留待单独验证。"
+    ]
+  },
+  {
+    "version": "0.1.21",
+    "date": "2026-10-29",
+    "en": [
+      "Preserve a scrolled terminal viewport while resizing the sidebar or pane, including when reflow evicts older history at the scrollback capacity.",
+      "Retry each newly rendered Codex model-capacity error once, even when the previous capacity marker remains in retained history.",
+      "Preview publication includes Windows MSI/Portable and both macOS DMGs; stable updater promotion remains a separate gate."
+    ],
+    "zh": [
+      "调整侧边栏或 pane 大小时保持终端滚动位置；即使重排导致旧历史超出容量，也不会把中间位置突然跳到最顶部。",
+      "Codex 每次出现新的模型容量错误时自动重试一次；即使上一条容量提示仍保留在历史中，也不会阻塞下一次重试。",
+      "预览版包含 Windows MSI/Portable 和 macOS 双架构 DMG；稳定自动更新推广仍保持独立门禁。"
+    ]
+  },
+  {
+    "version": "0.1.19",
+    "date": "2026-10-26",
+    "en": [
+      "Live Remote status defaults to one compact row, with full statistics under Details. Desktop gains 63px of terminal space; phone layouts gain 128px in the measured fixtures.",
+      "Browser input uses a related dark/light surface and a clear focus border.",
+      "Recognized native Codex input has a subtle surface and divider, preserving provider text, cursor, selection and input coordinates.",
+      "Add Slate and Paper themes. Existing themes use calmer workbench layers, readable auxiliary text and contrasting selected icon labels.",
+      "Existing command/permission controls, draft recovery, history scrolling and Host-owned automatic continue behavior are retained."
+    ],
+    "zh": [
+      "共享网页状态默认压缩成一行，完整统计点击“详情”展开。实测桌面多出 63px 终端空间，手机多出 128px。",
+      "网页输入框使用同色系的明暗层次与清晰焦点边框。",
+      "可识别的原生 Codex 输入区增加轻微底色和细分隔线，文字、光标、选择与输入坐标保持原生行为。",
+      "新增“蓝灰 Slate”和“纸白 Paper”；现有主题的界面层次、辅助文字及选中图标对比度更统一。",
+      "保留命令与权限操作、草稿恢复、历史滚动及主机自动 continue 的既有行为。"
+    ]
+  },
+  {
+    "version": "0.1.18",
+    "date": "2026-10-26",
+    "en": [
+      "Live Remote now opens the provider's real command menu when you type `/`. Use native arrow keys and Enter for `/resume` and other interactive menus.",
+      "Use `+ → 终端操作` for permission prompts, including arrows, digits and empty Enter. Your message draft is preserved and restored when you return.",
+      "Shared user input now cancels pending automatic capacity recovery before it can append `continue` or send a stale Return. Upgrade the Host desktop app for this protection; the browser never runs a second retry loop.",
+      "Fix the browser scrollbar reaching the end of one screen while newer history remains. Its bottom now reaches the actual live terminal tail.",
+      "Include the Codex native-layout redraw correction and native D3D11 upload reuse from the latest main branch, plus the bounded history-scan fix."
+    ],
+    "zh": [
+      "Live Remote 输入 `/` 即可打开远端程序自己的命令菜单，使用方向键和回车操作 `/resume` 等交互菜单。",
+      "通过 `＋ → 终端操作` 处理权限确认，支持方向键、数字及空输入框回车。原消息草稿会保留，返回后恢复。",
+      "共享输入会取消尚未完成的容量自动重试，避免插入 `continue` 或发出过期回车。此保护需要主机升级新版桌面程序；网页不会另起自动重试循环。",
+      "修复滚动条到底后仍可继续滚轮下滑的问题，底部现在对应真实的最新终端内容。",
+      "包含最新主分支的 Codex 原生布局重绘修正、D3D11 上传复用及历史扫描修正。"
+    ]
+  }
+]

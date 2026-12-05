@@ -3,8 +3,22 @@
 Official landing page for MuxDock, the agent-native terminal for Windows and macOS.
 
 The English site is the default at `/`; the complete Chinese version lives at
-`/zh/`. Download routes live at `/download/` and `/zh/download/`. All four
-pages expose locale-aware metadata and reciprocal language links.
+`/zh/`. Pages live in two route groups, `app/(en)` and `app/(zh)`, each with
+its own root layout so `<html lang>` matches the page (ADR-0277). Every page
+builds its title, description, canonical URL, hreflang alternates (with
+`x-default`) and social cards through `pageMetadata` in `app/site.ts`. The
+build also emits `robots.txt` and a bilingual `sitemap.xml`, and the home
+pages carry schema.org `SoftwareApplication`, `WebSite` and `FAQPage` data.
+
+## Release notes
+
+`/changelog/` and `/zh/changelog/` render `app/release-notes.json`. After
+writing a release's `docs/release/notes-vX.Y.Z.md` (English list, then Chinese
+list), refresh it in the private repository and commit the JSON:
+
+```sh
+npm run import-notes
+```
 
 ## Development
 
