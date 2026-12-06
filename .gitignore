@@ -42,6 +42,8 @@ Thumbs.db
 /.claude/skills/*
 !/.claude/skills/muxdock-ui-test/
 /skills-lock.json
+# Playwright MCP snapshots, screenshots and console logs
+/.playwright-mcp/
 
 # Brainstorming visual companion
 .superpowers/

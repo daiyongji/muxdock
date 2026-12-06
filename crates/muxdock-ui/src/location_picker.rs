@@ -557,7 +557,7 @@ fn invalid_destination_panel<'a, Message: 'a>(
                 .size(scale.text_size_md())
                 .color(theme.text_primary.to_iced()),
             text(tr(
-                "Folder browsing supports HostName, User, Port, default keys, and password retry only."
+                "Type user@host[:port], or put other SSH options in ~/.ssh/config and choose that host."
             ))
             .size(scale.text_size_sm())
             .color(theme.text_muted.to_iced()),

@@ -306,6 +306,10 @@ pub struct TerminalState {
     /// (ADR-0237). Mouse hits and the IME position read it so they match
     /// what is on screen.
     relay_wrap: Option<std::sync::Arc<crate::relay_wrap::WrapLayout>>,
+    /// History rows a relay pane taller than its host's grid shows above
+    /// that grid (ADR-0282), as last laid out. Every view of the pane maps
+    /// rows through it.
+    relay_top_rows: u16,
     stable_bar_cursor: Option<(u16, u16)>,
     bar_cursor_candidate: Option<(u16, u16)>,
     bar_cursor_candidate_since: Option<Instant>,
@@ -376,6 +380,12 @@ impl TerminalState {
     /// Record the wrap layout the frame being built uses.
     pub fn set_relay_wrap(&mut self, wrap: Option<std::sync::Arc<crate::relay_wrap::WrapLayout>>) {
         self.relay_wrap = wrap;
+    }
+
+    /// Record the relay layout's history rows above the host grid; true when
+    /// they changed, so a caller holding a viewport syncs it again.
+    pub fn set_relay_top_rows(&mut self, rows: u16) -> bool {
+        std::mem::replace(&mut self.relay_top_rows, rows) != rows
     }
 
     /// Host columns hidden to the left of this relay pane in its last layout;
@@ -1100,9 +1110,10 @@ impl TerminalState {
             });
         }
         self.inline_bottom_padding = padding;
-        let view = TerminalViewport::new(screen, self.scroll_back, padding);
+        let view = TerminalViewport::new(screen, self.scroll_back, padding)
+            .with_top_rows(self.relay_top_rows);
         self.scroll_back = self.scroll_back.min(view.max_scroll());
-        TerminalViewport::new(screen, self.scroll_back, padding)
+        TerminalViewport::new(screen, self.scroll_back, padding).with_top_rows(self.relay_top_rows)
     }
 
     /// Scroll a find match to the top in the same presentation coordinate map.
@@ -1112,6 +1123,7 @@ impl TerminalState {
         self.scroll_back = retained
             .saturating_sub(row)
             .saturating_sub(u32::from(view.bottom_padding()))
+            .saturating_sub(u32::from(view.top_rows()))
             .min(view.max_scroll());
     }
 }

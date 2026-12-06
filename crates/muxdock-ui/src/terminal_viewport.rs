@@ -2,7 +2,9 @@
 //!
 //! Codex's inline renderer can leave erased rows below its composer when a
 //! popup shrinks. A recognized live composer may use those rows to show more
-//! real history above it. The PTY grid, cursor, DSR and stored cells stay intact.
+//! real history above it. A relay pane taller than its host's grid shows
+//! history in the rows above that grid, so the grid's last row is the pane's
+//! (ADR-0282). The PTY grid, cursor, DSR and stored cells stay intact.
 
 use muxdock_core::vt::screen::Cell;
 use muxdock_core::vt::{Color, ScreenBuffer};
@@ -12,6 +14,7 @@ pub struct TerminalViewport {
     scrollback_rows: u32,
     scroll_back: u32,
     bottom_padding: u16,
+    top_rows: u16,
 }
 
 impl TerminalViewport {
@@ -20,21 +23,42 @@ impl TerminalViewport {
             scrollback_rows: u32::try_from(screen.scrollback_rows()).unwrap_or(u32::MAX),
             scroll_back,
             bottom_padding,
+            top_rows: 0,
         }
+    }
+
+    /// The same view with `rows` extra presented rows above the live grid,
+    /// filled from history: a relay pane taller than its host's grid
+    /// (ADR-0282). Visible rows then run to the grid's rows plus `rows`.
+    #[must_use]
+    pub const fn with_top_rows(mut self, rows: u16) -> Self {
+        self.top_rows = rows;
+        self
     }
 
     pub const fn bottom_padding(self) -> u16 {
         self.bottom_padding
     }
 
+    pub const fn top_rows(self) -> u16 {
+        self.top_rows
+    }
+
+    /// Presented rows for a live grid `screen_rows` tall.
+    pub const fn visible_rows(self, screen_rows: u16) -> u16 {
+        screen_rows.saturating_add(self.top_rows)
+    }
+
     pub fn max_scroll(self) -> u32 {
         self.scrollback_rows
             .saturating_sub(u32::from(self.bottom_padding))
+            .saturating_sub(u32::from(self.top_rows))
     }
 
     pub fn effective_scroll_back(self) -> u32 {
         self.scroll_back
             .saturating_add(u32::from(self.bottom_padding))
+            .saturating_add(u32::from(self.top_rows))
     }
 
     /// Padding above a short history has no buffer row. Never saturate to row
@@ -257,6 +281,37 @@ mod tests {
         assert_eq!(rows_through_content(&full, 0), 12);
         assert_eq!(rows_through_content(&screen("\x1b[?25l"), 0), 12);
         assert_eq!(rows_through_content(&fresh, 40), 12);
+    }
+
+    /// ADR-0282: a relay pane taller than its host's grid presents history
+    /// above the grid, so the grid's last row lands on the pane's last row.
+    #[test]
+    fn top_rows_present_history_above_the_live_grid() {
+        let lines: Vec<String> = (0..20).map(|n| format!("line{n}")).collect();
+        let screen = screen(&lines.join("\r\n"));
+        assert_eq!(screen.scrollback_rows(), 8);
+        let row_text = |view: TerminalViewport, row: u16| {
+            (0..6)
+                .map(|col| view.cell(&screen, row, col).ch)
+                .filter(|ch| !matches!(ch, ' ' | '\0'))
+                .collect::<String>()
+        };
+
+        let view = TerminalViewport::new(&screen, 0, 0).with_top_rows(3);
+        assert_eq!(view.visible_rows(12), 15);
+        assert_eq!(row_text(view, 0), "line5");
+        assert_eq!(row_text(view, 3), "line8");
+        assert_eq!(row_text(view, 14), "line19");
+        assert_eq!(view.live_row(0), Some(3));
+        assert_eq!(view.buffer_row(3), Some(8));
+        // The rows already shown above the grid are not scrolled to again.
+        assert_eq!(view.max_scroll(), 5);
+
+        // More top rows than history: the rows above the oldest line are empty.
+        let short = TerminalViewport::new(&screen, 0, 0).with_top_rows(10);
+        assert_eq!(short.buffer_row(1), None);
+        assert_eq!(row_text(short, 2), "line0");
+        assert_eq!(short.max_scroll(), 0);
     }
 
     #[test]

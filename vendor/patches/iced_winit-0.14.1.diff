@@ -1172,11 +1172,127 @@ index 54260e1..3ba3acd 100644
      match purpose {
          input_method::Purpose::Normal => winit::window::ImePurpose::Normal,
          input_method::Purpose::Secure => winit::window::ImePurpose::Password,
+diff --git a/vendor/iced_winit-0.14.1/src/ime_area.rs b/vendor/iced_winit-0.14.1/src/ime_area.rs
+new file mode 100644
+index 0000000..3c1c34b
+--- /dev/null
++++ b/vendor/iced_winit-0.14.1/src/ime_area.rs
+@@ -0,0 +1,101 @@
++//! doyen patch (ADR-0281): where a Windows input method places its windows.
++//!
++//! winit 0.30 gives the IME the caret cell as a candidate exclusion rectangle
++//! and puts the composition point at the cell's *bottom* edge. TSF input
++//! methods such as Microsoft Pinyin reach a winit window through the IMM32
++//! compatibility layer, which ignores the exclusion and takes the composition
++//! point and the composition font as the text's extent. Near the bottom of the
++//! screen the candidate window does not fit below, so the IME puts it above
++//! that point, over the caret row (MuxDock, 2026-12-06). With the point at the
++//! cell's top and a composition font as tall as the cell, the extent is the
++//! caret cell itself: the candidates sit right under the row, or right above
++//! it when there is no room below.
++#![allow(unsafe_code)]
++
++use crate::core::Rectangle;
++use crate::runtime::window::raw_window_handle::{
++    HasWindowHandle as _, RawWindowHandle,
++};
++
++use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
++use windows_sys::Win32::Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW};
++use windows_sys::Win32::UI::Input::Ime::{
++    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
++    ImmSetCompositionFontW, ImmSetCompositionWindow,
++};
++
++/// The caret cell in physical window pixels, rounded the way winit rounds
++/// its own IME area.
++#[allow(clippy::cast_possible_truncation)]
++fn physical_cell(cursor: Rectangle, scale_factor: f64) -> RECT {
++    let px = |logical: f32| (f64::from(logical) * scale_factor).round() as i32;
++    let (left, top) = (px(cursor.x), px(cursor.y));
++    RECT {
++        left,
++        top,
++        right: left + px(cursor.width).max(1),
++        bottom: top + px(cursor.height).max(1),
++    }
++}
++
++/// Re-anchor the composition at the top of the caret cell, after winit's
++/// `set_ime_cursor_area` has run on this (the window's) thread.
++pub(crate) fn align_to_caret_cell(
++    window: &winit::window::Window,
++    cursor: Rectangle,
++) {
++    let Ok(handle) = window.window_handle() else {
++        return;
++    };
++    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
++        return;
++    };
++    let hwnd: HWND = handle.hwnd.get();
++    let cell = physical_cell(cursor, window.scale_factor());
++    let font = LOGFONTW {
++        lfHeight: cell.bottom - cell.top,
++        lfWidth: 0,
++        lfEscapement: 0,
++        lfOrientation: 0,
++        lfWeight: 0,
++        lfItalic: 0,
++        lfUnderline: 0,
++        lfStrikeOut: 0,
++        lfCharSet: DEFAULT_CHARSET,
++        lfOutPrecision: 0,
++        lfClipPrecision: 0,
++        lfQuality: 0,
++        lfPitchAndFamily: 0,
++        lfFaceName: [0; 32],
++    };
++    let form = COMPOSITIONFORM {
++        dwStyle: CFS_POINT,
++        ptCurrentPos: POINT {
++            x: cell.left,
++            y: cell.top,
++        },
++        rcArea: cell,
++    };
++    // SAFETY: `hwnd` is this live window's handle, the context is released
++    // before returning, and both structures outlive the calls.
++    unsafe {
++        let himc = ImmGetContext(hwnd);
++        if himc == 0 {
++            return;
++        }
++        let _ = ImmSetCompositionFontW(himc, &font);
++        let _ = ImmSetCompositionWindow(himc, &form);
++        let _ = ImmReleaseContext(hwnd, himc);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_caret_cell_scales_and_rounds_like_winit() {
++        let cell = physical_cell(Rectangle::new((10.2, 20.0).into(), (8.0, 16.0).into()), 1.5);
++        assert_eq!((cell.left, cell.top, cell.right, cell.bottom), (15, 30, 27, 54));
++    }
++}
 diff --git a/pristine/iced_winit-0.14.1/src/lib.rs b/vendor/iced_winit-0.14.1/src/lib.rs
-index fe3269c..c5a8862 100644
+index fe3269c..ca3557c 100644
 --- a/pristine/iced_winit-0.14.1/src/lib.rs
 +++ b/vendor/iced_winit-0.14.1/src/lib.rs
-@@ -36,6 +36,10 @@ mod window;
+@@ -30,12 +30,19 @@ pub mod clipboard;
+ pub mod conversion;
+ 
+ mod error;
++// doyen patch (ADR-0281): Windows IME anchor.
++#[cfg(target_os = "windows")]
++mod ime_area;
+ mod proxy;
+ mod window;
+ 
  pub use clipboard::Clipboard;
  pub use error::Error;
  pub use proxy::Proxy;
@@ -1187,7 +1303,7 @@ index fe3269c..c5a8862 100644
  
  use crate::core::mouse;
  use crate::core::renderer;
-@@ -64,6 +68,10 @@ use std::mem::ManuallyDrop;
+@@ -64,6 +71,10 @@ use std::mem::ManuallyDrop;
  use std::slice;
  use std::sync::Arc;
  
@@ -1198,7 +1314,7 @@ index fe3269c..c5a8862 100644
  /// Runs a [`Program`] with the provided settings.
  pub fn run<P>(program: P) -> Result<(), Error>
  where
-@@ -278,8 +286,8 @@ where
+@@ -278,8 +289,8 @@ where
                  let poll = self.instance.as_mut().poll(&mut self.context);
  
                  match poll {
@@ -1209,7 +1325,7 @@ index fe3269c..c5a8862 100644
                              Control::ChangeFlow(flow) => {
                                  use winit::event_loop::ControlFlow;
  
-@@ -559,8 +567,8 @@ async fn run_instance<P>(
+@@ -559,8 +570,8 @@ async fn run_instance<P>(
  
      'next_event: loop {
          // Empty the queue if possible
@@ -1220,7 +1336,7 @@ index fe3269c..c5a8862 100644
          } else {
              event_receiver.next().await
          };
-@@ -717,7 +725,7 @@ async fn run_instance<P>(
+@@ -717,7 +728,7 @@ async fn run_instance<P>(
                  match event {
                      event::Event::NewEvents(event::StartCause::Init) => {
                          for (_id, window) in window_manager.iter_mut() {
@@ -1229,7 +1345,7 @@ index fe3269c..c5a8862 100644
                          }
                      }
                      event::Event::NewEvents(
-@@ -726,11 +734,11 @@ async fn run_instance<P>(
+@@ -726,11 +737,11 @@ async fn run_instance<P>(
                          let now = Instant::now();
  
                          for (_id, window) in window_manager.iter_mut() {
@@ -1246,7 +1362,7 @@ index fe3269c..c5a8862 100644
                              }
                          }
  
-@@ -768,6 +776,61 @@ async fn run_instance<P>(
+@@ -768,6 +779,61 @@ async fn run_instance<P>(
                          event: event::WindowEvent::RedrawRequested,
                          ..
                      } => {
@@ -1308,7 +1424,7 @@ index fe3269c..c5a8862 100644
                          let Some(mut current_compositor) = compositor.as_mut()
                          else {
                              continue;
-@@ -782,11 +845,6 @@ async fn run_instance<P>(
+@@ -782,11 +848,6 @@ async fn run_instance<P>(
                          let physical_size = window.state.physical_size();
                          let mut logical_size = window.state.logical_size();
  
@@ -1320,7 +1436,7 @@ index fe3269c..c5a8862 100644
                          // Window was resized between redraws
                          if window.surface_version
                              != window.state.surface_version()
-@@ -907,7 +965,7 @@ async fn run_instance<P>(
+@@ -907,7 +968,7 @@ async fn run_instance<P>(
                                          continue;
                                      }
  
@@ -1329,7 +1445,7 @@ index fe3269c..c5a8862 100644
                                  }
  
                                  let Some(next_compositor) = compositor.as_mut()
-@@ -947,6 +1005,11 @@ async fn run_instance<P>(
+@@ -947,6 +1008,11 @@ async fn run_instance<P>(
                          };
                          interact_span.finish();
  
@@ -1341,7 +1457,7 @@ index fe3269c..c5a8862 100644
                          let draw_span = debug::draw(id);
                          interface.draw(
                              &mut window.renderer,
-@@ -987,6 +1050,9 @@ async fn run_instance<P>(
+@@ -987,6 +1053,9 @@ async fn run_instance<P>(
                              || window.raw.pre_present_notify(),
                          ) {
                              Ok(()) => {
@@ -1351,7 +1467,7 @@ index fe3269c..c5a8862 100644
                                  present_span.finish();
                              }
                              Err(error) => match error {
-@@ -1017,7 +1083,7 @@ async fn run_instance<P>(
+@@ -1017,7 +1086,7 @@ async fn run_instance<P>(
                                          );
                                      }
  
@@ -1360,7 +1476,7 @@ index fe3269c..c5a8862 100644
                                  }
                                  _ => {
                                      present_span.finish();
-@@ -1031,7 +1097,7 @@ async fn run_instance<P>(
+@@ -1031,7 +1100,7 @@ async fn run_instance<P>(
                                      for (_id, window) in
                                          window_manager.iter_mut()
                                      {
@@ -1369,7 +1485,7 @@ index fe3269c..c5a8862 100644
                                      }
                                  }
                              },
-@@ -1063,8 +1129,15 @@ async fn run_instance<P>(
+@@ -1063,8 +1132,15 @@ async fn run_instance<P>(
                          };
  
                          match window_event {
@@ -1387,7 +1503,7 @@ index fe3269c..c5a8862 100644
                              }
                              winit::event::WindowEvent::ThemeChanged(theme) => {
                                  let mode = conversion::theme_mode(theme);
-@@ -1251,7 +1324,7 @@ async fn run_instance<P>(
+@@ -1251,7 +1327,7 @@ async fn run_instance<P>(
                              }
  
                              for (_id, window) in window_manager.iter_mut() {
@@ -1396,7 +1512,7 @@ index fe3269c..c5a8862 100644
                              }
                          }
  
-@@ -1681,7 +1754,7 @@ fn run_action<'a, P, C>(
+@@ -1681,7 +1757,7 @@ fn run_action<'a, P, C>(
              }
              window::Action::RedrawAll => {
                  for (_id, window) in window_manager.iter_mut() {
@@ -1405,7 +1521,7 @@ index fe3269c..c5a8862 100644
                  }
              }
              window::Action::RelayoutAll => {
-@@ -1696,7 +1769,7 @@ fn run_action<'a, P, C>(
+@@ -1696,7 +1772,7 @@ fn run_action<'a, P, C>(
                          );
                      }
  
@@ -1414,7 +1530,7 @@ index fe3269c..c5a8862 100644
                  }
              }
          },
-@@ -1802,7 +1875,7 @@ fn run_action<'a, P, C>(
+@@ -1802,7 +1878,7 @@ fn run_action<'a, P, C>(
                      ),
                  );
  
@@ -1518,7 +1634,7 @@ index 8db3669..e262838 100644
                      if self.theme.is_none() {
                          self.style = program.style(&self.default_theme);
 diff --git a/pristine/iced_winit-0.14.1/src/window.rs b/vendor/iced_winit-0.14.1/src/window.rs
-index 24d6356..d81d8be 100644
+index 24d6356..9ab31af 100644
 --- a/pristine/iced_winit-0.14.1/src/window.rs
 +++ b/vendor/iced_winit-0.14.1/src/window.rs
 @@ -17,13 +17,169 @@ use crate::core::{
@@ -1734,3 +1850,15 @@ index 24d6356..d81d8be 100644
          match redraw_request {
              RedrawRequest::NextFrame => {
                  self.raw.request_redraw();
+@@ -288,6 +477,11 @@ where
+                 LogicalPosition::new(cursor.x, cursor.y),
+                 LogicalSize::new(cursor.width, cursor.height),
+             );
++            // doyen patch (ADR-0281): winit anchors the composition under
++            // the caret cell, so a candidate window flipped above it covers
++            // the caret row; anchor it at the cell's top instead.
++            #[cfg(target_os = "windows")]
++            crate::ime_area::align_to_caret_cell(&self.raw, cursor);
+             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
+ 
+             self.ime_state = Some((cursor, purpose));

@@ -3517,11 +3517,7 @@ fn project_target_label(
 #[derive(Debug, Clone)]
 enum ProjectBrowseTarget {
     Wsl(String),
-    Ssh {
-        host: String,
-        user: String,
-        port: u16,
-    },
+    Ssh(muxdock_platform::fs_browse::ssh::SshTarget),
 }
 
 fn project_browse_target(
@@ -3546,29 +3542,21 @@ fn project_browse_target(
                     let resolved = muxdock_core::ssh_config::list_hosts()
                         .into_iter()
                         .find(|candidate| candidate.alias == *alias);
-                    Ok(ProjectBrowseTarget::Ssh {
-                        host: resolved
-                            .as_ref()
-                            .and_then(|candidate| candidate.host.clone())
-                            .unwrap_or_else(|| alias.clone()),
-                        user: resolved
-                            .as_ref()
-                            .and_then(|candidate| candidate.user.clone())
-                            .unwrap_or_default(),
-                        port: port
-                            .or_else(|| resolved.as_ref().and_then(|candidate| candidate.port))
-                            .unwrap_or(22),
-                    })
+                    Ok(ProjectBrowseTarget::Ssh(
+                        muxdock_platform::fs_browse::ssh::SshTarget::from_alias(
+                            alias,
+                            *port,
+                            resolved.as_ref(),
+                        ),
+                    ))
                 }
                 muxdock_core::project_catalog::SshConnectionSpec::Manual {
                     hostname,
                     user,
                     port,
-                } => Ok(ProjectBrowseTarget::Ssh {
-                    host: hostname.clone(),
-                    user: user.clone(),
-                    port: port.unwrap_or(22),
-                }),
+                } => Ok(ProjectBrowseTarget::Ssh(
+                    muxdock_platform::fs_browse::ssh::SshTarget::manual(hostname, user, *port),
+                )),
             }
         }
     }
@@ -4559,7 +4547,8 @@ enum Message {
     },
     /// Independent UI deadline check for an in-flight room creation.
     LiveShareStartWatchdog,
-    /// Copy the current bearer invite to the system clipboard.
+    /// Copy the session's browser link to the system clipboard: the host's
+    /// current invite, or the invite a relay joined with (ADR-0279).
     LiveShareCopyInvite(usize),
     /// Rotate the join token without disconnecting existing viewers.
     LiveShareRevokeInvite(usize),
@@ -5592,6 +5581,7 @@ async fn run_agent_bridge_self_test() -> Result<String, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LiveShareMenuState {
+    NotShareable,
     Idle,
     Connecting,
     Active { viewers: usize, active: usize },
@@ -5603,6 +5593,11 @@ enum LiveShareMenuState {
 }
 
 fn live_share_menu_state(session: &TerminalSession) -> LiveShareMenuState {
+    // A shared-project tab's session runs on the project's Host: this
+    // MuxDock has nothing to share, so the menu offers no Live Share item.
+    if session.project_share.is_some() {
+        return LiveShareMenuState::NotShareable;
+    }
     if let Some(controller) = &session.join_share {
         return match controller.display().phase {
             live_share::JoinSharePhase::Active => LiveShareMenuState::RelayActive,
@@ -5629,6 +5624,36 @@ fn live_share_menu_state(session: &TerminalSession) -> LiveShareMenuState {
         }
         live_share::HostSharePhase::Ended(reason) => LiveShareMenuState::Ended(reason),
     }
+}
+
+/// The Live Share line of a session's dock card. Viewer presence and the
+/// share's phase change on the relay task, which only wakes the UI, so a
+/// repaint compares this with the cached card (ADR-0280).
+fn live_share_dock_status(
+    session: &TerminalSession,
+) -> Option<muxdock_core::agent_dock::LiveShareStatus> {
+    use muxdock_core::agent_dock::LiveShareStatus;
+    if let Some(controller) = &session.join_share {
+        return Some(match controller.phase() {
+            live_share::JoinSharePhase::Active => LiveShareStatus::RelayConnected,
+            live_share::JoinSharePhase::Reconnecting { .. } => LiveShareStatus::Connecting,
+            live_share::JoinSharePhase::Ended(_) => LiveShareStatus::RelayEnded,
+        });
+    }
+    if session.live_share_connecting {
+        return Some(LiveShareStatus::Connecting);
+    }
+    session.live_share.as_ref().map(|controller| {
+        let display = controller.display();
+        match display.phase {
+            live_share::HostSharePhase::Active => LiveShareStatus::Sharing {
+                connected_viewers: display.viewer_count,
+                active_viewers: display.active_viewer_count,
+            },
+            live_share::HostSharePhase::Reconnecting { .. } => LiveShareStatus::Connecting,
+            live_share::HostSharePhase::Ended(_) => LiveShareStatus::SharingEnded,
+        }
+    })
 }
 
 fn local_codex_context_percent(session: &TerminalSession) -> Option<u8> {
@@ -7157,6 +7182,7 @@ fn terminal_context_menu_items(
         separator_after: true,
     });
     match live_share {
+        LiveShareMenuState::NotShareable => {}
         LiveShareMenuState::Idle => {
             items.push(muxdock_ui::ContextMenuItem {
                 label: muxdock_ui::i18n::tr("Share current session").into(),
@@ -7268,6 +7294,13 @@ fn terminal_context_menu_items(
                     separator_after: false,
                 },
                 muxdock_ui::ContextMenuItem {
+                    label: muxdock_ui::i18n::tr("Copy browser link").into(),
+                    shortcut: None,
+                    enabled: true,
+                    on_activate: Message::LiveShareCopyInvite(sidx),
+                    separator_after: false,
+                },
+                muxdock_ui::ContextMenuItem {
                     label: muxdock_ui::i18n::tr("Disconnect relay").into(),
                     shortcut: None,
                     enabled: true,
@@ -7284,6 +7317,13 @@ fn terminal_context_menu_items(
                     shortcut: None,
                     enabled: false,
                     on_activate: Message::Noop,
+                    separator_after: false,
+                },
+                muxdock_ui::ContextMenuItem {
+                    label: muxdock_ui::i18n::tr("Copy browser link").into(),
+                    shortcut: None,
+                    enabled: true,
+                    on_activate: Message::LiveShareCopyInvite(sidx),
                     separator_after: false,
                 },
                 muxdock_ui::ContextMenuItem {
@@ -12809,6 +12849,10 @@ impl MuxDockApp {
             self.flash("session is no longer available");
             return Task::none();
         };
+        if session.project_share.is_some() {
+            self.flash("共享工程会话在主机上运行，不能从这里共享");
+            return Task::none();
+        }
         if session.pty.is_none() {
             self.flash("a relayed session cannot be shared again");
             return Task::none();
@@ -13214,13 +13258,18 @@ impl MuxDockApp {
 
     fn copy_live_share_invite(&mut self, session_idx: usize) {
         self.dismiss_visible_context_menu_for_session(session_idx);
+        // A relay copies the link it joined with, so a viewer can pass the
+        // session on as the host can (ADR-0279).
         let result = self
             .sessions
             .get(session_idx)
             .and_then(Option::as_ref)
-            .and_then(|session| session.live_share.as_ref())
-            .ok_or_else(|| "this session is not being shared".to_owned())
-            .and_then(live_share::HostShareController::clipboard_text)
+            .and_then(|session| match (&session.join_share, &session.live_share) {
+                (Some(relay), _) => Some(Ok(relay.clipboard_text())),
+                (None, Some(host)) => Some(host.clipboard_text()),
+                (None, None) => None,
+            })
+            .unwrap_or_else(|| Err("this session is not being shared".to_owned()))
             .and_then(|link| set_clipboard_text(&link, "session browser link"));
         match result {
             Ok(()) => self.flash("session browser link copied"),
@@ -16799,6 +16848,21 @@ impl MuxDockApp {
         self.agent_dock_entries = self.build_agent_dock_entries();
     }
 
+    /// Whether a cached dock card no longer shows what its session reports:
+    /// the Codex context read from the screen, or a Live Share line whose
+    /// viewers or phase changed on the relay task (ADR-0280).
+    fn agent_dock_entries_stale(&self) -> bool {
+        self.agent_dock_entries.iter().any(|entry| {
+            self.sessions
+                .get(entry.session_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|session| {
+                    entry.context_used_percent != local_codex_context_percent(session)
+                        || entry.live_share != live_share_dock_status(session)
+                })
+        })
+    }
+
     fn build_agent_dock_entries(&self) -> Vec<AgentDockEntry> {
         let mut entries = Vec::new();
         for (idx, slot) in self.sessions.iter().enumerate() {
@@ -16984,39 +17048,7 @@ impl MuxDockApp {
                 None => None,
             };
 
-            let live_share = match &join_display {
-                Some(display) => Some(match display.phase {
-                    live_share::JoinSharePhase::Active => {
-                        muxdock_core::agent_dock::LiveShareStatus::RelayConnected
-                    }
-                    live_share::JoinSharePhase::Reconnecting { .. } => {
-                        muxdock_core::agent_dock::LiveShareStatus::Connecting
-                    }
-                    live_share::JoinSharePhase::Ended(_) => {
-                        muxdock_core::agent_dock::LiveShareStatus::RelayEnded
-                    }
-                }),
-                None if session.live_share_connecting => {
-                    Some(muxdock_core::agent_dock::LiveShareStatus::Connecting)
-                }
-                None => session.live_share.as_ref().map(|controller| {
-                    let display = controller.display();
-                    match display.phase {
-                        live_share::HostSharePhase::Active => {
-                            muxdock_core::agent_dock::LiveShareStatus::Sharing {
-                                connected_viewers: display.viewer_count,
-                                active_viewers: display.active_viewer_count,
-                            }
-                        }
-                        live_share::HostSharePhase::Reconnecting { .. } => {
-                            muxdock_core::agent_dock::LiveShareStatus::Connecting
-                        }
-                        live_share::HostSharePhase::Ended(_) => {
-                            muxdock_core::agent_dock::LiveShareStatus::SharingEnded
-                        }
-                    }
-                }),
-            };
+            let live_share = live_share_dock_status(session);
 
             let local_effort = self.dock_effort_for_session(idx, session, &stats);
             // A relayed session deliberately retains DockTarget::Unsupported;
@@ -17260,18 +17292,7 @@ impl MuxDockApp {
                 ]);
                 if rebuild_joined_metadata {
                     self.rebuild_agent_dock_entries();
-                } else if dock_visible
-                    && (live_status_changed
-                        || self.agent_dock_entries.iter().any(|entry| {
-                            self.sessions
-                                .get(entry.session_idx)
-                                .and_then(Option::as_ref)
-                                .is_some_and(|session| {
-                                    entry.context_used_percent
-                                        != local_codex_context_percent(session)
-                                })
-                        }))
-                {
+                } else if dock_visible && (live_status_changed || self.agent_dock_entries_stale()) {
                     self.agent_dock_entries = self.build_agent_dock_entries();
                 }
                 task
@@ -24520,12 +24541,17 @@ impl MuxDockApp {
                 .filter_map(|(&id, win)| win.occlusion_target.map(|target| (id, target)))
                 .collect(),
         };
-        let window_occlusion_sub = if window_occlusion_inputs.windows.is_empty() {
-            Subscription::none()
-        } else {
-            Subscription::run_with(window_occlusion_inputs, window_occlusion_stream)
-                .map(Message::WindowOcclusionChanged)
-        };
+        // A UI test instance (ADR-0268) never counts itself as covered: it
+        // runs behind the user's own windows, and its screenshots and click
+        // targets come from the frames it draws. Without samples the redraw
+        // cache stays empty (visible) and `is_occluded` stays false.
+        let window_occlusion_sub =
+            if window_occlusion_inputs.windows.is_empty() || ui_test::enabled() {
+                Subscription::none()
+            } else {
+                Subscription::run_with(window_occlusion_inputs, window_occlusion_stream)
+                    .map(Message::WindowOcclusionChanged)
+            };
 
         // 1. PTY wakeup — always on. iced identifies this Subscription by
         //    the `redraw_signal::stream` function pointer's TypeId; the
@@ -24971,9 +24997,7 @@ impl MuxDockApp {
                             Err("WSL is only available on Windows".to_string())
                         }
                     }
-                    ProjectBrowseTarget::Ssh { host, user, port } => {
-                        let target =
-                            muxdock_platform::fs_browse::ssh::SshTarget { host, user, port };
+                    ProjectBrowseTarget::Ssh(target) => {
                         let mut source =
                             muxdock_platform::fs_browse::ssh::SshDirSource::new(target, None);
                         source
@@ -25061,7 +25085,8 @@ impl MuxDockApp {
             }
             PickerKind::Ssh => {
                 use muxdock_core::project_view::SshMode;
-                let (host, user, port, password) = match state.ssh.mode.0 {
+                use muxdock_platform::fs_browse::ssh::SshTarget;
+                let target = match state.ssh.mode.0 {
                     SshMode::Alias => {
                         let Some(idx) = state.ssh.alias_idx else {
                             return Task::none();
@@ -25069,33 +25094,22 @@ impl MuxDockApp {
                         let Some(a) = state.ssh.aliases.get(idx) else {
                             return Task::none();
                         };
-                        (
-                            a.host.clone().unwrap_or_else(|| a.alias.clone()),
-                            a.user.clone().unwrap_or_default(),
-                            a.port.unwrap_or(22),
-                            if state.ssh.password.is_empty() {
-                                None
-                            } else {
-                                Some(state.ssh.password.clone())
-                            },
-                        )
+                        SshTarget::from_alias(&a.alias, None, Some(a))
                     }
-                    SshMode::Manual => (
-                        state.ssh.host.clone(),
-                        state.ssh.user.trim().to_string(),
-                        state.ssh.port.trim().parse().unwrap_or(22),
-                        if state.ssh.password.is_empty() {
-                            None
-                        } else {
-                            Some(state.ssh.password.clone())
-                        },
+                    SshMode::Manual => SshTarget::manual(
+                        &state.ssh.host,
+                        &state.ssh.user,
+                        state.ssh.port.trim().parse().ok(),
                     ),
+                };
+                let password = if state.ssh.password.is_empty() {
+                    None
+                } else {
+                    Some(state.ssh.password.clone())
                 };
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let target =
-                                muxdock_platform::fs_browse::ssh::SshTarget { host, user, port };
                             let mut src = muxdock_platform::fs_browse::ssh::SshDirSource::new(
                                 target, password,
                             );
@@ -29792,6 +29806,88 @@ mod tests {
             item.label == "Restart session sharing"
                 && matches!(item.on_activate, Message::LiveShareStart(7))
         }));
+    }
+
+    /// A relay tab driven by a test-only share controller.
+    fn relay_dock_session(join: live_share::JoinShareController) -> TerminalSession {
+        let screen = Arc::new(Mutex::new(muxdock_core::vt::ScreenBuffer::new(
+            muxdock_core::vt::ScreenSize { cols: 80, rows: 24 },
+        )));
+        TerminalSession {
+            terminal_runtime: session::TerminalRuntime::new(Arc::clone(&screen)),
+            screen,
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            profile_id: String::new(),
+            profile_name: "relay".into(),
+            tool: muxdock_core::tool::ToolKind::Shell,
+            cwd: String::new(),
+            program: String::new(),
+            adapter: Arc::new(Mutex::new(AgentAdapter::Shell)),
+            pty: None,
+            exited: Arc::new(AtomicBool::new(false)),
+            exit_watch_armed: true,
+            session_entry_id: None,
+            dock_target: dock_target_from_project(None),
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            activity: Arc::new(session::SessionActivity::default()),
+            exit_state: None,
+            relaunch: None,
+            live_share: None,
+            live_share_connecting: false,
+            join_share: Some(join),
+            project_share: None,
+        }
+    }
+
+    /// Viewer presence and the share's phase change on the relay task, which
+    /// only wakes the UI. The repaint must see that the cached card is out of
+    /// date: before ADR-0280 a host card read "waiting for viewers" with two
+    /// viewers connected, while its tab read [Shared:2].
+    #[test]
+    fn dock_card_notices_live_share_changes_made_on_the_relay_task() {
+        use muxdock_core::agent_dock::LiveShareStatus;
+        let card = |app: &MuxDockApp| {
+            app.agent_dock_entries
+                .iter()
+                .find(|entry| entry.session_idx == 0)
+                .and_then(|entry| entry.live_share.clone())
+        };
+        let mut app = MuxDockApp::new_inner();
+        app.scheduled_inputs.clear();
+        let join = live_share::JoinShareController::detached_for_test();
+        app.sessions.push(Some(relay_dock_session(join.clone())));
+        app.rebuild_agent_dock_entries();
+        assert_eq!(card(&app), Some(LiveShareStatus::RelayConnected));
+        assert!(!app.agent_dock_entries_stale());
+
+        join.set_phase_for_test(live_share::JoinSharePhase::Ended("host left".to_owned()));
+        assert!(app.agent_dock_entries_stale());
+        app.agent_dock_entries = app.build_agent_dock_entries();
+        assert_eq!(card(&app), Some(LiveShareStatus::RelayEnded));
+        assert!(!app.agent_dock_entries_stale());
+    }
+
+    #[test]
+    fn terminal_context_menu_lets_a_relay_copy_the_browser_link() {
+        let copies_link = |state: LiveShareMenuState| {
+            terminal_context_menu_items(7, false, muxdock_platform::WINDOWS_HINTS, state, None)
+                .iter()
+                .any(|item| {
+                    item.label == "Copy browser link"
+                        && item.enabled
+                        && matches!(item.on_activate, Message::LiveShareCopyInvite(7))
+                })
+        };
+
+        assert!(copies_link(LiveShareMenuState::RelayActive));
+        assert!(copies_link(LiveShareMenuState::RelayReconnecting {
+            attempt: 2,
+            reason: "network changed".to_owned(),
+        }));
+        // An ended room admits no one, so its link is not offered.
+        assert!(!copies_link(LiveShareMenuState::RelayEnded(
+            "host unavailable".to_owned()
+        )));
     }
 
     #[test]

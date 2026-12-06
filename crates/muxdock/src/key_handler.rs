@@ -778,6 +778,23 @@ impl MuxDockApp {
             return Task::none();
         }
 
+        // A shared-project tab whose run is over (the session stopped on the
+        // Host, or the Host now runs a newer run of it): Enter continues it
+        // in this same tab, never a new one (ADR-0278). Other keys could not
+        // reach a run that is over, so they are swallowed.
+        if let Some(sidx) = self.focused_session_idx()
+            && let Some(Some(session)) = self.sessions.get(sidx)
+            && let Some(project) = session.project_share.as_ref()
+            && project.revive_plan().is_some()
+        {
+            if matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) {
+                return Task::done(Message::SharedProject(
+                    crate::shared_project::Action::Revive(sidx),
+                ));
+            }
+            return Task::none();
+        }
+
         // A shared-project tab whose connection is down: Enter retries now
         // with the saved credential instead of waiting for the next attempt
         // (ADR-0230). A connected tab that may not type: Enter asks for its

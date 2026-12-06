@@ -886,8 +886,8 @@ fn zh_cn(source: &str) -> Option<&'static str> {
         "Open this file?" => "打开此文件？",
         "Couldn’t open this folder" => "无法打开此文件夹",
         "Check the SSH destination above" => "请检查上方的 SSH 目标",
-        "Folder browsing supports HostName, User, Port, default keys, and password retry only." => {
-            "文件夹浏览仅支持 HostName、User、Port、默认密钥和密码重试。"
+        "Type user@host[:port], or put other SSH options in ~/.ssh/config and choose that host." => {
+            "请输入 user@host[:port]；其他 SSH 选项请写入 ~/.ssh/config，再选择该主机。"
         }
         "Paste or type a valid folder, or choose one below." => {
             "粘贴或输入有效目录，也可以从下方选择。"

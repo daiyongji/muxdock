@@ -1,5 +1,25 @@
 [
   {
+    "version": "0.1.39",
+    "date": "2026-12-06",
+    "en": [
+      "SSH folder browsing (adding a project, choosing a location) now logs in through the system OpenSSH client first, as the terminal does, so ssh-agent, IdentityFile, ProxyJump and known_hosts from ~/.ssh/config apply. Hosts that accept your public key no longer ask for a username and password. The built-in client remains as a fallback and now signs RSA keys with SHA-2, which OpenSSH 8.8 and later require.",
+      "Windows: input method candidates (for example Microsoft Pinyin) open just below or above the caret row, and no longer cover the input line near the bottom of the screen.",
+      "Live Share: a MuxDock that joined a share can copy the browser link from its tab's right-click menu.",
+      "Live Share: the Agent card shows viewer and connection changes at once, and no longer reads \"waiting for viewers\" while viewers are connected.",
+      "A joined Live Share tab whose host window is wider than the pane fills the space above the host's screen with history, so the input line stays at the bottom of the pane.",
+      "Shared projects: press Enter in a tab whose run has ended to continue the session in that tab, instead of opening a second tab from the shared-project window."
+    ],
+    "zh": [
+      "SSH 文件夹浏览（添加项目、选择位置）先用系统 OpenSSH 登录，和终端一致，~/.ssh/config 里的 ssh-agent、IdentityFile、ProxyJump 和 known_hosts 都会生效。已配置公钥的主机不再要求输入用户名和密码。内置客户端保留作后备，RSA 密钥改用 SHA-2 签名（OpenSSH 8.8 及以上要求）。",
+      "Windows：输入法候选框（如微软拼音）紧贴光标所在行的下方或上方弹出，在屏幕底部时不再盖住输入行。",
+      "Live Share：加入共享的 MuxDock 可以在标签页右键菜单里复制浏览器链接。",
+      "Live Share：Agent 卡片会立即显示查看者和连接状态的变化，有人查看时不再显示「正在等待查看者」。",
+      "加入的 Live Share 标签页：主机窗口比面板更宽时，主机画面上方用历史内容填满，输入行停在面板底部。",
+      "共享工程：在运行已结束的标签页里按回车，就在这个标签页里续接会话，不再从共享工程窗口另开一个标签页。"
+    ]
+  },
+  {
     "version": "0.1.38",
     "date": "2026-12-05",
     "en": [

@@ -6,8 +6,8 @@ use muxdock_platform::SecretStore;
 use muxdock_project_client::{ClientConnection, ClientHandle, ClientOptions, connect_endpoint};
 use muxdock_project_proto::{
     api::{
-        ApiError, ApiResult, Command, ErrorCode, Event, ParticipantDto, ProjectDto, SessionDto,
-        SessionStatus,
+        ApiError, ApiResult, Command, ErrorCode, Event, ParticipantDto, ParticipantRole,
+        ProjectDto, SessionDto, SessionStatus,
     },
     crypto::{KeyPair, host_id},
     invite::ProjectInvite,
@@ -97,6 +97,9 @@ pub struct ProjectConnection {
     reclaims: Mutex<HashMap<String, (String, u64)>>,
     /// Numbers keystrokes and resizes in send order (ADR-0263).
     sent_operations: AtomicU64,
+    /// Sessions a tab is resuming or reopening right now, so a second Enter
+    /// sends nothing and the tab footer says it is under way (ADR-0278).
+    reviving: Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for ProjectConnection {
@@ -186,6 +189,9 @@ impl ProjectTerminal {
     /// The full status line shown under the tab when something needs the
     /// user's attention; the title suffix alone is cut off (ADR-0230).
     pub fn notice(&self) -> Option<(String, muxdock_ui::FooterTone)> {
+        if self.connection.reviving(self.session_id()) {
+            return Some(("正在继续这个会话…".into(), muxdock_ui::FooterTone::Quiet));
+        }
         let snapshot = self.connection.snapshot();
         project_notice(&snapshot, self.session_id(), self.run_id())
             .or_else(|| {
@@ -237,6 +243,15 @@ impl ProjectTerminal {
             },
             snapshot.upload_max_bytes,
         ))
+    }
+    /// What Enter does on this tab when its run is over, or `None` while it
+    /// shows the live run or the project is offline (ADR-0278).
+    pub fn revive_plan(&self) -> Option<RevivePlan> {
+        revive_plan(
+            &self.connection.snapshot(),
+            self.session_id(),
+            self.run_id(),
+        )
     }
     /// True while the project connection is down, so Enter means "retry".
     pub fn offline(&self) -> bool {
@@ -293,29 +308,31 @@ fn project_notice(
     run_id: &str,
 ) -> Option<(String, muxdock_ui::FooterTone)> {
     use muxdock_ui::FooterTone;
-    if let Some(session) = snapshot
-        .sessions
-        .iter()
-        .find(|session| session.session_id == session_id)
+    // Offline first: the session list is stale then, and Enter reconnects.
+    if snapshot.online
+        && let Some(session) = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
     {
-        if session.run_id != run_id {
-            return Some((
-                "主机上这个会话已重新开始，这里显示的是旧的那次运行。请在「共享工程」窗口里重新打开它。"
-                    .into(),
-                FooterTone::Warning,
-            ));
-        }
-        match session.status {
-            SessionStatus::Exited | SessionStatus::Archived => {
-                return Some(("主机上这个会话已结束。".into(), FooterTone::Quiet));
+        let what = match session.status {
+            SessionStatus::Exited | SessionStatus::Archived => Some("主机上这个会话已结束"),
+            SessionStatus::Interrupted => Some("主机上这个会话已中断"),
+            SessionStatus::Starting | SessionStatus::Running => {
+                (session.run_id != run_id).then_some("主机上这个会话已重新开始")
             }
-            SessionStatus::Interrupted => {
-                return Some((
-                    "主机上这个会话已中断，可在「共享工程」窗口里恢复。".into(),
+        };
+        if let Some(what) = what {
+            return Some(match revive_plan(snapshot, session_id, run_id) {
+                Some(RevivePlan::Open(_) | RevivePlan::Resume(_)) => (
+                    format!("{what}，按 Enter 在这里继续。"),
                     FooterTone::Warning,
-                ));
-            }
-            SessionStatus::Starting | SessionStatus::Running => {}
+                ),
+                Some(RevivePlan::Unavailable(why)) => {
+                    (format!("{what}。{why}。"), FooterTone::Quiet)
+                }
+                None => (format!("{what}。"), FooterTone::Quiet),
+            });
         }
     }
     if !snapshot.online {
@@ -338,6 +355,57 @@ fn project_notice(
         .error
         .as_ref()
         .map(|error| (error.clone(), FooterTone::Warning))
+}
+
+/// What Enter does on a shared-project tab whose run is over (ADR-0278).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevivePlan {
+    /// The Host runs a newer run of this session: show that one in the tab.
+    Open(SessionDto),
+    /// The session stopped and this participant may resume it.
+    Resume(SessionDto),
+    /// The session stopped and this participant cannot resume it; why.
+    Unavailable(&'static str),
+}
+
+/// What Enter should do on a tab showing `run_id` of `session_id`. `None`
+/// while that run is the live one, or while the project is offline (Enter
+/// reconnects then). The rules for resuming match the window's 续接 button.
+fn revive_plan(snapshot: &ProjectSnapshot, session_id: &str, run_id: &str) -> Option<RevivePlan> {
+    if !snapshot.online {
+        return None;
+    }
+    let session = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.session_id == session_id)?;
+    if matches!(
+        session.status,
+        SessionStatus::Starting | SessionStatus::Running
+    ) {
+        return (session.run_id != run_id).then(|| RevivePlan::Open(session.clone()));
+    }
+    let why = match snapshot.participant.as_ref() {
+        None => Some("还没取到你在这个工程里的身份，暂时不能续接"),
+        Some(me) if session.owner_id != me.participant_id => Some("只有发起这个会话的人能续接"),
+        Some(me) if me.role != ParticipantRole::Engineer => Some("旁观成员不能续接会话"),
+        Some(_) if session.native_session_id.is_none() => {
+            Some("主机没有记下这个会话的 ID，不能续接")
+        }
+        Some(_)
+            if snapshot
+                .project
+                .as_ref()
+                .is_some_and(|project| project.draining) =>
+        {
+            Some("主机正在维护，暂时不能续接")
+        }
+        Some(_) => None,
+    };
+    Some(why.map_or_else(
+        || RevivePlan::Resume(session.clone()),
+        RevivePlan::Unavailable,
+    ))
 }
 
 /// Status line for a connected tab that may not type in `session_id`.
@@ -542,6 +610,23 @@ impl Write for ProjectWriter {
 impl ProjectConnection {
     pub fn retry_connection(&self) {
         self.retry.notify_one();
+    }
+    /// Mark `session_id` as being resumed or reopened from its tab; false
+    /// when it already is, so a second Enter sends nothing (ADR-0278).
+    pub fn begin_revive(&self, session_id: &str) -> bool {
+        let started = self
+            .reviving
+            .lock_or_recover()
+            .insert(session_id.to_owned());
+        crate::redraw_signal::notify();
+        started
+    }
+    pub fn end_revive(&self, session_id: &str) {
+        self.reviving.lock_or_recover().remove(session_id);
+        crate::redraw_signal::notify();
+    }
+    fn reviving(&self, session_id: &str) -> bool {
+        self.reviving.lock_or_recover().contains(session_id)
     }
     pub fn snapshot(&self) -> ProjectSnapshot {
         self.state.lock_or_recover().clone()
@@ -1126,6 +1211,7 @@ async fn establish(
         retry: Notify::new(),
         reclaims: Mutex::new(HashMap::new()),
         sent_operations: AtomicU64::new(0),
+        reviving: Mutex::new(std::collections::HashSet::new()),
     });
     connection.refresh().await?;
     tokio::spawn(maintain(
@@ -1415,14 +1501,47 @@ mod tests {
         );
         assert_eq!(tone, FooterTone::Error);
 
+        // The Host runs a newer run: Enter shows it in this tab (ADR-0278).
         let restarted = project_notice(&online, "session-1", "run-0").unwrap();
-        assert!(restarted.0.contains("旧的那次运行"), "{}", restarted.0);
+        assert_eq!(
+            restarted,
+            (
+                "主机上这个会话已重新开始，按 Enter 在这里继续。".into(),
+                FooterTone::Warning
+            )
+        );
 
+        // Stopped, and nobody here may resume it: the footer says why.
         let mut ended = online.clone();
         ended.sessions[0].status = SessionStatus::Exited;
         assert_eq!(
-            project_notice(&ended, "session-1", "run-1").unwrap().1,
-            FooterTone::Quiet
+            project_notice(&ended, "session-1", "run-1").unwrap(),
+            (
+                "主机上这个会话已结束。还没取到你在这个工程里的身份，暂时不能续接。".into(),
+                FooterTone::Quiet
+            )
+        );
+        // Stopped and resumable by its owner: Enter continues it here.
+        ended.participant = Some(owner());
+        ended.sessions[0].native_session_id = Some("native-1".into());
+        assert_eq!(
+            project_notice(&ended, "session-1", "run-1").unwrap(),
+            (
+                "主机上这个会话已结束，按 Enter 在这里继续。".into(),
+                FooterTone::Warning
+            )
+        );
+        // Offline wins: the session list is stale and Enter reconnects.
+        let stale = ProjectSnapshot {
+            online: false,
+            reconnecting: true,
+            ..ended
+        };
+        assert!(
+            project_notice(&stale, "session-1", "run-1")
+                .unwrap()
+                .0
+                .contains("正在自动重连")
         );
 
         let broken = ProjectSnapshot {
@@ -1432,6 +1551,168 @@ mod tests {
         assert_eq!(
             project_notice(&broken, "session-1", "run-1").unwrap(),
             ("invalid terminal bootstrap".into(), FooterTone::Warning)
+        );
+    }
+
+    fn owner() -> ParticipantDto {
+        ParticipantDto {
+            participant_id: "owner-1".into(),
+            project_id: "project-1".into(),
+            nickname: "Engineer".into(),
+            role: ParticipantRole::Engineer,
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn enter_on_a_finished_run_reopens_or_resumes_only_when_allowed() {
+        let mut snapshot = ProjectSnapshot {
+            online: true,
+            participant: Some(owner()),
+            project: Some(ProjectDto {
+                project_id: "project-1".into(),
+                name: "Team".into(),
+                path: "/srv/team".into(),
+                allowed_tools: vec![Tool::Claude],
+                max_sessions: 4,
+                max_sessions_per_participant: 2,
+                draining: false,
+            }),
+            sessions: vec![session()],
+            ..ProjectSnapshot::default()
+        };
+        // The live run: Enter types as usual.
+        assert_eq!(revive_plan(&snapshot, "session-1", "run-1"), None);
+        // A tab of an older run while a newer one runs: open the newer run.
+        assert_eq!(
+            revive_plan(&snapshot, "session-1", "run-0"),
+            Some(RevivePlan::Open(session()))
+        );
+        // Unknown session: nothing to do.
+        assert_eq!(revive_plan(&snapshot, "session-9", "run-1"), None);
+
+        snapshot.sessions[0].status = SessionStatus::Exited;
+        snapshot.sessions[0].native_session_id = Some("native-1".into());
+        let stopped = snapshot.sessions[0].clone();
+        for status in [
+            SessionStatus::Exited,
+            SessionStatus::Interrupted,
+            SessionStatus::Archived,
+        ] {
+            snapshot.sessions[0].status = status;
+            let expected = SessionDto {
+                status,
+                ..stopped.clone()
+            };
+            assert_eq!(
+                revive_plan(&snapshot, "session-1", "run-1"),
+                Some(RevivePlan::Resume(expected.clone()))
+            );
+            // An older run's tab resumes the session's current run.
+            assert_eq!(
+                revive_plan(&snapshot, "session-1", "run-0"),
+                Some(RevivePlan::Resume(expected))
+            );
+        }
+
+        // The refusal's reason, or "" when Enter would not be refused.
+        let refused = |snapshot: &ProjectSnapshot| match revive_plan(snapshot, "session-1", "run-1")
+        {
+            Some(RevivePlan::Unavailable(why)) => why,
+            _ => "",
+        };
+        let mut other = snapshot.clone();
+        other.participant.as_mut().unwrap().participant_id = "engineer-2".into();
+        assert!(refused(&other).contains("只有发起"));
+        let mut observer = snapshot.clone();
+        observer.participant.as_mut().unwrap().role = ParticipantRole::Observer;
+        assert!(refused(&observer).contains("旁观"));
+        let mut no_id = snapshot.clone();
+        no_id.sessions[0].native_session_id = None;
+        assert!(refused(&no_id).contains("没有记下"));
+        let mut draining = snapshot.clone();
+        draining.project.as_mut().unwrap().draining = true;
+        assert!(refused(&draining).contains("维护"));
+
+        // Offline: Enter reconnects instead.
+        snapshot.online = false;
+        assert_eq!(revive_plan(&snapshot, "session-1", "run-1"), None);
+    }
+
+    /// Resuming or reopening a session whose older run has a tab puts the
+    /// new run in that tab's place instead of adding a tab (ADR-0278).
+    #[tokio::test]
+    async fn a_new_run_of_an_open_session_takes_its_tabs_place() {
+        use muxdock_core::vt::{ScreenBuffer, ScreenSize};
+        let connection = connection();
+        let attached = |session_id: &str, run_id: &str| {
+            let runtime =
+                TerminalRuntime::new(Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+                    cols: 80,
+                    rows: 24,
+                }))));
+            Attached {
+                connection: Arc::clone(&connection),
+                attachment: Arc::new(Attachment {
+                    session_id: session_id.into(),
+                    run_id: run_id.into(),
+                    runtime: Mutex::new(Some(Arc::clone(&runtime))),
+                    sequence: Mutex::new(0),
+                    ready: AtomicBool::new(true),
+                    closed: AtomicBool::new(false),
+                    changed: Notify::new(),
+                }),
+                runtime,
+                session: SessionDto {
+                    session_id: session_id.into(),
+                    run_id: run_id.into(),
+                    ..session()
+                },
+            }
+        };
+        let mut app = crate::MuxDockApp::new_inner();
+        let window = app.active_window_id().unwrap();
+        let leaf = app.windows.get(&window).unwrap().tree.root();
+        app.install_shared_project_terminal(&attached("session-1", "run-0"));
+        app.install_shared_project_terminal(&attached("session-2", "run-1"));
+        let shown = |app: &crate::MuxDockApp| {
+            let (tabs, active) = app
+                .windows
+                .get(&window)
+                .unwrap()
+                .tree
+                .tabs_of(leaf)
+                .unwrap();
+            let runs: Vec<(String, String)> = tabs
+                .iter()
+                .map(|view| {
+                    let project = app.sessions[crate::session::view_sidx(view)]
+                        .as_ref()
+                        .unwrap()
+                        .project_share
+                        .as_ref()
+                        .unwrap();
+                    (project.session_id().to_owned(), project.run_id().to_owned())
+                })
+                .collect();
+            (runs, active)
+        };
+        let pair = |session: &str, run: &str| (session.to_owned(), run.to_owned());
+        assert_eq!(
+            shown(&app),
+            (
+                vec![pair("session-1", "run-0"), pair("session-2", "run-1")],
+                1
+            )
+        );
+
+        app.install_shared_project_terminal(&attached("session-1", "run-1"));
+        assert_eq!(
+            shown(&app),
+            (
+                vec![pair("session-1", "run-1"), pair("session-2", "run-1")],
+                0
+            )
         );
     }
 
@@ -1743,6 +2024,7 @@ mod tests {
             retry: Notify::new(),
             reclaims: Mutex::new(HashMap::new()),
             sent_operations: AtomicU64::new(0),
+            reviving: Mutex::new(std::collections::HashSet::new()),
         })
     }
     #[test]
@@ -2011,6 +2293,36 @@ mod tests {
         }
         connection.state.lock_or_recover().sessions[0].run_id = "replacement-run".into();
         assert!(project.suffix().contains("旧运行"));
+        // A shared-project tab offers no Live Share item: its session runs on
+        // the Host, so there is nothing here to share.
+        assert!(matches!(
+            crate::live_share_menu_state(&terminal),
+            crate::LiveShareMenuState::NotShareable
+        ));
+        let items = crate::terminal_context_menu_items(
+            0,
+            false,
+            muxdock_platform::WINDOWS_HINTS,
+            crate::live_share_menu_state(&terminal),
+            None,
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item.on_activate, crate::Message::LiveShareStart(_)))
+        );
+        // Enter marks the session as continuing, once; the footer says so.
+        assert!(connection.begin_revive("session-1"));
+        assert!(!connection.begin_revive("session-1"));
+        assert_eq!(
+            project.notice().map(|(text, _)| text).as_deref(),
+            Some("正在继续这个会话…")
+        );
+        connection.end_revive("session-1");
+        assert_ne!(
+            project.notice().map(|(text, _)| text).as_deref(),
+            Some("正在继续这个会话…")
+        );
         terminal.project_share = None;
         assert!(terminal.client_file_operations_allowed());
         assert!(matches!(

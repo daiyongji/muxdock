@@ -47,6 +47,9 @@ pub struct FrameParams<'a> {
     pub cursor_overlay_mode: CursorOverlayMode,
     pub scroll_back: u32,
     pub bottom_padding: u16,
+    /// History rows a relay pane taller than its host's grid draws above
+    /// that grid (ADR-0282); zero elsewhere.
+    pub top_rows: u16,
     /// Appearance-only live input rows; callers opt in only for recognized TUIs.
     pub input_rows: Option<(u16, u16)>,
     pub cell_w_phys: u32,
@@ -114,7 +117,9 @@ pub fn build_frame_quads(
     let cell_h_phys = p.cell_h_phys;
 
     let viewport =
-        crate::terminal_viewport::TerminalViewport::new(p.screen, p.scroll_back, p.bottom_padding);
+        crate::terminal_viewport::TerminalViewport::new(p.screen, p.scroll_back, p.bottom_padding)
+            .with_top_rows(p.top_rows);
+    let visible_rows = viewport.visible_rows(size.rows);
     let buffer_point_of = |r: u16, c: u16| viewport.buffer_row(r).map(|row| Point { row, col: c });
     let in_selection = |bp: Point| -> bool {
         let Some(sel) = p.selection else {
@@ -175,7 +180,7 @@ pub fn build_frame_quads(
         .wrap
         .map_or(size.cols, crate::relay_wrap::WrapLayout::cols);
     let input_start = p.input_rows.and_then(|(start, _)| viewport.live_row(start));
-    if let Some(row) = input_start.filter(|&row| row < size.rows)
+    if let Some(row) = input_start.filter(|&row| row < visible_rows)
         && let Some((divider_row, _)) = place(row, 0)
     {
         #[allow(clippy::cast_possible_wrap)]
@@ -194,7 +199,7 @@ pub fn build_frame_quads(
         });
     }
 
-    for r in 0..size.rows {
+    for r in 0..visible_rows {
         if viewport.buffer_row(r).is_none() {
             continue;
         }
@@ -363,7 +368,7 @@ pub fn build_frame_quads(
     for link in p.link_underlines {
         let start = link.start_col.min(size.cols);
         let end = link.end_col.min(size.cols);
-        if link.row >= size.rows {
+        if link.row >= visible_rows {
             continue;
         }
         // A wrapped link gets one underline per pane row it covers.
@@ -407,7 +412,7 @@ pub fn build_frame_quads(
         && cursor_row < size.rows
         && cursor_col < size.cols
         && let Some(display_cursor_row) = viewport.live_row(cursor_row)
-        && display_cursor_row < size.rows
+        && display_cursor_row < visible_rows
         && let Some((cursor_pane_row, cursor_pane_col)) = place(display_cursor_row, cursor_col)
         && should_draw_cursor_overlay(
             p.screen,
@@ -497,7 +502,7 @@ pub fn build_frame_quads(
         && p.scroll_back == 0
         && preedit.anchor_row < size.rows
         && let Some(display_preedit_row) = viewport.live_row(preedit.anchor_row)
-        && display_preedit_row < size.rows
+        && display_preedit_row < visible_rows
     {
         let bg_base = {
             let c = p.theme.bg_base.to_iced();
@@ -1149,6 +1154,7 @@ mod tests {
                 cursor_overlay_mode: CursorOverlayMode::Full,
                 scroll_back: 0,
                 bottom_padding: 0,
+                top_rows: 0,
                 input_rows: None,
                 cell_w_phys: 8,
                 cell_h_phys: 16,
@@ -1446,6 +1452,58 @@ mod tests {
                 assert_eq!(after.size, before.size);
                 assert_eq!(after.flags_kind, before.flags_kind);
             }
+        }
+
+        /// ADR-0282: a relay pane taller than its host's grid draws history
+        /// in the rows above it, and the live rows, cursor and composition
+        /// move down with the grid.
+        #[test]
+        fn top_rows_draw_history_above_the_live_grid() {
+            let screen = screen_from(4, 2, "h1\r\nh2\r\nab\r\ncd");
+            assert_eq!(screen.scrollback_rows(), 2);
+            let theme = muxdock_theme::dark_plus();
+            let glyph_rows = |quads: &[Quad]| {
+                let mut rows: Vec<i32> = quads
+                    .iter()
+                    .filter(|q| {
+                        q.flags_kind[1] == ShadingType::Glyph as u32
+                            && q.flags_kind[0] & super::super::FLAG_PREEDIT == 0
+                    })
+                    .map(|q| q.position[1] / 16)
+                    .collect();
+                rows.dedup();
+                rows
+            };
+            let plain = build_frame_quads(&params(&screen, &theme), &mut stub_glyph);
+            assert_eq!(glyph_rows(&plain), vec![0, 1]);
+
+            let preedit = Preedit {
+                content: "x".into(),
+                caret: 1,
+                anchor_row: 1,
+                anchor_col: 2,
+                ambiguous_empty: false,
+                plain_len: 0,
+            };
+            let mut lifted = params(&screen, &theme);
+            lifted.top_rows = 2;
+            lifted.preedit = Some(&preedit);
+            let quads = build_frame_quads(&lifted, &mut stub_glyph);
+            assert_eq!(glyph_rows(&quads), vec![0, 1, 2, 3]);
+            let composed = quads
+                .iter()
+                .find(|q| {
+                    q.flags_kind[1] == ShadingType::Glyph as u32
+                        && q.flags_kind[0] & super::super::FLAG_PREEDIT != 0
+                })
+                .unwrap();
+            assert_eq!(composed.position, [16, 48]);
+
+            // More top rows than history leaves the rows above it empty.
+            lifted.top_rows = 3;
+            lifted.preedit = None;
+            let short = build_frame_quads(&lifted, &mut stub_glyph);
+            assert_eq!(glyph_rows(&short), vec![1, 2, 3, 4]);
         }
 
         #[test]

@@ -220,6 +220,21 @@ pub fn canonical_live_share_invite_text(
     Ok(invite.to_invite_string().expose_secret().to_owned())
 }
 
+/// A fixed production invite for relay controllers built in tests.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+fn test_relay_invite() -> Invite {
+    Invite::new(
+        Url::parse("wss://broker.example.com/ws").expect("test broker URL is valid"),
+        SessionId::from_bytes([0x41; 16]),
+        JoinToken::from_bytes([0x42; 32]),
+        RoomKey::from_bytes([0x43; 32]),
+        None,
+        BrokerUrlPolicy::Production,
+    )
+    .expect("test relay invite is valid")
+}
+
 fn clipboard_live_share_text(invite: &Invite) -> String {
     let encoded = invite.to_invite_string();
     if invite.broker_request_url().scheme() != "wss" {
@@ -442,6 +457,9 @@ impl JoinShareStatus {
 
 struct JoinShareControllerInner {
     sid: SessionId,
+    /// The invite this viewer joined with. "Copy browser link" rebuilds the
+    /// browser link from it (ADR-0279).
+    invite: Invite,
     command: mpsc::Sender<JoinCommand>,
     status: Arc<Mutex<JoinShareStatus>>,
     attachment_budget: Arc<Mutex<AttachmentQueueBudget>>,
@@ -476,6 +494,7 @@ impl JoinShareController {
         Self {
             inner: Arc::new(JoinShareControllerInner {
                 sid: SessionId::from_bytes([0; 16]),
+                invite: test_relay_invite(),
                 command,
                 status: Arc::new(Mutex::new(JoinShareStatus {
                     phase: JoinSharePhase::Active,
@@ -493,6 +512,14 @@ impl JoinShareController {
     #[must_use]
     pub fn session_id(&self) -> SessionId {
         self.inner.sid
+    }
+
+    /// The browser link for this session, rebuilt from the invite this viewer
+    /// joined with (ADR-0279). A host's revoke stops it admitting new
+    /// viewers, and this viewer is not told.
+    #[must_use]
+    pub fn clipboard_text(&self) -> String {
+        clipboard_live_share_text(&self.inner.invite)
     }
 
     pub fn display(&self) -> JoinShareDisplay {
@@ -1506,9 +1533,11 @@ async fn join_live_share_with_staging_root(
         metadata: bootstrap.metadata.clone(),
     }));
     let attachment_budget = Arc::new(Mutex::new(AttachmentQueueBudget::default()));
+    let relay_token = invite.join_token().clone();
     let controller = JoinShareController {
         inner: Arc::new(JoinShareControllerInner {
             sid,
+            invite,
             command: command_sender.clone(),
             status: Arc::clone(&status),
             attachment_budget,
@@ -1521,7 +1550,7 @@ async fn join_live_share_with_staging_root(
         client_id,
         attachment_credit_chunks,
         broker,
-        token: invite.join_token().clone(),
+        token: relay_token,
         room_key,
         terminal: Arc::clone(&terminal),
         status,
@@ -6577,6 +6606,15 @@ mod tests {
     }
 
     #[test]
+    fn relay_clipboard_text_is_the_browser_link_it_joined_with() {
+        let invite = test_relay_invite();
+        assert_eq!(
+            JoinShareController::detached_for_test().clipboard_text(),
+            browser_live_remote_carrier(invite.to_invite_string().expose_secret())
+        );
+    }
+
+    #[test]
     fn browser_carrier_rejects_lookalike_query_and_extra_fragment_fields() {
         let invite =
             fixed_live_share_invite("wss://broker.example.com/ws", BrokerUrlPolicy::Production);
@@ -7487,6 +7525,7 @@ mod tests {
         let controller = JoinShareController {
             inner: Arc::new(JoinShareControllerInner {
                 sid: SessionId::from_bytes([0; 16]),
+                invite: test_relay_invite(),
                 command,
                 status: Arc::new(Mutex::new(JoinShareStatus {
                     phase: JoinSharePhase::Active,
@@ -8423,6 +8462,11 @@ mod tests {
             .await
             .unwrap();
         wait_for_active_viewer(&host).await;
+        assert_eq!(
+            joined.controller.clipboard_text(),
+            host.clipboard_text().unwrap(),
+            "a viewer copies the same link the host does"
+        );
 
         stop_first.send(()).unwrap();
         timeout(TEST_TIMEOUT, first_task)

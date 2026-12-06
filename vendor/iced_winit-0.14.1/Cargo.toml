@@ -104,6 +104,17 @@ features = [
     "HtmlCanvasElement",
 ]
 
+# doyen patch (ADR-0281): the IME anchor fix calls imm32 directly. Same
+# windows-sys version as winit 0.30, so Cargo.lock gains no package.
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.52"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_Ime",
+]
+
 [target.'cfg(target_os = "linux")'.dependencies.mundy]
 version = "0.2"
 optional = true

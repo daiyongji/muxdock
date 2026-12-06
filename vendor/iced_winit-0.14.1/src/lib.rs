@@ -30,6 +30,9 @@ pub mod clipboard;
 pub mod conversion;
 
 mod error;
+// doyen patch (ADR-0281): Windows IME anchor.
+#[cfg(target_os = "windows")]
+mod ime_area;
 mod proxy;
 mod window;
 

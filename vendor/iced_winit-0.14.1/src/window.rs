@@ -477,6 +477,11 @@ where
                 LogicalPosition::new(cursor.x, cursor.y),
                 LogicalSize::new(cursor.width, cursor.height),
             );
+            // doyen patch (ADR-0281): winit anchors the composition under
+            // the caret cell, so a candidate window flipped above it covers
+            // the caret row; anchor it at the cell's top instead.
+            #[cfg(target_os = "windows")]
+            crate::ime_area::align_to_caret_cell(&self.raw, cursor);
             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
 
             self.ime_state = Some((cursor, purpose));

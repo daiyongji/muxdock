@@ -90,6 +90,28 @@ test("a browser whose web voice cannot work is remembered and 语音 opens the k
   }
 });
 
+// Via (2026-12-06): every tap toasted "语音识别已停止" and the keyboard never
+// opened, because its error code was outside the remembered list. Any error
+// before the microphone started now means the browser cannot.
+test("an unknown error before the microphone starts is remembered and names its code", () => {
+  for (const error of ["aborted", "something-new", undefined]) {
+    const stored = new Map();
+    const h = harness({ stored });
+    h.input.value = "草稿";
+    h.context.toggleVoiceInput();
+    h.recordings[0].onerror({ error });
+    assert.equal(stored.get("muxdock.webVoiceUnavailable"), "1", String(error));
+    assert.match(h.toasts.at(-1), new RegExp(`没能启动（${error ?? "unknown"}）`));
+    assert.match(h.toasts.at(-1), /输入法键盘上的🎤/);
+    assert.equal(h.input.value, "草稿");
+
+    const later = harness({ stored });
+    later.context.toggleVoiceInput();
+    assert.equal(later.recordings.length, 0, "no second failing attempt");
+    assert.equal(later.input.focused, true, "the keyboard opens");
+  }
+});
+
 // Via (2026-11-29): only the first tap opened the keyboard. The back key had
 // closed it but left the box focused, and focusing a focused box does nothing.
 test("语音 reopens the keyboard even when the box kept focus after the keyboard closed", () => {
@@ -123,12 +145,15 @@ test("a failed start is remembered too, and retry clears the memory and tries ag
 });
 
 test("passing failures are not remembered and refused storage never blocks voice", () => {
-  for (const error of ["no-speech", "audio-capture", "aborted"]) {
+  for (const [error, heard] of [["no-speech", false], ["audio-capture", false], ["aborted", true],
+    ["bad-grammar", true]]) {
     const stored = new Map();
     const h = harness({ stored });
     h.context.toggleVoiceInput();
+    if (heard) h.recordings[0].onaudiostart();
     h.recordings[0].onerror({ error });
     assert.equal(stored.size, 0, error);
+    assert.match(h.toasts.at(-1), heard ? new RegExp(`（${error}）`) : /./);
   }
   const h = harness({ storageThrows: true });
   h.context.toggleVoiceInput();

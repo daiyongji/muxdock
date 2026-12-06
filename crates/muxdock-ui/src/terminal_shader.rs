@@ -1249,6 +1249,11 @@ struct GridView {
     grid: (u16, u16),
     origin_col: u16,
     origin_row: u16,
+    /// History rows shown above the host grid when the pane is taller than
+    /// it on the primary screen, so the grid ends at the pane's bottom like
+    /// a local terminal (ADR-0282). Zero when rows are cropped instead, on
+    /// the alternate screen, when wrapping, and for owned panes.
+    top_rows: u16,
 }
 
 impl GridView {
@@ -1301,7 +1306,7 @@ fn relay_view_params(state: &TerminalState, canonical_grid: bool) -> (f32, u16) 
 #[must_use]
 fn grid_view(
     canonical_grid: bool,
-    fit: RelayFit,
+    relay_fit: RelayFit,
     screen_cols: u16,
     screen_rows: u16,
     content_rows: u16,
@@ -1312,7 +1317,7 @@ fn grid_view(
     (relay_zoom, relay_pan_col): (f32, u16),
 ) -> GridView {
     let fit = canonical_grid_render_scale(
-        canonical_grid.then_some(fit),
+        canonical_grid.then_some(relay_fit),
         screen_cols,
         screen_rows,
         viewport_width,
@@ -1343,6 +1348,28 @@ fn grid_view(
         grid,
         origin_col,
         origin_row,
+        top_rows: relay_top_rows(canonical_grid, relay_fit, screen_cols, screen_rows, grid),
+    }
+}
+
+/// History rows above the host grid in a relay pane taller than that grid
+/// (ADR-0282). A relay tab of the orchard project (2026-12-06) drew a host grid shorter
+/// than its width-fitted pane from the top, leaving blank rows under Claude's
+/// input box. Only the primary screen has history to show, and a pane
+/// narrower than the host wraps instead (ADR-0237), which anchors its own
+/// bottom row.
+#[must_use]
+const fn relay_top_rows(
+    canonical_grid: bool,
+    fit: RelayFit,
+    screen_cols: u16,
+    screen_rows: u16,
+    grid: (u16, u16),
+) -> u16 {
+    if canonical_grid && matches!(fit, RelayFit::Width) && grid.0 >= screen_cols {
+        grid.1.saturating_sub(screen_rows)
+    } else {
+        0
     }
 }
 
@@ -1479,7 +1506,7 @@ fn canonical_visible_cell(
     let row = local_row.saturating_add(view.origin_row);
     (
         col.min(screen_cols.saturating_sub(1)),
-        row.min(screen_rows.saturating_sub(1)),
+        row.min(screen_rows.saturating_add(view.top_rows).saturating_sub(1)),
     )
 }
 
@@ -1788,6 +1815,9 @@ where
             } else {
                 0
             };
+            if state.set_relay_top_rows(view.top_rows) {
+                shell.request_redraw();
+            }
             if state.note_relay_hidden_cols(hidden) {
                 shell.request_redraw();
             }
@@ -1811,7 +1841,10 @@ where
             // appears in arbitrary positions.
             let max_x = (bounds.x + bounds.width - render_cell_w).max(bounds.x);
             let max_y = (bounds.y + bounds.height - render_cell_h).max(bounds.y);
-            let live_row = content_viewport.live_row(cursor_row).unwrap_or(u16::MAX);
+            let live_row = content_viewport
+                .with_top_rows(view.top_rows)
+                .live_row(cursor_row)
+                .unwrap_or(u16::MAX);
             // Pane cells from the pane's top-left to the cursor cell.
             let (cursor_x, cursor_y) = wrap
                 .as_ref()
@@ -1983,7 +2016,7 @@ where
             local_col,
             local_row,
         );
-        let content_viewport = state.sync_viewport(&screen);
+        let content_viewport = state.sync_viewport(&screen).with_top_rows(view.top_rows);
         let mapped_row = content_viewport.buffer_row(visible_row);
         if mapped_row.is_none()
             && matches!(event, Event::Mouse(MouseEvent::ButtonPressed(Button::Left)))
@@ -1999,8 +2032,10 @@ where
             row: buffer_row,
             col: visible_col,
         };
+        // Mouse reports address the host's live grid, below any history rows
+        // drawn above it (ADR-0282).
         let report_point = Point {
-            row: u32::from(visible_row),
+            row: u32::from(visible_row.saturating_sub(view.top_rows)),
             col: visible_col,
         };
         let mouse_points = MousePoints {
@@ -2246,6 +2281,7 @@ where
                 local_row,
             );
             let hit = content_viewport
+                .with_top_rows(view.top_rows)
                 .buffer_row(visible_row)
                 .and_then(|row| self.hit_test(&screen, row, visible_col, false));
             drop(screen);
@@ -2383,7 +2419,7 @@ impl TerminalFrameSource {
             }
         }
         st.reconcile_selection(screen.eviction_counter(), screen.on_alt_screen());
-        let content_viewport = st.sync_viewport(&screen);
+        let mut content_viewport = st.sync_viewport(&screen);
         let relay_view = relay_view_params(&st, self.canonical_grid);
         let relay_view_key = relay_view_key(&st, self.canonical_grid);
         let bottom_padding = content_viewport.bottom_padding();
@@ -2424,6 +2460,11 @@ impl TerminalFrameSource {
             self.cell_h,
             relay_view,
         );
+        // Pointer input and the IME read the history rows above the host
+        // grid from the state, so record what this frame draws (ADR-0282).
+        if st.set_relay_top_rows(view.top_rows) {
+            content_viewport = st.sync_viewport(&screen);
+        }
         let render_scale = view.render_scale;
         let now = Instant::now();
 
@@ -2518,6 +2559,7 @@ impl TerminalFrameSource {
             cursor_overlay_mode: self.cursor_overlay_mode,
             scroll_back,
             bottom_padding,
+            top_rows: view.top_rows,
             input_rows: if self.codex_input_surface {
                 crate::terminal_viewport::codex_composer_rows(&screen)
             } else {
@@ -2617,7 +2659,8 @@ impl TerminalFrameSource {
                 && scroll_back == 0
                 && viewport_row_offset == 0
                 && viewport_col_offset == 0
-                && bottom_padding == 0,
+                && bottom_padding == 0
+                && view.top_rows == 0,
             visible_rows: u32::from(screen_rows),
         });
         if st.retain_synchronized_frames
@@ -3401,7 +3444,7 @@ fn visible_link_underlines(
 
     let size = screen.size();
     let mut out = Vec::new();
-    for visible_row in 0..size.rows {
+    for visible_row in 0..viewport.visible_rows(size.rows) {
         let Some(buffer_row) = viewport.buffer_row(visible_row) else {
             continue;
         };
@@ -4967,6 +5010,55 @@ mod bounds_tests {
         assert!((owned - 1.0).abs() < f32::EPSILON);
     }
 
+    /// ADR-0281: the vendored iced_winit re-anchors the Windows IME at the
+    /// caret cell's top after winit's own call. A re-vendor must keep it, or
+    /// the candidate window covers the input line near the screen bottom.
+    #[test]
+    fn vendored_iced_winit_keeps_the_ime_caret_anchor() {
+        let window = include_str!("../../../vendor/iced_winit-0.14.1/src/window.rs");
+        assert!(window.contains("crate::ime_area::align_to_caret_cell(&self.raw, cursor);"));
+        let area = include_str!("../../../vendor/iced_winit-0.14.1/src/ime_area.rs");
+        assert!(area.contains("dwStyle: CFS_POINT"));
+        assert!(area.contains("y: cell.top,"));
+        assert!(area.contains("lfHeight: cell.bottom - cell.top,"));
+    }
+
+    /// ADR-0282: a relay tab of the orchard project drew a host grid shorter than its
+    /// width-fitted pane from the top, leaving blank rows under the input.
+    #[test]
+    fn a_relay_pane_taller_than_the_host_grid_shows_history_above_it() {
+        let view = |canonical: bool, fit: RelayFit, zoom: f32| {
+            grid_view(
+                canonical,
+                fit,
+                80,
+                20,
+                20,
+                800.0,
+                600.0,
+                10.0,
+                20.0,
+                (zoom, 0),
+            )
+        };
+        let taller = view(true, RelayFit::Width, 1.0);
+        assert_eq!(taller.grid, (80, 30));
+        assert_eq!((taller.origin_row, taller.top_rows), (0, 10));
+        // The host grid's last row is the pane's last row.
+        assert_eq!(canonical_visible_cell(&taller, 80, 20, 4, 29), (4, 29));
+        assert_eq!(canonical_visible_cell(&taller, 80, 20, 4, 35), (4, 29));
+        // Zoomed out, the extra rows grow with the pane's grid.
+        assert_eq!(view(true, RelayFit::Width, 0.5).top_rows, 40);
+
+        // The alternate screen has no history; owned panes size their own
+        // grid; a pane narrower than the host wraps and anchors its bottom.
+        assert_eq!(view(true, RelayFit::WholeGrid, 1.0).top_rows, 0);
+        assert_eq!(view(false, RelayFit::Width, 1.0).top_rows, 0);
+        let zoomed = view(true, RelayFit::Width, 2.0);
+        assert!(zoomed.grid.0 < 80);
+        assert_eq!(zoomed.top_rows, 0);
+    }
+
     #[test]
     fn canonical_grid_crop_keeps_pointer_mapping_on_host_rows() {
         let view = |cols: u16, rows: u16, origin_col: u16| super::GridView {
@@ -4974,6 +5066,7 @@ mod bounds_tests {
             grid: (cols, rows),
             origin_col,
             origin_row: viewport_origin_row(true, 30, rows),
+            top_rows: 0,
         };
         assert_eq!(
             canonical_visible_cell(&view(80, 29, 0), 80, 30, 4, 0),

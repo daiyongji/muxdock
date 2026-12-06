@@ -82,8 +82,9 @@ impl Scrollbar {
         // before the next terminal frame has observed that output.
         let mut st = self.state.lock_or_recover();
         let screen = self.screen.lock_or_recover();
-        let max_scroll = st.sync_viewport(&screen).max_scroll();
-        let visible_rows = u32::from(screen.size().rows.max(1));
+        let viewport = st.sync_viewport(&screen);
+        let max_scroll = viewport.max_scroll();
+        let visible_rows = u32::from(viewport.visible_rows(screen.size().rows).max(1));
         drop(screen);
         let scroll_back = st.scroll_back.min(max_scroll);
         drop(st);

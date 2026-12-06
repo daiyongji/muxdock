@@ -20,8 +20,8 @@ pub struct DirEntry {
 pub enum BrowseError {
     NotFound,
     PermissionDenied,
-    /// SSH agent + key auth all failed; caller should prompt the user
-    /// for a password and retry.
+    /// OpenSSH and the built-in client's key auth both failed; caller
+    /// should prompt the user for a password and retry.
     AuthRequired,
     /// Password was supplied but rejected.
     AuthFailed,

@@ -81,6 +81,14 @@ CPU-spin / redraw guard.
   continuously redraw an otherwise idle window. Future deadlines and explicit
   rearming remain intact. Run the excluded dependency's tests with
   `cargo test -p iced_winit --lib` in addition to the workspace gate.
+- `src/ime_area.rs` (new), `src/window.rs`, `src/lib.rs` and `Cargo.toml`
+  (ADR-0281): on Windows, `enable_ime` follows winit's `set_ime_cursor_area`
+  with `align_to_caret_cell`, which sets the IMM composition point to the
+  caret cell's top-left and the composition font's height to the cell's.
+  winit puts the point at the cell's bottom, and a TSF input method (through
+  the IMM32 compatibility layer) that had no room below placed its candidate
+  window above that point, over the caret row. `Cargo.toml` adds
+  `windows-sys` 0.52 (the version winit already uses) with the IME features.
 
 The remaining diff in `src/clipboard.rs`, `src/conversion.rs`,
 `src/proxy.rs`, and `src/window/state.rs` is purely mechanical rustfmt

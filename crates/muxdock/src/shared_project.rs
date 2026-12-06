@@ -26,7 +26,7 @@ use crate::{
     session::TerminalSession,
     shared_project_connection::{
         self as connection, Attached, ProjectConnection, ProjectTerminal, ProjectWriter,
-        RecentProject,
+        RecentProject, RevivePlan,
     },
 };
 
@@ -89,6 +89,10 @@ pub enum Action {
     Connected(Result<Arc<ProjectConnection>, String>),
     Completed(Result<ApiResult, String>),
     Attached(Result<Attached, String>),
+    /// Enter on a tab whose run is over: continue it in that tab (ADR-0278).
+    Revive(usize),
+    /// A tab's resume or reopen finished, for the session id it named.
+    Revived(Arc<ProjectConnection>, String, Result<Attached, String>),
     ToggleCreateHelp,
     CopyInstallCommand,
     OpenHostGuide,
@@ -387,8 +391,55 @@ impl MuxDockApp {
                     Err(error) => self.shared_projects.error = Some(error),
                 }
             }
+            Action::Revive(session_idx) => return self.revive_shared_project_tab(session_idx),
+            Action::Revived(connection, session_id, result) => {
+                connection.end_revive(&session_id);
+                match result {
+                    Ok(attached) => self.install_shared_project_terminal(&attached),
+                    Err(error) => self.flash(format!("没能继续这个共享工程会话：{error}")),
+                }
+            }
         }
         Task::none()
+    }
+
+    /// Enter on a shared-project tab whose run is over: open the Host's newer
+    /// run, or resume the stopped session, and show it in this same tab
+    /// (ADR-0278). A reason flashes when this participant cannot resume it.
+    fn revive_shared_project_tab(&mut self, session_idx: usize) -> Task<Message> {
+        let Some((connection, session_id, plan)) = self
+            .sessions
+            .get(session_idx)
+            .and_then(Option::as_ref)
+            .and_then(|session| session.project_share.as_ref())
+            .and_then(|project| {
+                Some((
+                    Arc::clone(&project.connection),
+                    project.session_id().to_owned(),
+                    project.revive_plan()?,
+                ))
+            })
+        else {
+            return Task::none();
+        };
+        if let RevivePlan::Unavailable(why) = plan {
+            self.flash(why);
+            return Task::none();
+        }
+        if !connection.begin_revive(&session_id) {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let result = match plan {
+                    RevivePlan::Open(session) => connection.attach(session).await,
+                    RevivePlan::Resume(session) => resume_and_attach(&connection, session).await,
+                    RevivePlan::Unavailable(why) => Err(why.to_owned()),
+                };
+                Action::Revived(connection, session_id, result)
+            },
+            Message::SharedProject,
+        )
     }
 
     fn shared_project_command(
@@ -412,20 +463,7 @@ impl MuxDockApp {
         );
         Task::perform(
             async move {
-                let mut result = connection.request(command).await;
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.contains("timed out"))
-                    && let Some(operation_id) = operation_id
-                {
-                    // Query this actor's durable result; never replay a mutation.
-                    if let Ok(recorded) = connection
-                        .request(Command::GetOperation { operation_id })
-                        .await
-                    {
-                        result = Ok(recorded);
-                    }
-                }
+                let result = request_once(&connection, command, operation_id).await;
                 if open_after && let Ok(ApiResult::Session { session }) = &result {
                     let session = session.clone();
                     let _ = connection.refresh().await;
@@ -437,17 +475,51 @@ impl MuxDockApp {
         )
     }
 
-    fn install_shared_project_terminal(&mut self, attached: &Attached) {
-        let project_terminal = ProjectTerminal::new(attached);
-        let Some(window) = self
-            .shared_projects
-            .window
-            .or_else(|| self.active_window_id())
-        else {
-            return;
+    /// The open tab that shows an older run of `attached`'s session, if any:
+    /// the new run takes its place instead of opening another tab
+    /// (ADR-0278). The focused tab wins over others.
+    fn shared_project_tab_to_replace(&self, attached: &Attached) -> Option<usize> {
+        let older_run = |idx: usize| {
+            self.sessions
+                .get(idx)
+                .and_then(Option::as_ref)
+                .and_then(|session| session.project_share.as_ref())
+                .is_some_and(|project| {
+                    project.connection.recent.credential_key
+                        == attached.connection.recent.credential_key
+                        && project.session_id() == attached.session.session_id
+                        && project.run_id() != attached.session.run_id
+                })
         };
-        let Some(focused) = self.windows.get(&window).and_then(|win| win.tree.focused()) else {
-            return;
+        self.focused_session_idx()
+            .filter(|&idx| older_run(idx))
+            .or_else(|| (0..self.sessions.len()).find(|&idx| older_run(idx)))
+    }
+
+    pub(crate) fn install_shared_project_terminal(&mut self, attached: &Attached) {
+        let project_terminal = ProjectTerminal::new(attached);
+        let replaced = self
+            .shared_project_tab_to_replace(attached)
+            .and_then(|old| self.locate_terminal(old));
+        let (window, leaf, at) = if let Some(place) = replaced {
+            place
+        } else {
+            let Some(window) = self
+                .shared_projects
+                .window
+                .or_else(|| self.active_window_id())
+            else {
+                return;
+            };
+            let Some(focused) = self.windows.get(&window).and_then(|win| win.tree.focused()) else {
+                return;
+            };
+            let at = self
+                .windows
+                .get(&window)
+                .and_then(|win| win.tree.tabs_of(focused))
+                .map_or(0, |(tabs, _)| tabs.len());
+            (window, focused, at)
         };
         let tool = tool_kind(attached.session.tool);
         let screen = attached.runtime.screen();
@@ -485,18 +557,22 @@ impl MuxDockApp {
             project_share: Some(project_terminal),
         };
         let session_idx = self.install_session(session);
-        let at = self
-            .windows
-            .get(&window)
-            .and_then(|win| win.tree.tabs_of(focused))
-            .map_or(0, |(tabs, _)| tabs.len());
         if let Some(win) = self.windows.get_mut(&window) {
             win.tree
-                .insert_tab(focused, at, crate::session::term_view(session_idx));
+                .insert_tab(leaf, at, crate::session::term_view(session_idx));
+        }
+        if replaced.is_some() {
+            // The old run's tab moved one place right when the new one went
+            // in; closing it detaches from the old run.
+            self.close_tab(window, leaf, at + 1);
         }
         self.shared_projects.window = None;
-        self.sync_tab_to_leaf_grid(window, focused, at);
-        self.flash("已打开共享工程会话；关闭标签不会停止服务器会话");
+        self.sync_tab_to_leaf_grid(window, leaf, at);
+        self.flash(if replaced.is_some() {
+            "已在原标签继续这个共享工程会话"
+        } else {
+            "已打开共享工程会话；关闭标签不会停止服务器会话"
+        });
     }
 
     pub(crate) fn shared_project_view(&self) -> Element<'_, Message> {
@@ -1052,6 +1128,50 @@ fn session_controls<'a>(
         ));
     }
     controls.wrap().into()
+}
+
+/// Send one lifecycle `command`. A mutation that timed out is looked up by
+/// its operation id, never sent again.
+async fn request_once(
+    connection: &ProjectConnection,
+    command: Command,
+    operation_id: Option<String>,
+) -> Result<ApiResult, String> {
+    let result = connection.request(command).await;
+    if result
+        .as_ref()
+        .is_err_and(|error| error.contains("timed out"))
+        && let Some(operation_id) = operation_id
+    {
+        // Query this actor's durable result; never replay a mutation.
+        if let Ok(recorded) = connection
+            .request(Command::GetOperation { operation_id })
+            .await
+        {
+            return Ok(recorded);
+        }
+    }
+    result
+}
+
+/// Resume a stopped `session` on the Host and attach to the run it starts.
+async fn resume_and_attach(
+    connection: &Arc<ProjectConnection>,
+    session: SessionDto,
+) -> Result<Attached, String> {
+    let operation_id = random_secret().map_err(|error| error.to_string())?;
+    let command = Command::ResumeSession {
+        session_id: session.session_id,
+        run_id: session.run_id,
+        operation_id: operation_id.clone(),
+    };
+    match request_once(connection, command, Some(operation_id)).await? {
+        ApiResult::Session { session } => {
+            let _ = connection.refresh().await;
+            connection.attach(session).await
+        }
+        _ => Err("主机没有返回续接后的会话".into()),
+    }
 }
 
 fn section_label<'a>(

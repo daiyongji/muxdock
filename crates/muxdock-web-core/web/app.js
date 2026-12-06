@@ -427,13 +427,16 @@ function toggleVoiceInput() {
     showToast(webVoiceUnavailableNow(voiceStartFailureMessage(error)));
     return;
   }
-  const session = { recognition, before: value.slice(0, start), after: value.slice(end), received: false };
+  const session = { recognition, before: value.slice(0, start), after: value.slice(end), received: false,
+    heard: false };
   recognition.lang = navigator.language || "zh-CN";
   recognition.continuous = true;
   recognition.interimResults = false;
   recognition.maxAlternatives = 1;
+  recognition.onaudiostart = () => { session.heard = true; };
   recognition.onresult = event => {
     if (voiceSession !== session) return;
+    session.heard = true;
     const text = Array.from(event.results).filter(result => result.isFinal)
       .map(result => result[0]?.transcript || "").join("");
     if (!text) return;
@@ -453,10 +456,16 @@ function toggleVoiceInput() {
       "no-speech": "没有识别到语音，请重试；原草稿已保留。",
     };
     stopVoiceInput(true);
-    const message = messages[event.error] || "语音识别已停止，已识别文字保留在草稿中。";
+    const code = event.error || "unknown";
     // These mean the browser cannot do web voice at all, not a passing hiccup.
+    // So does any other error before the microphone ever started: Via
+    // (2026-12-06) ends every attempt that way with a code outside this list,
+    // so it was never remembered and 语音 never fell back to the keyboard.
     const unavailable = ["not-allowed", "service-not-allowed", "network", "language-not-supported"]
-      .includes(event.error);
+      .includes(code) || (!session.heard && !["no-speech", "audio-capture"].includes(code));
+    const message = messages[code] || (unavailable
+      ? `这个浏览器的网页语音没能启动（${code}），草稿已保留。`
+      : `语音识别已停止（${code}），已识别文字保留在草稿中。`);
     showToast(unavailable ? webVoiceUnavailableNow(message) : message);
   };
   recognition.onend = () => finishVoiceInput(session, session.received
