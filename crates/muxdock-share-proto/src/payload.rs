@@ -7,10 +7,17 @@ use crate::{
         CapabilityAdvertisementV1, CapabilityCallV1, CapabilityEventV1, ExecuteRequestV1,
         ExecutionEventV1,
     },
-    ids::{ClientId, SnapshotId, TransferId},
+    ids::{ClientId, RequestId, SnapshotId, TransferId},
 };
 use serde::{Deserialize, Serialize};
 use std::{error::Error as StdError, fmt};
+
+/// Maximum UTF-8 bytes in a transcript binding (a Claude session id or a
+/// Codex thread id).
+pub const TRANSCRIPT_BINDING_MAX_BYTES: usize = 128;
+
+/// Maximum UTF-8 bytes in a transcript read failure reason.
+pub const TRANSCRIPT_REASON_MAX_BYTES: usize = 256;
 
 const SESSION_TITLE_MAX_BYTES: usize = 1024;
 const TOOL_NAME_MAX_BYTES: usize = 64;
@@ -87,6 +94,8 @@ pub enum SealedRoute {
     ExecutionEvent,
     CapabilityRequest,
     CapabilityEvent,
+    TranscriptRequest,
+    TranscriptResponse,
 }
 
 /// Route-specific clear metadata authenticated as AEAD AAD.
@@ -172,6 +181,12 @@ pub enum RouteMetadataV1 {
     },
     /// Generic typed capability event delivered to the Host Agent.
     CapabilityEvent,
+    /// Session Connect transcript request delivered to the host (ADR-0287).
+    TranscriptRequest,
+    /// Session Connect transcript answer delivered to the joiner that asked.
+    TranscriptResponse {
+        target_client_id: ClientId,
+    },
 }
 
 impl RouteMetadataV1 {
@@ -198,6 +213,8 @@ impl RouteMetadataV1 {
             Self::ExecutionEvent => SealedRoute::ExecutionEvent,
             Self::CapabilityRequest { .. } => SealedRoute::CapabilityRequest,
             Self::CapabilityEvent => SealedRoute::CapabilityEvent,
+            Self::TranscriptRequest => SealedRoute::TranscriptRequest,
+            Self::TranscriptResponse { .. } => SealedRoute::TranscriptResponse,
         }
     }
 
@@ -272,7 +289,9 @@ impl RouteMetadataV1 {
             | Self::ExecutionRequest { .. }
             | Self::ExecutionEvent
             | Self::CapabilityRequest { .. }
-            | Self::CapabilityEvent => Ok(()),
+            | Self::CapabilityEvent
+            | Self::TranscriptRequest
+            | Self::TranscriptResponse { .. } => Ok(()),
         }
     }
 
@@ -309,7 +328,8 @@ impl RouteMetadataV1 {
                 ..
             }
             | Self::ExecutionRequest { target_client_id }
-            | Self::CapabilityRequest { target_client_id } => Some(*target_client_id),
+            | Self::CapabilityRequest { target_client_id }
+            | Self::TranscriptResponse { target_client_id } => Some(*target_client_id),
             _ => None,
         }
     }
@@ -355,6 +375,114 @@ pub enum FileFetchResponseV1 {
     Rejected {
         reason: AttachmentAbortReason,
     },
+}
+
+/// The shared Agent's status as the host's Agent Dock sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatusV1 {
+    Idle,
+    Busy,
+    Waiting,
+}
+
+/// The range part of a transcript answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptReadV1 {
+    /// At most the requested bytes from the requested offset (empty at or
+    /// past the end), and the file's length when it was read.
+    Bytes { file_len: u64, bytes: Vec<u8> },
+    /// The transcript file does not exist yet.
+    Missing,
+    /// The host knows no transcript id for the shared session.
+    Unbound,
+    /// The request named another transcript id than the host's current one;
+    /// nothing was read.
+    BindingChanged,
+    /// Anything else, with a short reason.
+    Failed { reason: String },
+}
+
+/// A joiner's Session Connect question about the shared transcript (ADR-0287).
+///
+/// It asks for status, and for a byte range when `max_bytes > 0`. The host
+/// derives the file from its own state; the joiner never names a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRequestV1 {
+    pub request_id: RequestId,
+    /// The transcript id the joiner expects; `None` reads whatever the host
+    /// is bound to.
+    pub binding: Option<String>,
+    pub offset: u64,
+    /// At most [`BULK_CHUNK_MAX_BYTES`]; 0 asks for status and length only.
+    pub max_bytes: u32,
+}
+
+impl TranscriptRequestV1 {
+    /// Validate the request's bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] for an oversized range or binding.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_transcript_binding(self.binding.as_deref())?;
+        let max_bytes =
+            usize::try_from(self.max_bytes).map_err(|_| ValidationError::PayloadTooLarge)?;
+        if max_bytes > BULK_CHUNK_MAX_BYTES {
+            return Err(ValidationError::PayloadTooLarge);
+        }
+        Ok(())
+    }
+}
+
+/// The host's answer to one [`TranscriptRequestV1`], delivered only to the
+/// joiner that asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptResponseV1 {
+    pub request_id: RequestId,
+    /// The host's current transcript id for the shared session.
+    pub binding: Option<String>,
+    /// `None` when the host cannot tell.
+    pub status: Option<AgentStatusV1>,
+    /// Milliseconds since anyone typed into the shared session at the host.
+    pub input_idle_ms: Option<u64>,
+    pub read: TranscriptReadV1,
+}
+
+impl TranscriptResponseV1 {
+    /// Validate the answer's bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] for an oversized range, binding or reason,
+    /// or a range longer than the file it claims to come from.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_transcript_binding(self.binding.as_deref())?;
+        match &self.read {
+            TranscriptReadV1::Bytes { file_len, bytes } => {
+                if bytes.len() > BULK_CHUNK_MAX_BYTES {
+                    return Err(ValidationError::PayloadTooLarge);
+                }
+                if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > *file_len {
+                    return Err(ValidationError::InvalidTranscript);
+                }
+                Ok(())
+            }
+            TranscriptReadV1::Failed { reason } => {
+                validate_text(reason, TRANSCRIPT_REASON_MAX_BYTES, false)
+            }
+            TranscriptReadV1::Missing
+            | TranscriptReadV1::Unbound
+            | TranscriptReadV1::BindingChanged => Ok(()),
+        }
+    }
+}
+
+fn validate_transcript_binding(binding: Option<&str>) -> Result<(), ValidationError> {
+    binding.map_or(Ok(()), |binding| {
+        validate_text(binding, TRANSCRIPT_BINDING_MAX_BYTES, false)
+    })
 }
 
 /// Host kind shown on a joined Live Share Agent Dock card.
@@ -573,6 +701,12 @@ pub enum SealedPayloadV1 {
     CapabilityEvent {
         event: Box<CapabilityEventV1>,
     },
+    TranscriptRequest {
+        request: TranscriptRequestV1,
+    },
+    TranscriptResponse {
+        response: TranscriptResponseV1,
+    },
 }
 
 impl SealedPayloadV1 {
@@ -599,6 +733,8 @@ impl SealedPayloadV1 {
             Self::ExecutionEvent { .. } => SealedRoute::ExecutionEvent,
             Self::CapabilityRequest { .. } => SealedRoute::CapabilityRequest,
             Self::CapabilityEvent { .. } => SealedRoute::CapabilityEvent,
+            Self::TranscriptRequest { .. } => SealedRoute::TranscriptRequest,
+            Self::TranscriptResponse { .. } => SealedRoute::TranscriptResponse,
         }
     }
 
@@ -757,6 +893,8 @@ impl SealedPayloadV1 {
             Self::CapabilityEvent { event } => event
                 .validate()
                 .map_err(|_| ValidationError::InvalidExecution),
+            Self::TranscriptRequest { request } => request.validate(),
+            Self::TranscriptResponse { response } => response.validate(),
         }
     }
 
@@ -781,7 +919,9 @@ impl SealedPayloadV1 {
             | (Self::ExecutionRequest { .. }, RouteMetadataV1::ExecutionRequest { .. })
             | (Self::ExecutionEvent { .. }, RouteMetadataV1::ExecutionEvent)
             | (Self::CapabilityRequest { .. }, RouteMetadataV1::CapabilityRequest { .. })
-            | (Self::CapabilityEvent { .. }, RouteMetadataV1::CapabilityEvent) => true,
+            | (Self::CapabilityEvent { .. }, RouteMetadataV1::CapabilityEvent)
+            | (Self::TranscriptRequest { .. }, RouteMetadataV1::TranscriptRequest)
+            | (Self::TranscriptResponse { .. }, RouteMetadataV1::TranscriptResponse { .. }) => true,
             (
                 Self::HostOutput {
                     terminal_seq,
@@ -971,6 +1111,7 @@ pub enum ValidationError {
     InvalidQuota,
     AttachmentTooLarge,
     InvalidExecution,
+    InvalidTranscript,
     RouteMismatch,
     MetadataMismatch,
 }
@@ -989,6 +1130,7 @@ impl fmt::Display for ValidationError {
             Self::InvalidQuota => f.write_str("subscription quota metadata is invalid"),
             Self::AttachmentTooLarge => f.write_str("attachment exceeds the protocol size limit"),
             Self::InvalidExecution => f.write_str("Agent Bridge execution payload is invalid"),
+            Self::InvalidTranscript => f.write_str("transcript range is longer than its file"),
             Self::RouteMismatch => f.write_str("sealed route does not match payload variant"),
             Self::MetadataMismatch => {
                 f.write_str("broker-visible metadata does not match encrypted payload")
@@ -1240,9 +1382,13 @@ mod tests {
             ));
         }
     }
+    use super::{
+        AgentStatusV1, TRANSCRIPT_BINDING_MAX_BYTES, TRANSCRIPT_REASON_MAX_BYTES, TranscriptReadV1,
+        TranscriptRequestV1, TranscriptResponseV1,
+    };
     use crate::{
         ATTACHMENT_MAX_BYTES, BULK_CHUNK_MAX_BYTES, VIEWER_INPUT_MAX_BYTES,
-        ids::{ClientId, TransferId},
+        ids::{ClientId, RequestId, TransferId},
     };
 
     #[test]
@@ -1427,6 +1573,135 @@ mod tests {
                 declared_size: None,
             })
             .unwrap();
+    }
+
+    fn transcript_request(binding: Option<String>, max_bytes: u32) -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptRequest {
+            request: TranscriptRequestV1 {
+                request_id: RequestId::from_bytes([3; 16]),
+                binding,
+                offset: 4096,
+                max_bytes,
+            },
+        }
+    }
+
+    fn transcript_response(binding: Option<String>, read: TranscriptReadV1) -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptResponse {
+            response: TranscriptResponseV1 {
+                request_id: RequestId::from_bytes([3; 16]),
+                binding,
+                status: Some(AgentStatusV1::Waiting),
+                input_idle_ms: Some(1500),
+                read,
+            },
+        }
+    }
+
+    #[test]
+    fn transcript_payloads_round_trip_on_their_routes() {
+        let request = transcript_request(Some("6c7f2da6".into()), 0);
+        request
+            .validate_against(&RouteMetadataV1::TranscriptRequest)
+            .unwrap();
+        assert_eq!(decode(&encode(&request).unwrap()).unwrap(), request);
+
+        let target = ClientId::from_bytes([9; 16]);
+        let metadata = RouteMetadataV1::TranscriptResponse {
+            target_client_id: target,
+        };
+        assert_eq!(metadata.target_client_id(), Some(target));
+        for read in [
+            TranscriptReadV1::Bytes {
+                file_len: 10,
+                bytes: b"0123456789".to_vec(),
+            },
+            TranscriptReadV1::Bytes {
+                file_len: 10,
+                bytes: Vec::new(),
+            },
+            TranscriptReadV1::Missing,
+            TranscriptReadV1::Unbound,
+            TranscriptReadV1::BindingChanged,
+            TranscriptReadV1::Failed {
+                reason: "permission denied".into(),
+            },
+        ] {
+            let response = transcript_response(Some("6c7f2da6".into()), read);
+            response.validate_against(&metadata).unwrap();
+            assert_eq!(decode(&encode(&response).unwrap()).unwrap(), response);
+        }
+        assert!(matches!(
+            request.validate_against(&metadata),
+            Err(ValidationError::RouteMismatch)
+        ));
+    }
+
+    #[test]
+    fn transcript_payloads_enforce_their_limits() {
+        let full = u32::try_from(BULK_CHUNK_MAX_BYTES).unwrap();
+        transcript_request(None, full).validate().unwrap();
+        assert!(matches!(
+            transcript_request(None, full + 1).validate(),
+            Err(ValidationError::PayloadTooLarge)
+        ));
+        transcript_request(Some("x".repeat(TRANSCRIPT_BINDING_MAX_BYTES)), 1)
+            .validate()
+            .unwrap();
+        for binding in [
+            String::new(),
+            "a\0b".to_owned(),
+            "x".repeat(TRANSCRIPT_BINDING_MAX_BYTES + 1),
+        ] {
+            assert!(matches!(
+                transcript_request(Some(binding.clone()), 1).validate(),
+                Err(ValidationError::InvalidText)
+            ));
+            assert!(matches!(
+                transcript_response(Some(binding), TranscriptReadV1::Missing).validate(),
+                Err(ValidationError::InvalidText)
+            ));
+        }
+
+        let chunk = vec![7; BULK_CHUNK_MAX_BYTES];
+        let file_len = u64::try_from(chunk.len()).unwrap();
+        transcript_response(
+            None,
+            TranscriptReadV1::Bytes {
+                file_len,
+                bytes: chunk.clone(),
+            },
+        )
+        .validate()
+        .unwrap();
+        assert!(matches!(
+            transcript_response(
+                None,
+                TranscriptReadV1::Bytes {
+                    file_len: file_len + 1,
+                    bytes: vec![7; BULK_CHUNK_MAX_BYTES + 1],
+                },
+            )
+            .validate(),
+            Err(ValidationError::PayloadTooLarge)
+        ));
+        assert!(matches!(
+            transcript_response(
+                None,
+                TranscriptReadV1::Bytes {
+                    file_len: file_len - 1,
+                    bytes: chunk,
+                },
+            )
+            .validate(),
+            Err(ValidationError::InvalidTranscript)
+        ));
+        for reason in [String::new(), "x".repeat(TRANSCRIPT_REASON_MAX_BYTES + 1)] {
+            assert!(matches!(
+                transcript_response(None, TranscriptReadV1::Failed { reason }).validate(),
+                Err(ValidationError::InvalidText)
+            ));
+        }
     }
 
     #[test]

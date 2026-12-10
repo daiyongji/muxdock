@@ -385,6 +385,7 @@ fn validate_sender_route(
                 | SealedRoute::FileFetchResponse
                 | SealedRoute::ExecutionRequest
                 | SealedRoute::CapabilityRequest
+                | SealedRoute::TranscriptResponse
         ),
         SenderId::Joiner(_) => matches!(
             route,
@@ -399,6 +400,7 @@ fn validate_sender_route(
                 | SealedRoute::ExecutionCapabilities
                 | SealedRoute::ExecutionEvent
                 | SealedRoute::CapabilityEvent
+                | SealedRoute::TranscriptRequest
         ),
     };
     if !valid {
@@ -478,6 +480,8 @@ const fn route_tag(route: SealedRoute) -> u8 {
         SealedRoute::ExecutionEvent => 18,
         SealedRoute::CapabilityRequest => 19,
         SealedRoute::CapabilityEvent => 20,
+        SealedRoute::TranscriptRequest => 21,
+        SealedRoute::TranscriptResponse => 22,
     }
 }
 
@@ -488,7 +492,8 @@ fn append_metadata(output: &mut Vec<u8>, metadata: &RouteMetadataV1) {
         RouteMetadataV1::SessionInfo
         | RouteMetadataV1::ExecutionCapabilities
         | RouteMetadataV1::ExecutionEvent
-        | RouteMetadataV1::CapabilityEvent => {}
+        | RouteMetadataV1::CapabilityEvent
+        | RouteMetadataV1::TranscriptRequest => {}
         RouteMetadataV1::HostOutput {
             terminal_seq,
             plaintext_len,
@@ -518,7 +523,8 @@ fn append_metadata(output: &mut Vec<u8>, metadata: &RouteMetadataV1) {
             append_transfer_metadata_fields(&mut value, transfer);
         }
         RouteMetadataV1::ExecutionRequest { target_client_id }
-        | RouteMetadataV1::CapabilityRequest { target_client_id } => {
+        | RouteMetadataV1::CapabilityRequest { target_client_id }
+        | RouteMetadataV1::TranscriptResponse { target_client_id } => {
             value.extend_from_slice(target_client_id.as_bytes());
         }
     }
@@ -646,9 +652,10 @@ mod tests {
     use crate::{
         SEALED_FRAME_MAX_BYTES, SHARE_PROTOCOL_VERSION,
         crypto::CryptoError,
-        ids::{ClientId, RoomKey, SessionId, SnapshotId, TransferId},
+        ids::{ClientId, RequestId, RoomKey, SessionId, SnapshotId, TransferId},
         payload::{
-            RouteMetadataV1, SealedPayloadV1, SealedRoute, SenderId, TerminalSeq, ValidationError,
+            AgentStatusV1, RouteMetadataV1, SealedPayloadV1, SealedRoute, SenderId, TerminalSeq,
+            TranscriptReadV1, TranscriptRequestV1, TranscriptResponseV1, ValidationError,
         },
     };
 
@@ -1016,7 +1023,124 @@ mod tests {
         assert!(matches!(result, Err(EnvelopeError::InvalidSenderRoute)));
     }
 
-    fn route_metadata_samples() -> [RouteMetadataV1; 20] {
+    fn transcript_request() -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptRequest {
+            request: TranscriptRequestV1 {
+                request_id: RequestId::from_bytes([16; 16]),
+                binding: Some("abc".into()),
+                offset: 0,
+                max_bytes: 0,
+            },
+        }
+    }
+
+    fn transcript_response() -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptResponse {
+            response: TranscriptResponseV1 {
+                request_id: RequestId::from_bytes([16; 16]),
+                binding: Some("abc".into()),
+                status: Some(AgentStatusV1::Idle),
+                input_idle_ms: None,
+                read: TranscriptReadV1::Bytes {
+                    file_len: 3,
+                    bytes: Vec::new(),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn transcript_requests_go_from_a_joiner_to_the_host_only() {
+        let envelope = seal_impl(
+            &key(),
+            sid(),
+            SenderId::Joiner(joiner()),
+            1,
+            RouteMetadataV1::TranscriptRequest,
+            &transcript_request(),
+            Some([17; 24]),
+        )
+        .unwrap();
+        let mut tracker = SequenceTracker::default();
+        assert_eq!(
+            open(&key(), sid(), Recipient::Host, &mut tracker, &envelope).unwrap(),
+            transcript_request()
+        );
+        let mut tracker = SequenceTracker::default();
+        assert!(matches!(
+            open(
+                &key(),
+                sid(),
+                Recipient::Joiner(joiner()),
+                &mut tracker,
+                &envelope
+            ),
+            Err(EnvelopeError::WrongRecipient)
+        ));
+        assert!(matches!(
+            seal(
+                &key(),
+                sid(),
+                SenderId::Host,
+                1,
+                RouteMetadataV1::TranscriptRequest,
+                &transcript_request(),
+            ),
+            Err(EnvelopeError::InvalidSenderRoute)
+        ));
+    }
+
+    #[test]
+    fn transcript_responses_reach_only_the_joiner_that_asked() {
+        let metadata = RouteMetadataV1::TranscriptResponse {
+            target_client_id: joiner(),
+        };
+        let envelope = seal_impl(
+            &key(),
+            sid(),
+            SenderId::Host,
+            1,
+            metadata.clone(),
+            &transcript_response(),
+            Some([18; 24]),
+        )
+        .unwrap();
+        let mut tracker = SequenceTracker::default();
+        assert_eq!(
+            open(
+                &key(),
+                sid(),
+                Recipient::Joiner(joiner()),
+                &mut tracker,
+                &envelope
+            )
+            .unwrap(),
+            transcript_response()
+        );
+        for recipient in [
+            Recipient::Joiner(ClientId::from_bytes([19; 16])),
+            Recipient::Host,
+        ] {
+            let mut tracker = SequenceTracker::default();
+            assert!(matches!(
+                open(&key(), sid(), recipient, &mut tracker, &envelope),
+                Err(EnvelopeError::WrongRecipient)
+            ));
+        }
+        assert!(matches!(
+            seal(
+                &key(),
+                sid(),
+                SenderId::Joiner(joiner()),
+                1,
+                metadata,
+                &transcript_response(),
+            ),
+            Err(EnvelopeError::InvalidSenderRoute)
+        ));
+    }
+
+    fn route_metadata_samples() -> [RouteMetadataV1; 22] {
         [
             RouteMetadataV1::SessionInfo,
             RouteMetadataV1::HostOutput {
@@ -1090,6 +1214,10 @@ mod tests {
                 target_client_id: joiner(),
             },
             RouteMetadataV1::CapabilityEvent,
+            RouteMetadataV1::TranscriptRequest,
+            RouteMetadataV1::TranscriptResponse {
+                target_client_id: joiner(),
+            },
         ]
     }
 
@@ -1119,6 +1247,7 @@ mod tests {
                         | SealedRoute::ExecutionCapabilities
                         | SealedRoute::ExecutionEvent
                         | SealedRoute::CapabilityEvent
+                        | SealedRoute::TranscriptRequest
                 ) {
                     SenderId::Joiner(joiner())
                 } else {

@@ -55,6 +55,9 @@ pub struct HostService {
     pub(crate) control_requests: HashMap<(String, String), String>,
     pub(crate) bound_runners: HashSet<String>,
     pub(crate) uploads: HashMap<String, crate::uploads::HostUpload>,
+    /// The last accepted `Input` of each session, by run (ADR-0287).
+    pub(crate) last_input: HashMap<String, (String, std::time::Instant)>,
+    pub(crate) rollouts: crate::transcript::RolloutCache,
     pub(crate) outgoing: Option<mpsc::Sender<Outbound>>,
     outbound_budget: Arc<Semaphore>,
     pub(crate) fatal: bool,
@@ -81,6 +84,8 @@ impl HostService {
             control_requests: HashMap::new(),
             bound_runners: HashSet::new(),
             uploads: HashMap::new(),
+            last_input: HashMap::new(),
+            rollouts: crate::transcript::RolloutCache::default(),
             outgoing: None,
             outbound_budget: Arc::new(Semaphore::new(64 * 1024 * 1024)),
             fatal: false,

@@ -527,7 +527,14 @@ impl WebJoiner {
                     "message": "Agent Bridge execution is not available in the browser preview"
                 })
             }
-            SealedPayloadV1::TerminalSnapshotAck { .. } | SealedPayloadV1::ViewerInput { .. } => {
+            // The browser never asks for transcripts (ADR-0287).
+            SealedPayloadV1::TranscriptResponse { .. } => json!({
+                "kind": "unsupported",
+                "message": "Session Connect transcripts are not read in the browser"
+            }),
+            SealedPayloadV1::TerminalSnapshotAck { .. }
+            | SealedPayloadV1::ViewerInput { .. }
+            | SealedPayloadV1::TranscriptRequest { .. } => {
                 return Err(JsError::new("host sent a joiner-only encrypted payload"));
             }
         };

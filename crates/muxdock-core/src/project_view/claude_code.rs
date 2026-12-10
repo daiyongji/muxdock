@@ -682,6 +682,51 @@ pub fn parse_effort_level(settings_json: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_string())
 }
 
+/// The `model` a Claude Code settings file pins.
+///
+/// Values look like `opus` or `claude-opus-4-8[1m]`. Only the top-level key
+/// counts, so a nested agent or hook `model` is ignored. `None` when absent,
+/// empty, `default` (Claude's "use the account default") or when the text is
+/// not JSON.
+#[must_use]
+pub fn parse_settings_model(settings_json: &str) -> Option<String> {
+    let text = settings_json.trim_start_matches('\u{feff}');
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let model = root.get("model")?.as_str()?.trim();
+    (!model.is_empty() && !model.eq_ignore_ascii_case("default")).then(|| model.to_owned())
+}
+
+/// The model Claude Code starts a session in `project_dir` with, if its
+/// settings name one (ADR-0285).
+///
+/// Reads `model` from the project's `.claude/settings.local.json`, then its
+/// `.claude/settings.json`, then the user's `settings.json`
+/// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), the order Claude applies them
+/// in. Callers use it only while the session has no
+/// transcript: Claude writes none before the first prompt, and the transcript
+/// names the model actually running. `ANTHROPIC_MODEL` and managed settings
+/// are not read.
+#[must_use]
+pub fn read_configured_model(project_dir: &Path) -> Option<String> {
+    let user_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")));
+    read_configured_model_in(project_dir, user_dir.as_deref())
+}
+
+/// [`read_configured_model`] with the user's Claude config directory given.
+fn read_configured_model_in(project_dir: &Path, user_dir: Option<&Path>) -> Option<String> {
+    let project = (!project_dir.as_os_str().is_empty()).then(|| project_dir.join(".claude"));
+    [
+        project.as_ref().map(|dir| dir.join("settings.local.json")),
+        project.as_ref().map(|dir| dir.join("settings.json")),
+        user_dir.map(|dir| dir.join("settings.json")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|path| parse_settings_model(&fs::read_to_string(path).ok()?))
+}
+
 /// Read the global `effortLevel` from `~/.claude/settings.json`. Best-effort:
 /// `None` if the file is missing/unreadable. It is a *global* setting, so one
 /// read serves every local Claude card.
@@ -3215,6 +3260,71 @@ mod tests {
             parse_effort_level("{ \"effortLevel\" :   \"max\" }").as_deref(),
             Some("max")
         );
+    }
+
+    #[test]
+    fn parse_settings_model_reads_only_the_top_level_key() {
+        let settings = "\u{feff}{\n  \"model\": \"opus\",\n  \"effortLevel\": \"xhigh\"\n}";
+        assert_eq!(parse_settings_model(settings).as_deref(), Some("opus"));
+        assert_eq!(
+            parse_settings_model(r#"{"model":"claude-opus-4-8[1m]"}"#).as_deref(),
+            Some("claude-opus-4-8[1m]")
+        );
+        // A nested agent model is not the session's model.
+        assert_eq!(
+            parse_settings_model(r#"{"agents":{"x":{"model":"haiku"}}}"#),
+            None
+        );
+        assert_eq!(parse_settings_model(r#"{"model":"default"}"#), None);
+        assert_eq!(parse_settings_model(r#"{"model":"  "}"#), None);
+        assert_eq!(parse_settings_model(r#"{"model":7}"#), None);
+        assert_eq!(parse_settings_model("not json"), None);
+    }
+
+    #[test]
+    fn configured_model_follows_claude_settings_precedence() {
+        let root =
+            std::env::temp_dir().join(format!("muxdock_configured_model_{}", std::process::id()));
+        let project = root.join("project");
+        let user = root.join("user");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let write = |path: std::path::PathBuf, model: &str| {
+            std::fs::write(path, format!(r#"{{"model":"{model}"}}"#)).unwrap();
+        };
+
+        assert_eq!(read_configured_model_in(&project, Some(&user)), None);
+        write(user.join("settings.json"), "opus");
+        assert_eq!(
+            read_configured_model_in(&project, Some(&user)).as_deref(),
+            Some("opus")
+        );
+        write(project.join(".claude").join("settings.json"), "sonnet");
+        assert_eq!(
+            read_configured_model_in(&project, Some(&user)).as_deref(),
+            Some("sonnet")
+        );
+        write(project.join(".claude").join("settings.local.json"), "haiku");
+        assert_eq!(
+            read_configured_model_in(&project, Some(&user)).as_deref(),
+            Some("haiku")
+        );
+        // A local file that names no model falls through to the next one.
+        std::fs::write(
+            project.join(".claude").join("settings.local.json"),
+            r#"{"permissions":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_configured_model_in(&project, Some(&user)).as_deref(),
+            Some("sonnet")
+        );
+        // An empty project path reads only the user's settings.
+        assert_eq!(
+            read_configured_model_in(std::path::Path::new(""), Some(&user)).as_deref(),
+            Some("opus")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

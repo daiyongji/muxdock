@@ -15,3 +15,5 @@ pub const PROJECT_PROTOCOL_VERSION: u16 = 1;
 pub const PLAINTEXT_MAX_BYTES: usize = 12 * 1024 * 1024 - 4096;
 pub const RELAY_FRAME_MAX_BYTES: usize = 512 * 1024;
 pub const INPUT_MAX_BYTES: usize = 64 * 1024;
+/// Largest transcript range one `ReadTranscript` answer carries (ADR-0287).
+pub const TRANSCRIPT_READ_MAX_BYTES: usize = 256 * 1024;

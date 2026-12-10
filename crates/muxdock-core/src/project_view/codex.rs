@@ -10,7 +10,7 @@ use crate::command_palette::{PromptEntry, SlashCommandPolicy};
 use crate::project_view::claude_code::{
     extract_json_string, extract_json_u64, is_tool_on_path, parse_iso_to_epoch_ms, truncate_title,
 };
-use crate::project_view::path_encoding::{encode_project_path, encoded_matches_path};
+use crate::project_view::path_encoding::same_project_path;
 use crate::project_view::session::{AgentTool, SessionEntry, SessionReadError, SessionReader};
 
 pub struct CodexReader {
@@ -94,7 +94,7 @@ impl SessionReader for CodexReader {
             let Some(cwd) = session_cwd(path) else {
                 continue;
             };
-            if !encoded_matches_path(&encode_project_path(&cwd), project_path) {
+            if !same_project_path(&cwd, project_path) {
                 continue;
             }
             if let Some(entry) = Self::read_session_file(path) {
@@ -954,9 +954,11 @@ pub fn resolve_session_rollout(
             .entries
             .values()
             .filter(|entry| {
-                entry.cwd.as_ref().is_some_and(|cwd| {
-                    encoded_matches_path(&encode_project_path(cwd), project_path)
-                }) && !baseline_ids.contains(&entry.candidate.session_id)
+                entry
+                    .cwd
+                    .as_ref()
+                    .is_some_and(|cwd| same_project_path(cwd, project_path))
+                    && !baseline_ids.contains(&entry.candidate.session_id)
                     && entry.candidate.started_at >= threshold
                     && is_main_codex_rollout(&entry.candidate)
             })
@@ -1034,9 +1036,11 @@ pub fn resolve_resumed_rollout(
                     .entries
                     .values()
                     .filter(|entry| {
-                        entry.cwd.as_ref().is_some_and(|cwd| {
-                            encoded_matches_path(&encode_project_path(cwd), project_path)
-                        }) && resumable(&entry.candidate)
+                        entry
+                            .cwd
+                            .as_ref()
+                            .is_some_and(|cwd| same_project_path(cwd, project_path))
+                            && resumable(&entry.candidate)
                     })
                     .filter_map(|entry| {
                         let modified = fs::metadata(&entry.candidate.path).ok()?.modified().ok()?;
@@ -1075,9 +1079,10 @@ pub fn pick_resumed_thread_from_heads<'a>(
                 .into_iter()
                 .filter_map(parse_resume_head)
                 .find(|head| {
-                    head.cwd.as_ref().is_some_and(|cwd| {
-                        encoded_matches_path(&encode_project_path(cwd), project_path)
-                    }) && resumable(&head)
+                    head.cwd
+                        .as_ref()
+                        .is_some_and(|cwd| same_project_path(cwd, project_path))
+                        && resumable(&head)
                 })
         })
         .map(|head| head.id)

@@ -5,14 +5,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
 use muxdock_core::{
-    agent_dock::{GitInfo, SessionUsage, SubscriptionUsage, WorktreeInfo},
+    agent_dock::{GitInfo, SessionUsage, StatusHint, SubscriptionUsage, WorktreeInfo},
     pathlink::{Token, TokenKind},
     profile::TargetKind,
     settings::Settings,
@@ -25,14 +25,17 @@ use muxdock_share_proto::{
     },
     control::{ClientPresence, ControlFrameV1, JoinerPhase},
     error::{AttachmentAbortReason, ProtocolErrorCode, RoomCloseReason},
-    ids::{ClientId, HostResumeToken, JoinToken, RoomKey, SessionId, SnapshotId, TransferId},
+    ids::{
+        ClientId, HostResumeToken, JoinToken, RequestId, RoomKey, SessionId, SnapshotId, TransferId,
+    },
     invite::{BrokerUrlPolicy, Invite, parse_broker_url},
     output_codec::{OutputDecoderV1, OutputEncoderV1},
     payload::{
-        AttachmentKindV1, AttachmentResultV1, FileFetchKindV1, FileFetchResponseV1,
+        AgentStatusV1, AttachmentKindV1, AttachmentResultV1, FileFetchKindV1, FileFetchResponseV1,
         RouteMetadataV1, SealedPayloadV1, SealedRoute, SenderId, SessionGitInfoV1,
         SessionMetadataV1, SessionSubscriptionUsageV1, SessionTargetKindV1, SessionUsageV1,
-        SessionWorktreeInfoV1, TerminalSeq,
+        SessionWorktreeInfoV1, TRANSCRIPT_REASON_MAX_BYTES, TerminalSeq, TranscriptReadV1,
+        TranscriptRequestV1, TranscriptResponseV1,
     },
     sealed::{self, Recipient, SequenceTracker},
     snapshot_codec::{
@@ -55,7 +58,11 @@ use zeroize::Zeroizing;
 use crate::{
     ingest::{self, IngestItem, Resolution},
     ingest_exec,
+    relay_transcript::{
+        HostTranscriptSource, LIVE_SHARE_CHUNK_BYTES, RelayRead, TranscriptQuery, TranscriptReply,
+    },
     session::{DockTarget, SessionActivity, TerminalRuntime},
+    session_connect::{ReadError, TranscriptLocation},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,6 +82,15 @@ pub const HOST_TERMINAL_QUEUE_FRAMES: usize = 256;
 const HOST_COMMAND_QUEUE_FRAMES: usize = 8;
 const JOINER_INPUT_QUEUE_FRAMES: usize = 256;
 const JOINER_COMMAND_QUEUE_FRAMES: usize = 4;
+/// Session Connect transcript requests one viewer keeps queued or awaiting
+/// an answer (ADR-0287). The status poll and a range read need two.
+const JOINER_TRANSCRIPT_MAX_OUTSTANDING: usize = 8;
+/// Transcript reads the host runs at once for one viewer; more are answered
+/// "busy" (ADR-0287).
+const HOST_TRANSCRIPT_READS_PER_JOINER: usize = 2;
+/// A viewer that asked for the transcript this recently keeps the shared
+/// session's status polled (ADR-0287).
+const TRANSCRIPT_WANTED_FOR: Duration = Duration::from_secs(30);
 const INVITE_LABEL_MAX_BYTES: usize = 128;
 const ATTACHMENT_NAME_MAX_BYTES: usize = 255;
 const RESULT_REFERENCE_MAX_BYTES: usize = 4096;
@@ -309,6 +325,33 @@ struct HostShareControllerInner {
     generation: u64,
     status: Arc<Mutex<HostShareStatus>>,
     metadata: Arc<Mutex<SessionMetadataV1>>,
+    transcript: Arc<Mutex<HostTranscriptState>>,
+}
+
+/// What the share loop answers viewers' transcript requests from
+/// (Session Connect, ADR-0287). The app pushes the source; the loop never
+/// reaches into app state.
+#[derive(Default)]
+struct HostTranscriptState {
+    source: HostTranscriptSource,
+    /// When a viewer last asked.
+    last_request: Option<std::time::Instant>,
+    /// Tests hold requests unanswered to see them fail on reconnect.
+    #[cfg(test)]
+    hold_answers: bool,
+}
+
+impl HostTranscriptState {
+    #[cfg(test)]
+    const fn holds_answers(&self) -> bool {
+        self.hold_answers
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    const fn holds_answers(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for HostShareControllerInner {
@@ -387,6 +430,34 @@ impl HostShareController {
             .map_err(|_| "sharing command queue is unavailable".to_owned())
     }
 
+    /// Replace what the share loop answers transcript requests from
+    /// (Session Connect, ADR-0287).
+    pub fn set_transcript_source(&self, source: HostTranscriptSource) {
+        if let Ok(mut state) = self.inner.transcript.lock()
+            && state.source != source
+        {
+            state.source = source;
+        }
+    }
+
+    /// A viewer asked for the transcript recently, so the app keeps the
+    /// shared session's status fresh with no Agent Dock visible.
+    #[must_use]
+    pub fn transcript_wanted(&self) -> bool {
+        self.inner.transcript.lock().is_ok_and(|state| {
+            state
+                .last_request
+                .is_some_and(|at| at.elapsed() < TRANSCRIPT_WANTED_FOR)
+        })
+    }
+
+    #[cfg(test)]
+    fn hold_transcript_answers_for_test(&self, hold: bool) {
+        if let Ok(mut state) = self.inner.transcript.lock() {
+            state.hold_answers = hold;
+        }
+    }
+
     /// Replace the E2EE identity/telemetry snapshot sent to current and future
     /// viewers. Identical snapshots are deduplicated before queueing.
     pub fn update_metadata(&self, metadata: LiveShareSessionMetadata) -> Result<(), String> {
@@ -461,6 +532,7 @@ struct JoinShareControllerInner {
     /// browser link from it (ADR-0279).
     invite: Invite,
     command: mpsc::Sender<JoinCommand>,
+    transcripts: JoinTranscriptQueue,
     status: Arc<Mutex<JoinShareStatus>>,
     attachment_budget: Arc<Mutex<AttachmentQueueBudget>>,
 }
@@ -496,6 +568,7 @@ impl JoinShareController {
                 sid: SessionId::from_bytes([0; 16]),
                 invite: test_relay_invite(),
                 command,
+                transcripts: JoinTranscriptQueue::new().0,
                 status: Arc::new(Mutex::new(JoinShareStatus {
                     phase: JoinSharePhase::Active,
                     attachment: None,
@@ -541,6 +614,15 @@ impl JoinShareController {
             |_| JoinSharePhase::Ended("relay state is unavailable".to_owned()),
             |status| status.phase.clone(),
         )
+    }
+
+    /// Stands in for the host's metadata, for tests that need the shared
+    /// session's project, label or target kind.
+    #[cfg(test)]
+    pub(crate) fn set_metadata_for_test(&self, metadata: LiveShareSessionMetadata) {
+        if let Ok(mut status) = self.inner.status.lock() {
+            status.metadata = metadata;
+        }
     }
 
     /// Ends the relay the way the host or the network would, for tests that
@@ -620,6 +702,53 @@ impl JoinShareController {
             .command
             .try_send(JoinCommand::QueueAttachments(queued))
             .map_err(|_| "attachment queue is unavailable".to_owned())
+    }
+
+    /// Ask the host for the shared session's transcript status and, when
+    /// `query.max_bytes > 0`, a byte range of it (Session Connect, ADR-0287).
+    ///
+    /// # Errors
+    ///
+    /// The relay is not active or cannot take the request.
+    pub fn request_transcript(
+        &self,
+        query: TranscriptQuery,
+    ) -> Result<oneshot::Receiver<Result<TranscriptReply, String>>, String> {
+        if self
+            .inner
+            .status
+            .lock()
+            .map_or(true, |status| status.phase != JoinSharePhase::Active)
+        {
+            return Err("Live Share relay is disconnected".to_owned());
+        }
+        if query.max_bytes > LIVE_SHARE_CHUNK_BYTES {
+            return Err(format!(
+                "a Live Share transcript read is at most {LIVE_SHARE_CHUNK_BYTES} bytes"
+            ));
+        }
+        let request = TranscriptRequestV1 {
+            request_id: RequestId::generate()
+                .map_err(|_| "could not generate a transcript request ID".to_owned())?,
+            binding: query.binding,
+            offset: query.offset,
+            max_bytes: query.max_bytes,
+        };
+        request
+            .validate()
+            .map_err(|error| format!("transcript request is invalid: {error}"))?;
+        let reservation = self.inner.transcripts.reserve()?;
+        let (completion, receiver) = oneshot::channel();
+        self.inner
+            .transcripts
+            .sender
+            .try_send(QueuedTranscriptRequest {
+                request,
+                completion,
+                _reservation: reservation,
+            })
+            .map_err(|_| "Live Share transcript queue is unavailable".to_owned())?;
+        Ok(receiver)
     }
 
     /// Ask the host to resolve and return one clickable file token. The
@@ -1201,6 +1330,62 @@ struct QueuedFileFetch {
     _reservation: FileFetchQueueReservation,
 }
 
+/// A viewer's Session Connect transcript requests on their way to the relay
+/// loop (ADR-0287). They have a queue of their own so that a burst of them
+/// never fills the small command queue that carries `Disconnect`.
+struct JoinTranscriptQueue {
+    sender: mpsc::Sender<QueuedTranscriptRequest>,
+    /// Requests queued or awaiting the host's answer.
+    outstanding: Arc<AtomicUsize>,
+}
+
+impl JoinTranscriptQueue {
+    fn new() -> (Self, mpsc::Receiver<QueuedTranscriptRequest>) {
+        let (sender, receiver) = mpsc::channel(JOINER_TRANSCRIPT_MAX_OUTSTANDING);
+        (
+            Self {
+                sender,
+                outstanding: Arc::new(AtomicUsize::new(0)),
+            },
+            receiver,
+        )
+    }
+
+    fn reserve(&self) -> Result<TranscriptRequestReservation, String> {
+        let previous = self.outstanding.fetch_add(1, Ordering::SeqCst);
+        // Released on drop, also when refused here.
+        let reservation = TranscriptRequestReservation {
+            outstanding: Arc::clone(&self.outstanding),
+        };
+        if previous >= JOINER_TRANSCRIPT_MAX_OUTSTANDING {
+            return Err("Live Share is busy with other transcript requests".to_owned());
+        }
+        Ok(reservation)
+    }
+}
+
+struct TranscriptRequestReservation {
+    outstanding: Arc<AtomicUsize>,
+}
+
+impl Drop for TranscriptRequestReservation {
+    fn drop(&mut self) {
+        self.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct QueuedTranscriptRequest {
+    request: TranscriptRequestV1,
+    completion: oneshot::Sender<Result<TranscriptReply, String>>,
+    _reservation: TranscriptRequestReservation,
+}
+
+impl QueuedTranscriptRequest {
+    fn complete(self, result: Result<TranscriptReply, String>) {
+        let _receiver_gone = self.completion.send(result);
+    }
+}
+
 impl QueuedFileFetch {
     fn complete(mut self, result: Result<LiveShareFetchedFile, String>) {
         if let Some(completion) = self.completion.take()
@@ -1347,7 +1532,18 @@ struct JoinLoopState {
     output_decoder: OutputDecoderV1,
     attachments: JoinAttachmentRuntime,
     file_fetch: Option<IncomingFileFetch>,
+    /// Transcript requests sent on this connection, awaiting the host.
+    transcripts: HashMap<RequestId, QueuedTranscriptRequest>,
 }
+
+/// What the relay loop receives from the app, kept across reconnects.
+struct JoinReceivers {
+    input: mpsc::Receiver<Vec<u8>>,
+    command: mpsc::Receiver<JoinCommand>,
+    transcript: mpsc::Receiver<QueuedTranscriptRequest>,
+}
+
+const JOIN_RECONNECTING: &str = "Live Share host is reconnecting";
 
 struct IncomingFileFetch {
     transfer_id: TransferId,
@@ -1398,6 +1594,7 @@ enum JoinerBinaryAction {
         total_chunks: u32,
         sha256: [u8; 32],
     },
+    TranscriptResponse(TranscriptResponseV1),
 }
 
 fn attachment_total_chunks(size: usize) -> Result<u32, String> {
@@ -1524,6 +1721,7 @@ async fn join_live_share_with_staging_root(
 
     let (input_sender, input_receiver) = mpsc::channel(JOINER_INPUT_QUEUE_FRAMES);
     let (command_sender, command_receiver) = mpsc::channel(JOINER_COMMAND_QUEUE_FRAMES);
+    let (transcripts, transcript_receiver) = JoinTranscriptQueue::new();
     let status = Arc::new(Mutex::new(JoinShareStatus {
         phase: JoinSharePhase::Active,
         attachment: None,
@@ -1539,6 +1737,7 @@ async fn join_live_share_with_staging_root(
             sid,
             invite,
             command: command_sender.clone(),
+            transcripts,
             status: Arc::clone(&status),
             attachment_budget,
         }),
@@ -1560,8 +1759,11 @@ async fn join_live_share_with_staging_root(
     ));
     tokio::spawn(run_joiner_socket(
         socket,
-        input_receiver,
-        command_receiver,
+        JoinReceivers {
+            input: input_receiver,
+            command: command_receiver,
+            transcript: transcript_receiver,
+        },
         route_sequences,
         bootstrap.inbound_sequences,
         active_stream,
@@ -1956,7 +2158,8 @@ async fn receive_join_bootstrap(
                             );
                         }
                         SealedPayloadV1::AttachmentAck { .. }
-                        | SealedPayloadV1::AttachmentResult { .. } => {}
+                        | SealedPayloadV1::AttachmentResult { .. }
+                        | SealedPayloadV1::TranscriptResponse { .. } => {}
                         SealedPayloadV1::TerminalSnapshotAck { .. }
                         | SealedPayloadV1::ViewerInput { .. }
                         | SealedPayloadV1::AttachmentOffer { .. }
@@ -1968,7 +2171,8 @@ async fn receive_join_bootstrap(
                         | SealedPayloadV1::ExecutionRequest { .. }
                         | SealedPayloadV1::ExecutionEvent { .. }
                         | SealedPayloadV1::CapabilityRequest { .. }
-                        | SealedPayloadV1::CapabilityEvent { .. } => {
+                        | SealedPayloadV1::CapabilityEvent { .. }
+                        | SealedPayloadV1::TranscriptRequest { .. } => {
                             return Err(
                                 "Live Share host sent a joiner-only encrypted payload".to_owned()
                             );
@@ -1991,8 +2195,7 @@ async fn receive_join_bootstrap(
 
 async fn run_joiner_socket(
     mut socket: HostSocket,
-    mut input_receiver: mpsc::Receiver<Vec<u8>>,
-    mut command_receiver: mpsc::Receiver<JoinCommand>,
+    mut receivers: JoinReceivers,
     route_sequences: RouteSequences,
     inbound_sequences: SequenceTracker,
     terminal_stream: ActiveTerminalStream,
@@ -2006,13 +2209,13 @@ async fn run_joiner_socket(
         output_decoder: OutputDecoderV1::awaiting_reset(),
         attachments: JoinAttachmentRuntime::default(),
         file_fetch: None,
+        transcripts: HashMap::new(),
     };
     let mut reconnect_pending = VecDeque::new();
     let reason = 'connections: loop {
         let disconnect_reason = run_joiner_loop(
             &mut socket,
-            &mut input_receiver,
-            &mut command_receiver,
+            &mut receivers,
             &mut state,
             &context,
             &file_stage_sender,
@@ -2024,6 +2227,9 @@ async fn run_joiner_socket(
             disconnect_reason.clone(),
             &context.status,
         );
+        // The host answers only the client ID that asked, and a reconnected
+        // viewer gets a new one: these answers will never arrive.
+        fail_join_transcripts(&mut state.transcripts, &disconnect_reason);
         let session_ended = context.status.lock().map_or(true, |status| {
             matches!(status.phase, JoinSharePhase::Ended(_))
         });
@@ -2057,8 +2263,7 @@ async fn run_joiner_socket(
         set_join_attachment(&context.status, None);
 
         match reconnect_joiner_socket(
-            &mut input_receiver,
-            &mut command_receiver,
+            &mut receivers,
             &mut file_stage_receiver,
             &context,
             disconnect_reason,
@@ -2082,6 +2287,7 @@ async fn run_joiner_socket(
                         current: None,
                     },
                     file_fetch: None,
+                    transcripts: HashMap::new(),
                 };
                 set_join_metadata(&context.status, resumed.bootstrap.metadata);
                 set_join_active(&context.status);
@@ -2102,6 +2308,11 @@ async fn run_joiner_socket(
         }
     };
     fail_join_file_fetch(&mut state.file_fetch, reason.clone(), &context.status);
+    fail_join_transcripts(&mut state.transcripts, &reason);
+    receivers.transcript.close();
+    while let Ok(queued) = receivers.transcript.try_recv() {
+        queued.complete(Err(reason.clone()));
+    }
     if let Some(first) = reconnect_pending.front() {
         set_join_attachment(
             &context.status,
@@ -2132,8 +2343,7 @@ enum JoinReconnectFailure {
 }
 
 async fn reconnect_joiner_socket(
-    input_receiver: &mut mpsc::Receiver<Vec<u8>>,
-    command_receiver: &mut mpsc::Receiver<JoinCommand>,
+    receivers: &mut JoinReceivers,
     file_stage_receiver: &mut mpsc::UnboundedReceiver<JoinFileStageCompletion>,
     context: &JoinRunContext,
     initial_reason: String,
@@ -2152,13 +2362,16 @@ async fn reconnect_joiner_socket(
             loop {
                 tokio::select! {
                     biased;
-                    command = command_receiver.recv() => {
+                    command = receivers.command.recv() => {
                         handle_join_reconnect_command(command, reconnect_pending)?;
                     }
-                    input = input_receiver.recv() => {
+                    input = receivers.input.recv() => {
                         if input.is_none() {
                             return Err("relay input closed".to_owned());
                         }
+                    }
+                    Some(queued) = receivers.transcript.recv() => {
+                        queued.complete(Err(JOIN_RECONNECTING.to_owned()));
                     }
                     completion = file_stage_receiver.recv() => {
                         cleanup_stale_join_file_completion(completion);
@@ -2173,13 +2386,16 @@ async fn reconnect_joiner_socket(
         let connected = loop {
             tokio::select! {
                 biased;
-                command = command_receiver.recv() => {
+                command = receivers.command.recv() => {
                     handle_join_reconnect_command(command, reconnect_pending)?;
                 }
-                input = input_receiver.recv() => {
+                input = receivers.input.recv() => {
                     if input.is_none() {
                         return Err("relay input closed".to_owned());
                     }
+                }
+                Some(queued) = receivers.transcript.recv() => {
+                    queued.complete(Err(JOIN_RECONNECTING.to_owned()));
                 }
                 completion = file_stage_receiver.recv() => {
                     cleanup_stale_join_file_completion(completion);
@@ -2253,13 +2469,16 @@ async fn reconnect_joiner_socket(
             loop {
                 tokio::select! {
                     biased;
-                    command = command_receiver.recv() => {
+                    command = receivers.command.recv() => {
                         handle_join_reconnect_command(command, reconnect_pending)?;
                     }
-                    input = input_receiver.recv() => {
+                    input = receivers.input.recv() => {
                         if input.is_none() {
                             return Err("relay input closed".to_owned());
                         }
+                    }
+                    Some(queued) = receivers.transcript.recv() => {
+                        queued.complete(Err(JOIN_RECONNECTING.to_owned()));
                     }
                     completion = file_stage_receiver.recv() => {
                         cleanup_stale_join_file_completion(completion);
@@ -2295,7 +2514,7 @@ fn handle_join_reconnect_command(
     match command {
         Some(JoinCommand::QueueAttachments(attachments)) => reconnect_pending.extend(attachments),
         Some(JoinCommand::RequestFile(request)) => {
-            request.complete(Err("Live Share host is reconnecting".to_owned()));
+            request.complete(Err(JOIN_RECONNECTING.to_owned()));
         }
         Some(JoinCommand::Disconnect) => return Err("relay disconnected".to_owned()),
         None => return Err("relay controller closed".to_owned()),
@@ -2407,8 +2626,7 @@ fn relay_went_silent(last_inbound: TokioInstant, now: TokioInstant) -> bool {
 
 async fn run_joiner_loop(
     socket: &mut HostSocket,
-    input_receiver: &mut mpsc::Receiver<Vec<u8>>,
-    command_receiver: &mut mpsc::Receiver<JoinCommand>,
+    receivers: &mut JoinReceivers,
     state: &mut JoinLoopState,
     context: &JoinRunContext,
     file_stage_sender: &mpsc::UnboundedSender<JoinFileStageCompletion>,
@@ -2420,7 +2638,7 @@ async fn run_joiner_loop(
     let mut last_inbound = TokioInstant::now();
     loop {
         tokio::select! {
-            command = command_receiver.recv() => {
+            command = receivers.command.recv() => {
                 match command {
                     Some(JoinCommand::QueueAttachments(batch)) => {
                         if state.attachments.current.is_none()
@@ -2468,7 +2686,17 @@ async fn run_joiner_loop(
                     }
                 }
             }
-            input = input_receiver.recv() => {
+            Some(queued) = receivers.transcript.recv() => {
+                if let Err(error) = send_join_transcript_request(
+                    socket,
+                    state,
+                    context,
+                    queued,
+                ).await {
+                    return error;
+                }
+            }
+            input = receivers.input.recv() => {
                 let Some(bytes) = input else {
                     let _close_result = send_ws(socket, Message::Close(None)).await;
                     return "relay input closed".to_owned();
@@ -2706,6 +2934,13 @@ async fn handle_joiner_message(
                     )
                     .await?;
                 }
+                JoinerBinaryAction::TranscriptResponse(response) => {
+                    // An answer to a request this loop no longer holds (it
+                    // was failed already) is dropped.
+                    if let Some(queued) = state.transcripts.remove(&response.request_id) {
+                        queued.complete(Ok(transcript_reply_from_wire(response)));
+                    }
+                }
             }
             Ok(None)
         }
@@ -2835,6 +3070,9 @@ fn handle_joiner_binary(
             set_join_metadata(&context.status, metadata_from_wire(*metadata));
             Ok(JoinerBinaryAction::None)
         }
+        SealedPayloadV1::TranscriptResponse { response } => {
+            Ok(JoinerBinaryAction::TranscriptResponse(response))
+        }
         SealedPayloadV1::TerminalSnapshotBegin { .. }
         | SealedPayloadV1::TerminalSnapshotChunk { .. }
         | SealedPayloadV1::TerminalSnapshotFinish { .. } => {
@@ -2848,7 +3086,8 @@ fn handle_joiner_binary(
         | SealedPayloadV1::ExecutionRequest { .. }
         | SealedPayloadV1::ExecutionEvent { .. }
         | SealedPayloadV1::CapabilityRequest { .. }
-        | SealedPayloadV1::CapabilityEvent { .. } => {
+        | SealedPayloadV1::CapabilityEvent { .. }
+        | SealedPayloadV1::TranscriptRequest { .. } => {
             Err("Live Share host sent a joiner-only encrypted payload".to_owned())
         }
     }
@@ -3348,6 +3587,80 @@ fn fail_join_file_fetch(
     current.queued.complete(Err(detail));
 }
 
+/// Send one Session Connect transcript request and hold it until the host
+/// answers or the connection ends (ADR-0287).
+async fn send_join_transcript_request(
+    socket: &mut HostSocket,
+    state: &mut JoinLoopState,
+    context: &JoinRunContext,
+    queued: QueuedTranscriptRequest,
+) -> Result<(), String> {
+    forget_abandoned_transcripts(&mut state.transcripts);
+    if queued.completion.is_closed() {
+        return Ok(());
+    }
+    let request = queued.request.clone();
+    // Held before sending, so a failed send fails it with the loop's reason.
+    state.transcripts.insert(request.request_id, queued);
+    send_joiner_sealed(
+        socket,
+        &mut state.route_sequences,
+        &context.room_key,
+        context.sid,
+        context.client_id,
+        RouteMetadataV1::TranscriptRequest,
+        SealedPayloadV1::TranscriptRequest { request },
+    )
+    .await
+}
+
+/// Free the slots of requests whose caller gave up (Session Connect times a
+/// request out). An answer the relay never brings, such as a request the
+/// broker refused, would otherwise hold its slot until the next reconnect.
+fn forget_abandoned_transcripts(transcripts: &mut HashMap<RequestId, QueuedTranscriptRequest>) {
+    transcripts.retain(|_, pending| !pending.completion.is_closed());
+}
+
+fn fail_join_transcripts(
+    transcripts: &mut HashMap<RequestId, QueuedTranscriptRequest>,
+    reason: &str,
+) {
+    for (_, queued) in transcripts.drain() {
+        queued.complete(Err(reason.to_owned()));
+    }
+}
+
+fn status_hint_from_wire(status: AgentStatusV1) -> StatusHint {
+    match status {
+        AgentStatusV1::Idle => StatusHint::Idle,
+        AgentStatusV1::Busy => StatusHint::Running,
+        AgentStatusV1::Waiting => StatusHint::Waiting,
+    }
+}
+
+const fn status_hint_to_wire(status: StatusHint) -> AgentStatusV1 {
+    match status {
+        StatusHint::Idle => AgentStatusV1::Idle,
+        StatusHint::Running => AgentStatusV1::Busy,
+        StatusHint::Waiting => AgentStatusV1::Waiting,
+    }
+}
+
+fn transcript_reply_from_wire(response: TranscriptResponseV1) -> TranscriptReply {
+    TranscriptReply {
+        binding: response.binding,
+        status: response.status.map(status_hint_from_wire),
+        input_idle_ms: response.input_idle_ms,
+        read: match response.read {
+            TranscriptReadV1::Bytes { file_len, bytes } => RelayRead::Bytes { file_len, bytes },
+            TranscriptReadV1::Missing => RelayRead::Missing,
+            TranscriptReadV1::Unbound => RelayRead::Unbound,
+            TranscriptReadV1::BindingChanged => RelayRead::BindingChanged,
+            TranscriptReadV1::Failed { reason } => RelayRead::Failed(reason),
+        },
+    }
+}
+
 async fn start_next_join_attachment(
     socket: &mut HostSocket,
     route_sequences: &mut RouteSequences,
@@ -3715,6 +4028,10 @@ enum HostBinaryAction {
         transfer_id: TransferId,
         result: AttachmentResultV1,
     },
+    TranscriptRequested {
+        client_id: ClientId,
+        request: TranscriptRequestV1,
+    },
 }
 
 struct HostAttachmentCompletion {
@@ -3733,6 +4050,11 @@ struct PreparedFileFetch {
     data: Vec<u8>,
     sha256: [u8; 32],
     total_chunks: u32,
+}
+
+struct HostTranscriptCompletion {
+    client_id: ClientId,
+    response: TranscriptResponseV1,
 }
 
 struct HostFileFetchCompletion {
@@ -3771,6 +4093,10 @@ struct HostAttachmentRuntime {
     processing: HashSet<(ClientId, TransferId)>,
     fetch_preparing: HashSet<(ClientId, TransferId)>,
     fetch_outgoing: HashMap<ClientId, OutgoingFileFetch>,
+    /// Transcript reads running for viewers on this connection (ADR-0287).
+    /// A read that finishes after its viewer left or the host reconnected
+    /// is not answered.
+    transcript_reads: HashSet<(ClientId, RequestId)>,
 }
 
 struct HostRunContext {
@@ -3789,6 +4115,7 @@ struct HostRunContext {
     attachment_target: HostAttachmentTarget,
     attachment_credit_chunks: u32,
     status: Arc<Mutex<HostShareStatus>>,
+    transcript: Arc<Mutex<HostTranscriptState>>,
 }
 
 struct RouteSequences {
@@ -3858,6 +4185,7 @@ pub async fn start_host_share(
     let generation = terminal.attach_host_share(terminal_sender.clone())?;
     let (command_sender, command_receiver) = mpsc::channel(HOST_COMMAND_QUEUE_FRAMES);
     let metadata = Arc::new(Mutex::new(metadata));
+    let transcript = Arc::new(Mutex::new(HostTranscriptState::default()));
     let status = Arc::new(Mutex::new(HostShareStatus {
         invite: Some(invite),
         viewer_count: 0,
@@ -3884,6 +4212,7 @@ pub async fn start_host_share(
         attachment_target,
         attachment_credit_chunks,
         status: Arc::clone(&status),
+        transcript: Arc::clone(&transcript),
     };
     tokio::spawn(run_host_socket(
         socket,
@@ -3899,6 +4228,7 @@ pub async fn start_host_share(
             generation,
             status,
             metadata,
+            transcript,
         }),
     })
 }
@@ -3987,6 +4317,10 @@ async fn run_host_socket(
         mpsc::unbounded_channel();
     let (file_fetch_completion_sender, mut file_fetch_completion_receiver) =
         mpsc::unbounded_channel();
+    // Not drained while reconnecting: a read that ends then is dropped by
+    // `transcript_reads`, which the reconnect resets.
+    let (transcript_completion_sender, mut transcript_completion_receiver) =
+        mpsc::unbounded_channel::<HostTranscriptCompletion>();
     let mut pending_rotate = false;
     let mut pending_metadata = false;
     let mut output_encoder = OutputEncoderV1::new();
@@ -4077,6 +4411,7 @@ async fn run_host_socket(
                         HostCompletionSenders {
                             attachment: &attachment_completion_sender,
                             file_fetch: &file_fetch_completion_sender,
+                            transcript: &transcript_completion_sender,
                         },
                         &context,
                     ).await {
@@ -4147,6 +4482,21 @@ async fn run_host_socket(
                             total_bytes: completion.total_size,
                         }),
                     );
+                }
+                Some(completion) = transcript_completion_receiver.recv() => {
+                    let key = (completion.client_id, completion.response.request_id);
+                    if !attachments.transcript_reads.remove(&key) {
+                        continue;
+                    }
+                    if let Err(error) = send_transcript_response(
+                        &mut socket,
+                        &mut route_sequences,
+                        &context,
+                        completion.client_id,
+                        completion.response,
+                    ).await {
+                        break error;
+                    }
                 }
                 completion = file_fetch_completion_receiver.recv() => {
                     let Some(completion) = completion else {
@@ -4618,6 +4968,7 @@ enum HostIncoming {
 struct HostCompletionSenders<'a> {
     attachment: &'a mpsc::UnboundedSender<HostAttachmentCompletion>,
     file_fetch: &'a mpsc::UnboundedSender<HostFileFetchCompletion>,
+    transcript: &'a mpsc::UnboundedSender<HostTranscriptCompletion>,
 }
 
 struct HostIncomingState<'a> {
@@ -4802,6 +5153,18 @@ async fn handle_incoming(
                         context,
                     )?;
                 }
+                HostBinaryAction::TranscriptRequested { client_id, request } => {
+                    start_host_transcript_read(
+                        socket,
+                        route_sequences,
+                        &mut attachments.transcript_reads,
+                        completion_senders.transcript,
+                        context,
+                        client_id,
+                        request,
+                    )
+                    .await?;
+                }
             }
             Ok(HostIncoming::Continue)
         }
@@ -4844,6 +5207,9 @@ async fn handle_control(
                 .fetch_preparing
                 .retain(|(candidate, _)| *candidate != client_id);
             attachments.fetch_outgoing.remove(&client_id);
+            attachments
+                .transcript_reads
+                .retain(|(candidate, _)| *candidate != client_id);
             Ok(HostIncoming::Continue)
         }
         ControlFrameV1::PresenceChanged { sid, clients } if sid == context.sid => {
@@ -5048,6 +5414,9 @@ fn handle_binary(
             transfer_id,
             result,
         }),
+        SealedPayloadV1::TranscriptRequest { request } => {
+            Ok(HostBinaryAction::TranscriptRequested { client_id, request })
+        }
         SealedPayloadV1::AttachmentOffer {
             transfer_id,
             declared_size,
@@ -5187,7 +5556,8 @@ fn handle_binary(
         | SealedPayloadV1::ExecutionRequest { .. }
         | SealedPayloadV1::ExecutionEvent { .. }
         | SealedPayloadV1::CapabilityRequest { .. }
-        | SealedPayloadV1::CapabilityEvent { .. } => {
+        | SealedPayloadV1::CapabilityEvent { .. }
+        | SealedPayloadV1::TranscriptResponse { .. } => {
             Err("Live Share joiner sent a host-only encrypted payload".to_owned())
         }
     }
@@ -5241,6 +5611,157 @@ async fn send_attachment_result(
             transfer_id,
             result,
         },
+    )
+    .await
+}
+
+/// Answer one viewer's transcript request (ADR-0287): read in
+/// `spawn_blocking`, at most [`HOST_TRANSCRIPT_READS_PER_JOINER`] at once per
+/// viewer; the answer goes out from the host loop when the read completes.
+async fn start_host_transcript_read(
+    socket: &mut HostSocket,
+    route_sequences: &mut RouteSequences,
+    reads: &mut HashSet<(ClientId, RequestId)>,
+    completion_sender: &mpsc::UnboundedSender<HostTranscriptCompletion>,
+    context: &HostRunContext,
+    client_id: ClientId,
+    request: TranscriptRequestV1,
+) -> Result<(), String> {
+    let source = {
+        let mut state = context
+            .transcript
+            .lock()
+            .map_err(|_| "sharing transcript state is unavailable".to_owned())?;
+        state.last_request = Some(std::time::Instant::now());
+        if state.holds_answers() {
+            return Ok(());
+        }
+        state.source.clone()
+    };
+    let input_idle_ms = host_input_idle_ms(&context.activity);
+    let in_flight = reads
+        .iter()
+        .filter(|(candidate, _)| *candidate == client_id)
+        .count();
+    if in_flight >= HOST_TRANSCRIPT_READS_PER_JOINER
+        || !reads.insert((client_id, request.request_id))
+    {
+        let response = TranscriptResponseV1 {
+            request_id: request.request_id,
+            binding: source.binding,
+            status: source.status.map(status_hint_to_wire),
+            input_idle_ms,
+            read: TranscriptReadV1::Failed {
+                reason: "busy".to_owned(),
+            },
+        };
+        return send_transcript_response(socket, route_sequences, context, client_id, response)
+            .await;
+    }
+    let completion_sender = completion_sender.clone();
+    let _task = tokio::task::spawn_blocking(move || {
+        let response = answer_transcript_request(&source, &request, input_idle_ms);
+        let _sent = completion_sender.send(HostTranscriptCompletion {
+            client_id,
+            response,
+        });
+    });
+    Ok(())
+}
+
+fn host_input_idle_ms(activity: &SessionActivity) -> Option<u64> {
+    activity.ms_since_human_input(u64::try_from(crate::config::epoch_ms()).unwrap_or(0))
+}
+
+/// The host's answer to one transcript request, from the shared session's
+/// current source. Blocking: it reads the transcript.
+fn answer_transcript_request(
+    source: &HostTranscriptSource,
+    request: &TranscriptRequestV1,
+    input_idle_ms: Option<u64>,
+) -> TranscriptResponseV1 {
+    let read = match (&source.binding, &source.location) {
+        (bound, _)
+            if request
+                .binding
+                .as_ref()
+                .is_some_and(|wanted| bound.as_ref() != Some(wanted)) =>
+        {
+            TranscriptReadV1::BindingChanged
+        }
+        (None, _) => TranscriptReadV1::Unbound,
+        (Some(_), None) => TranscriptReadV1::Missing,
+        (Some(_), Some(location)) => read_transcript_range(location, request),
+    };
+    TranscriptResponseV1 {
+        request_id: request.request_id,
+        binding: source.binding.clone(),
+        status: source.status.map(status_hint_to_wire),
+        input_idle_ms,
+        read,
+    }
+}
+
+fn read_transcript_range(
+    location: &TranscriptLocation,
+    request: &TranscriptRequestV1,
+) -> TranscriptReadV1 {
+    let read = if request.max_bytes == 0 {
+        crate::session_connect::probe_length(location).map(|file_len| (file_len, Vec::new()))
+    } else {
+        let cap = usize::try_from(request.max_bytes)
+            .unwrap_or(BULK_CHUNK_MAX_BYTES)
+            .min(BULK_CHUNK_MAX_BYTES);
+        crate::session_connect::read_range(location, request.offset, cap)
+            .map(|read| (read.file_len, read.bytes))
+    };
+    match read {
+        Ok((file_len, bytes)) => {
+            // A file that grew between its length and its read still names
+            // a length that covers the bytes sent.
+            let end = request
+                .offset
+                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            let file_len = if bytes.is_empty() {
+                file_len
+            } else {
+                file_len.max(end)
+            };
+            TranscriptReadV1::Bytes { file_len, bytes }
+        }
+        Err(ReadError::Missing) => TranscriptReadV1::Missing,
+        Err(ReadError::Failed(reason)) => TranscriptReadV1::Failed {
+            reason: transcript_failure_reason(&reason),
+        },
+    }
+}
+
+/// A read failure as the wire carries it: no NUL, not empty, at most
+/// [`TRANSCRIPT_REASON_MAX_BYTES`].
+fn transcript_failure_reason(reason: &str) -> String {
+    let reason = reason.replace('\0', " ");
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return "the transcript could not be read".to_owned();
+    }
+    truncate_utf8(reason.to_owned(), TRANSCRIPT_REASON_MAX_BYTES)
+}
+
+async fn send_transcript_response(
+    socket: &mut HostSocket,
+    route_sequences: &mut RouteSequences,
+    context: &HostRunContext,
+    client_id: ClientId,
+    response: TranscriptResponseV1,
+) -> Result<(), String> {
+    send_sealed(
+        socket,
+        route_sequences,
+        context,
+        RouteMetadataV1::TranscriptResponse {
+            target_client_id: client_id,
+        },
+        SealedPayloadV1::TranscriptResponse { response },
     )
     .await
 }
@@ -7527,6 +8048,7 @@ mod tests {
                 sid: SessionId::from_bytes([0; 16]),
                 invite: test_relay_invite(),
                 command,
+                transcripts: JoinTranscriptQueue::new().0,
                 status: Arc::new(Mutex::new(JoinShareStatus {
                     phase: JoinSharePhase::Active,
                     attachment: None,
@@ -8697,6 +9219,482 @@ mod tests {
         ));
 
         cleanup_staged_file(&fetched.local_path);
+        drop(joined);
+        drop(host);
+        fixture.close().unwrap();
+    }
+
+    fn transcript_request_for(
+        binding: Option<&str>,
+        offset: u64,
+        max_bytes: u32,
+    ) -> TranscriptRequestV1 {
+        TranscriptRequestV1 {
+            request_id: RequestId::from_bytes([0x71; 16]),
+            binding: binding.map(str::to_owned),
+            offset,
+            max_bytes,
+        }
+    }
+
+    fn transcript_fixture(len: usize) -> (tempfile::TempDir, PathBuf, Vec<u8>) {
+        let fixture = tempfile::Builder::new()
+            .prefix("muxdock-live-share-transcript-")
+            .tempdir()
+            .unwrap();
+        let path = fixture.path().join("abc.jsonl");
+        let data: Vec<u8> = (0..len)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        fs::write(&path, &data).unwrap();
+        (fixture, path, data)
+    }
+
+    fn file_len_of(data: &[u8]) -> u64 {
+        u64::try_from(data.len()).unwrap()
+    }
+
+    #[test]
+    fn host_answers_transcript_requests_from_its_source() {
+        let (fixture, path, data) = transcript_fixture(1000);
+        let source = HostTranscriptSource {
+            binding: Some("abc".to_owned()),
+            location: Some(TranscriptLocation::Local(path)),
+            status: Some(StatusHint::Running),
+        };
+        let answer = |request: TranscriptRequestV1| {
+            let response = answer_transcript_request(&source, &request, Some(42));
+            response.validate().unwrap();
+            assert_eq!(response.request_id, request.request_id);
+            assert_eq!(response.binding.as_deref(), Some("abc"));
+            assert_eq!(response.status, Some(AgentStatusV1::Busy));
+            assert_eq!(response.input_idle_ms, Some(42));
+            response.read
+        };
+
+        assert_eq!(
+            answer(transcript_request_for(Some("abc"), 0, 0)),
+            TranscriptReadV1::Bytes {
+                file_len: 1000,
+                bytes: Vec::new(),
+            },
+            "a status request reads only the length"
+        );
+        assert_eq!(
+            answer(transcript_request_for(Some("abc"), 100, 256)),
+            TranscriptReadV1::Bytes {
+                file_len: 1000,
+                bytes: data[100..356].to_vec(),
+            }
+        );
+        assert_eq!(
+            answer(transcript_request_for(None, 900, 256)),
+            TranscriptReadV1::Bytes {
+                file_len: 1000,
+                bytes: data[900..].to_vec(),
+            },
+            "no binding reads the current transcript"
+        );
+        assert_eq!(
+            answer(transcript_request_for(Some("abc"), 5000, 16)),
+            TranscriptReadV1::Bytes {
+                file_len: 1000,
+                bytes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            answer(transcript_request_for(Some("other"), 0, 16)),
+            TranscriptReadV1::BindingChanged
+        );
+
+        let unbound = HostTranscriptSource {
+            binding: None,
+            ..source.clone()
+        };
+        let read = |source: &HostTranscriptSource, binding: Option<&str>| {
+            answer_transcript_request(source, &transcript_request_for(binding, 0, 16), None).read
+        };
+        assert_eq!(read(&unbound, None), TranscriptReadV1::Unbound);
+        assert_eq!(
+            read(&unbound, Some("abc")),
+            TranscriptReadV1::BindingChanged
+        );
+        let not_found = HostTranscriptSource {
+            location: None,
+            ..source.clone()
+        };
+        assert_eq!(read(&not_found, Some("abc")), TranscriptReadV1::Missing);
+        let not_written = HostTranscriptSource {
+            location: Some(TranscriptLocation::Local(
+                fixture.path().join("not-written.jsonl"),
+            )),
+            ..source.clone()
+        };
+        assert_eq!(read(&not_written, Some("abc")), TranscriptReadV1::Missing);
+        let relay = HostTranscriptSource {
+            location: Some(TranscriptLocation::Relay {
+                binding: "abc".to_owned(),
+            }),
+            ..source
+        };
+        assert!(matches!(
+            read(&relay, Some("abc")),
+            TranscriptReadV1::Failed { .. }
+        ));
+        fixture.close().unwrap();
+    }
+
+    #[test]
+    fn transcript_failure_reasons_fit_the_wire() {
+        assert_eq!(transcript_failure_reason("  denied \0 "), "denied");
+        assert_eq!(
+            transcript_failure_reason(" "),
+            "the transcript could not be read"
+        );
+        let long = transcript_failure_reason(&"é".repeat(TRANSCRIPT_REASON_MAX_BYTES));
+        assert!(long.len() <= TRANSCRIPT_REASON_MAX_BYTES);
+        assert!(long.starts_with('é'));
+    }
+
+    #[test]
+    fn transcript_status_and_reads_convert_from_the_wire() {
+        for (wire, hint) in [
+            (AgentStatusV1::Idle, StatusHint::Idle),
+            (AgentStatusV1::Busy, StatusHint::Running),
+            (AgentStatusV1::Waiting, StatusHint::Waiting),
+        ] {
+            assert_eq!(status_hint_from_wire(wire), hint);
+            assert_eq!(status_hint_to_wire(hint), wire);
+        }
+        let reply = |read| {
+            transcript_reply_from_wire(TranscriptResponseV1 {
+                request_id: RequestId::from_bytes([1; 16]),
+                binding: Some("abc".to_owned()),
+                status: Some(AgentStatusV1::Busy),
+                input_idle_ms: Some(7),
+                read,
+            })
+        };
+        assert_eq!(
+            reply(TranscriptReadV1::Bytes {
+                file_len: 3,
+                bytes: b"abc".to_vec(),
+            }),
+            TranscriptReply {
+                binding: Some("abc".to_owned()),
+                status: Some(StatusHint::Running),
+                input_idle_ms: Some(7),
+                read: RelayRead::Bytes {
+                    file_len: 3,
+                    bytes: b"abc".to_vec(),
+                },
+            }
+        );
+        assert_eq!(reply(TranscriptReadV1::Missing).read, RelayRead::Missing);
+        assert_eq!(reply(TranscriptReadV1::Unbound).read, RelayRead::Unbound);
+        assert_eq!(
+            reply(TranscriptReadV1::BindingChanged).read,
+            RelayRead::BindingChanged
+        );
+        assert_eq!(
+            reply(TranscriptReadV1::Failed {
+                reason: "busy".to_owned(),
+            })
+            .read,
+            RelayRead::Failed("busy".to_owned())
+        );
+        assert_eq!(
+            usize::try_from(LIVE_SHARE_CHUNK_BYTES).unwrap(),
+            BULK_CHUNK_MAX_BYTES,
+            "Session Connect asks for the ranges one Live Share frame carries"
+        );
+    }
+
+    #[test]
+    fn transcript_requests_are_bounded_and_need_an_active_relay() {
+        let (queue, _receiver) = JoinTranscriptQueue::new();
+        let mut held: Vec<_> = (0..JOINER_TRANSCRIPT_MAX_OUTSTANDING)
+            .map(|_| queue.reserve().unwrap())
+            .collect();
+        assert!(queue.reserve().is_err());
+        assert_eq!(
+            queue.outstanding.load(Ordering::SeqCst),
+            JOINER_TRANSCRIPT_MAX_OUTSTANDING,
+            "a refused reservation is released"
+        );
+        drop(held.pop());
+        let again = queue.reserve().unwrap();
+        drop(again);
+        drop(held);
+        assert_eq!(queue.outstanding.load(Ordering::SeqCst), 0);
+
+        let controller = JoinShareController::detached_for_test();
+        assert!(
+            controller
+                .request_transcript(TranscriptQuery {
+                    binding: None,
+                    offset: 0,
+                    max_bytes: LIVE_SHARE_CHUNK_BYTES + 1,
+                })
+                .is_err()
+        );
+        controller.set_phase_for_test(JoinSharePhase::Ended("over".to_owned()));
+        assert!(
+            controller
+                .request_transcript(TranscriptQuery::status())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn abandoned_transcript_requests_free_their_slots() {
+        let (queue, _receiver) = JoinTranscriptQueue::new();
+        let mut pending = HashMap::new();
+        let mut kept = None;
+        for index in 0..JOINER_TRANSCRIPT_MAX_OUTSTANDING {
+            let (completion, reply) = oneshot::channel();
+            let request_id = RequestId::from_bytes([u8::try_from(index).unwrap(); 16]);
+            pending.insert(
+                request_id,
+                QueuedTranscriptRequest {
+                    request: TranscriptRequestV1 {
+                        request_id,
+                        binding: None,
+                        offset: 0,
+                        max_bytes: 0,
+                    },
+                    completion,
+                    _reservation: queue.reserve().unwrap(),
+                },
+            );
+            if index == 0 {
+                kept = Some(reply);
+            }
+        }
+        assert!(queue.reserve().is_err());
+        forget_abandoned_transcripts(&mut pending);
+        assert_eq!(pending.len(), 1, "only the request still awaited stays");
+        assert_eq!(queue.outstanding.load(Ordering::SeqCst), 1);
+        fail_join_transcripts(&mut pending, "gone");
+        assert_eq!(kept.unwrap().try_recv().unwrap(), Err("gone".to_owned()));
+        assert_eq!(queue.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    async fn start_transcript_share(
+        broker: &TestBroker,
+        terminal: Arc<TerminalRuntime>,
+        activity: Arc<SessionActivity>,
+    ) -> (HostShareController, JoinedLiveShare) {
+        let host_writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(CaptureWriter {
+                bytes: Arc::new(Mutex::new(Vec::new())),
+            })));
+        let host = start_host_share(
+            HostShareConfig::loopback(&broker.endpoint).unwrap(),
+            terminal,
+            host_writer,
+            activity,
+            HostShareSessionInfo {
+                title: "Transcript host".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+        )
+        .await
+        .unwrap();
+        let joined = join_live_share(
+            BrokerUrlPolicy::LoopbackDevelopment,
+            host.invite_text().unwrap(),
+        )
+        .await
+        .unwrap();
+        wait_for_active_viewer(&host).await;
+        (host, joined)
+    }
+
+    async fn ask_transcript(
+        controller: &JoinShareController,
+        query: TranscriptQuery,
+    ) -> TranscriptReply {
+        let reply = controller.request_transcript(query).unwrap();
+        timeout(TEST_TIMEOUT, reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn ranged(binding: &str, offset: u64, max_bytes: u32) -> TranscriptQuery {
+        TranscriptQuery {
+            binding: Some(binding.to_owned()),
+            offset,
+            max_bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_joiner_reads_the_shared_transcript_from_the_host() {
+        let broker = TestBroker::start().await;
+        let terminal = TerminalRuntime::new(Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        }))));
+        let activity = Arc::new(SessionActivity::default());
+        let (host, joined) = start_transcript_share(&broker, terminal, Arc::clone(&activity)).await;
+        let (fixture, path, data) = transcript_fixture(BULK_CHUNK_MAX_BYTES * 2 + 300);
+        assert!(!host.transcript_wanted());
+        host.set_transcript_source(HostTranscriptSource {
+            binding: Some("abc".to_owned()),
+            location: Some(TranscriptLocation::Local(path)),
+            status: Some(StatusHint::Waiting),
+        });
+        activity.note_human_input();
+
+        let status = ask_transcript(&joined.controller, TranscriptQuery::status()).await;
+        assert_eq!(status.binding.as_deref(), Some("abc"));
+        assert_eq!(status.status, Some(StatusHint::Waiting));
+        assert!(status.input_idle_ms.is_some_and(|idle| idle < 60_000));
+        assert_eq!(
+            status.read,
+            RelayRead::Bytes {
+                file_len: file_len_of(&data),
+                bytes: Vec::new(),
+            }
+        );
+        assert!(host.transcript_wanted());
+
+        let range = ask_transcript(
+            &joined.controller,
+            ranged("abc", 10, LIVE_SHARE_CHUNK_BYTES),
+        )
+        .await;
+        assert_eq!(
+            range.read,
+            RelayRead::Bytes {
+                file_len: file_len_of(&data),
+                bytes: data[10..10 + BULK_CHUNK_MAX_BYTES].to_vec(),
+            }
+        );
+
+        // The Session Connect read: consecutive ranges up to the end.
+        let source = crate::relay_transcript::RelaySource::LiveShare(joined.controller.clone());
+        let delta =
+            crate::relay_transcript::read_relay_delta("abc", 5, source.chunk_bytes(), |query| {
+                source.request(query)
+            })
+            .await
+            .unwrap();
+        assert_eq!(delta.bytes, data[5..]);
+        assert_eq!(delta.file_len, file_len_of(&data));
+
+        let moved = ask_transcript(&joined.controller, ranged("other", 0, 16)).await;
+        assert_eq!(moved.read, RelayRead::BindingChanged);
+        assert_eq!(moved.binding.as_deref(), Some("abc"));
+
+        host.set_transcript_source(HostTranscriptSource {
+            binding: Some("fresh".to_owned()),
+            location: Some(TranscriptLocation::Local(
+                fixture.path().join("fresh.jsonl"),
+            )),
+            status: Some(StatusHint::Idle),
+        });
+        let missing = ask_transcript(&joined.controller, ranged("fresh", 0, 0)).await;
+        assert_eq!(missing.read, RelayRead::Missing);
+        assert_eq!(missing.status, Some(StatusHint::Idle));
+
+        host.set_transcript_source(HostTranscriptSource::default());
+        let unbound = ask_transcript(&joined.controller, TranscriptQuery::status()).await;
+        assert_eq!(unbound.read, RelayRead::Unbound);
+        assert_eq!(unbound.binding, None);
+        assert_eq!(unbound.status, None);
+
+        assert_eq!(joined.controller.phase(), JoinSharePhase::Active);
+        assert_eq!(host.display().phase, HostSharePhase::Active);
+        drop(joined);
+        drop(host);
+        fixture.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_transcript_request_fails_when_the_relay_reconnects() {
+        let broker = TestBroker::start().await;
+        let terminal = TerminalRuntime::new(Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 20,
+            rows: 4,
+        }))));
+        let (host, joined) = start_transcript_share(
+            &broker,
+            Arc::clone(&terminal),
+            Arc::new(SessionActivity::default()),
+        )
+        .await;
+        let (fixture, path, data) = transcript_fixture(64);
+        host.set_transcript_source(HostTranscriptSource {
+            binding: Some("abc".to_owned()),
+            location: Some(TranscriptLocation::Local(path)),
+            status: Some(StatusHint::Idle),
+        });
+        host.hold_transcript_answers_for_test(true);
+
+        let mut pending = joined
+            .controller
+            .request_transcript(TranscriptQuery::status())
+            .unwrap();
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                if host.transcript_wanted() {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the host receives the request");
+        assert!(matches!(
+            pending.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        terminal.record_host_share_failure(host.inner.generation, true, "test relay queue failure");
+        let failed = timeout(Duration::from_secs(6), &mut pending)
+            .await
+            .expect("a reconnect fails the pending request")
+            .unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+
+        timeout(Duration::from_secs(6), async {
+            loop {
+                if host.display().phase == HostSharePhase::Active
+                    && joined.controller.phase() == JoinSharePhase::Active
+                    && host.display().active_viewer_count == 1
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        host.hold_transcript_answers_for_test(false);
+        let status = ask_transcript(&joined.controller, TranscriptQuery::status()).await;
+        assert_eq!(
+            status.read,
+            RelayRead::Bytes {
+                file_len: file_len_of(&data),
+                bytes: Vec::new(),
+            },
+            "the rejoined viewer, with its new client ID, is answered"
+        );
+        assert_eq!(
+            joined
+                .controller
+                .inner
+                .transcripts
+                .outstanding
+                .load(Ordering::SeqCst),
+            0
+        );
         drop(joined);
         drop(host);
         fixture.close().unwrap();

@@ -5,6 +5,7 @@ pub mod config;
 mod execution;
 pub mod service;
 pub mod store;
+mod transcript;
 mod transport;
 mod uploads;
 

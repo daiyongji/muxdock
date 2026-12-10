@@ -816,6 +816,14 @@ fn zh_cn(source: &str) -> Option<&'static str> {
             "这个会话还不能发消息：MuxDock 还没找到它的记录"
         }
         "Introduction queued" => "已排队发送说明",
+        // Session Connect for relay tabs (ADR-0287).
+        "This Live Share has ended" => "这个实时共享已结束",
+        "The relay is reconnecting" => "中继正在重连",
+        "The Host needs a newer MuxDock for Session Connect" => {
+            "主机上的 MuxDock 版本太旧，不支持连接到会话"
+        }
+        "Take control of this tab to connect it" => "先取得这个标签页的控制权才能连接",
+        "The shared session is not running" => "共享的会话没有在运行",
         "transfer requires a Codex session" => "迁移需要 Codex 会话",
         "no focused session to open from" => "没有可用于打开内容的聚焦会话",
         "can't open session: missing launch context" => "无法打开会话：缺少启动上下文",
@@ -1326,6 +1334,11 @@ mod tests {
             "Connected",
             "Disconnected",
             "Introduction queued",
+            "This Live Share has ended",
+            "The relay is reconnecting",
+            "The Host needs a newer MuxDock for Session Connect",
+            "Take control of this tab to connect it",
+            "The shared session is not running",
         ] {
             assert_ne!(
                 translate(UiLanguage::SimplifiedChinese, source),

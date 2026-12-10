@@ -452,3 +452,15 @@ fn compressed_snapshot_carries_the_same_terminal_state_and_cut() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn agent_runs_keep_their_live_grid_on_resize() {
+    for tool in [
+        NativeTool::ClaudeCode,
+        NativeTool::Codex,
+        NativeTool::OpenCode,
+    ] {
+        assert!(repaints_own_screen(Some(tool)), "{tool:?}");
+    }
+    assert!(!repaints_own_screen(None));
+}

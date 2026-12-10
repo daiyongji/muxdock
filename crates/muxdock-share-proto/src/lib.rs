@@ -18,7 +18,7 @@ pub mod snapshot;
 pub mod snapshot_codec;
 
 /// Major version of the broker control and sealed-envelope protocol.
-pub const SHARE_PROTOCOL_VERSION: u16 = 10;
+pub const SHARE_PROTOCOL_VERSION: u16 = 11;
 
 /// Version of the semantic terminal bootstrap schema.
 pub const SNAPSHOT_FORMAT_VERSION: u16 = 2;

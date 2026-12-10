@@ -69,6 +69,9 @@ pub struct ProjectSnapshot {
     /// Largest file the Host accepts, from its last authentication; 0 for a
     /// Host without uploads (ADR-0242).
     pub upload_max_bytes: u64,
+    /// The Host answers transcript requests, from its last authentication
+    /// (ADR-0287).
+    pub transcript_read: bool,
     /// The last refused or unconfirmed keystroke or resize of each tab, by
     /// `attachment_key`. Only that tab's footer shows it, and only for
     /// `TERMINAL_ERROR_SHOWN_FOR` (ADR-0263).
@@ -608,6 +611,39 @@ impl Write for ProjectWriter {
 }
 
 impl ProjectConnection {
+    /// The Host answers transcript requests (Session Connect, ADR-0287). An
+    /// older Host drops the whole connection on a command it cannot parse, so
+    /// nothing may send one unless this is true.
+    pub fn transcript_read_supported(&self) -> bool {
+        self.state.lock_or_recover().transcript_read
+    }
+    /// Ask the Host for `session_id`'s transcript status and, when
+    /// `query.max_bytes > 0`, a byte range of it (ADR-0287).
+    ///
+    /// # Errors
+    ///
+    /// The Host cannot read transcripts, is unreachable, refused the
+    /// request, or answered with something else.
+    pub async fn read_transcript(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        query: crate::relay_transcript::TranscriptQuery,
+    ) -> Result<crate::relay_transcript::TranscriptReply, String> {
+        if !self.transcript_read_supported() {
+            return Err("this Host cannot read transcripts".to_owned());
+        }
+        let result = self
+            .request(Command::ReadTranscript {
+                session_id: session_id.to_owned(),
+                run_id: run_id.to_owned(),
+                binding: query.binding,
+                offset: query.offset,
+                max_bytes: query.max_bytes,
+            })
+            .await?;
+        transcript_reply(result)
+    }
     pub fn retry_connection(&self) {
         self.retry.notify_one();
     }
@@ -1066,6 +1102,46 @@ fn attachment_key(session_id: &str, run_id: &str) -> String {
     format!("{session_id}/{run_id}")
 }
 
+/// A Host's `ReadTranscript` answer as Session Connect sees it (ADR-0287).
+fn transcript_reply(result: ApiResult) -> Result<crate::relay_transcript::TranscriptReply, String> {
+    use crate::relay_transcript::{RelayRead, TranscriptReply};
+    use muxdock_core::agent_dock::StatusHint;
+    use muxdock_project_proto::api::{AgentStatusDto, TranscriptReadDto};
+    let ApiResult::Transcript {
+        binding,
+        status,
+        input_idle_ms,
+        read,
+    } = result
+    else {
+        return Err("the Host answered a transcript request with something else".to_owned());
+    };
+    let status = status.map(|status| match status {
+        AgentStatusDto::Busy => StatusHint::Running,
+        AgentStatusDto::Waiting => StatusHint::Waiting,
+        AgentStatusDto::Idle => StatusHint::Idle,
+    });
+    let read = match read {
+        TranscriptReadDto::Bytes {
+            file_len,
+            bytes_b64,
+        } => TranscriptReadDto::decode_bytes(&bytes_b64).map_or_else(
+            || RelayRead::Failed("the Host sent transcript bytes that are not base64".to_owned()),
+            |bytes| RelayRead::Bytes { file_len, bytes },
+        ),
+        TranscriptReadDto::Missing => RelayRead::Missing,
+        TranscriptReadDto::Unbound => RelayRead::Unbound,
+        TranscriptReadDto::BindingChanged => RelayRead::BindingChanged,
+        TranscriptReadDto::Failed { reason } => RelayRead::Failed(reason),
+    };
+    Ok(TranscriptReply {
+        binding,
+        status,
+        input_idle_ms,
+        read,
+    })
+}
+
 /// Retry only read-only attachment while the independently started runner is
 /// preparing. Every attempt retains the original session and run identity.
 async fn attach_when_ready<F, Fut>(
@@ -1170,6 +1246,7 @@ async fn establish(
         participant,
         participant_secret,
         upload_max_bytes,
+        transcript_read,
     } = client
         .handle
         .request(command)
@@ -1190,6 +1267,7 @@ async fn establish(
         connection_id: Some(client.handle.connection_id().into()),
         participant: Some(participant),
         upload_max_bytes,
+        transcript_read,
         ..ProjectSnapshot::default()
     };
     if let Ok(ApiResult::Projects { projects }) = client.handle.request(Command::ListProjects).await
@@ -1300,12 +1378,15 @@ async fn maintain(
                 Ok(ApiResult::Authenticated {
                     participant,
                     upload_max_bytes,
+                    transcript_read,
                     ..
                 }) if !participant.revoked => {
-                    // A Host upgraded while offline gains uploads here.
+                    // A Host upgraded while offline gains uploads and
+                    // transcript reads here.
                     let mut state = connection.state.lock_or_recover();
                     state.participant = Some(participant);
                     state.upload_max_bytes = upload_max_bytes;
+                    state.transcript_read = transcript_read;
                     drop(state);
                     restored = Some(next);
                 }
@@ -2027,6 +2108,84 @@ mod tests {
             reviving: Mutex::new(std::collections::HashSet::new()),
         })
     }
+    #[test]
+    fn transcript_answers_convert_for_session_connect() {
+        use crate::relay_transcript::RelayRead;
+        use muxdock_core::agent_dock::StatusHint;
+        use muxdock_project_proto::api::{AgentStatusDto, TranscriptReadDto};
+        let answer = |status, read| ApiResult::Transcript {
+            binding: Some("abc".into()),
+            status,
+            input_idle_ms: Some(1200),
+            read,
+        };
+        let reply = transcript_reply(answer(
+            Some(AgentStatusDto::Busy),
+            TranscriptReadDto::bytes(9, b"{\"a\":1}\n"),
+        ))
+        .unwrap();
+        assert_eq!(reply.binding.as_deref(), Some("abc"));
+        assert_eq!(reply.status, Some(StatusHint::Running));
+        assert_eq!(reply.input_idle_ms, Some(1200));
+        assert_eq!(
+            reply.read,
+            RelayRead::Bytes {
+                file_len: 9,
+                bytes: b"{\"a\":1}\n".to_vec()
+            }
+        );
+        for (status, hint) in [
+            (Some(AgentStatusDto::Waiting), Some(StatusHint::Waiting)),
+            (Some(AgentStatusDto::Idle), Some(StatusHint::Idle)),
+            (None, None),
+        ] {
+            let reply = transcript_reply(answer(status, TranscriptReadDto::Missing)).unwrap();
+            assert_eq!(reply.status, hint);
+        }
+        for (read, expected) in [
+            (TranscriptReadDto::Missing, RelayRead::Missing),
+            (TranscriptReadDto::Unbound, RelayRead::Unbound),
+            (TranscriptReadDto::BindingChanged, RelayRead::BindingChanged),
+            (
+                TranscriptReadDto::failed("disk"),
+                RelayRead::Failed("disk".into()),
+            ),
+        ] {
+            assert_eq!(transcript_reply(answer(None, read)).unwrap().read, expected);
+        }
+        let garbled = TranscriptReadDto::Bytes {
+            file_len: 1,
+            bytes_b64: "%%%%".into(),
+        };
+        assert!(matches!(
+            transcript_reply(answer(None, garbled)).unwrap().read,
+            RelayRead::Failed(_)
+        ));
+        assert!(transcript_reply(ApiResult::Ok).is_err());
+    }
+
+    #[tokio::test]
+    async fn transcript_requests_go_only_to_hosts_that_answer_them() {
+        use crate::relay_transcript::TranscriptQuery;
+        let connection = connection();
+        assert!(!connection.transcript_read_supported());
+        assert_eq!(
+            connection
+                .read_transcript("session-1", "run-1", TranscriptQuery::status())
+                .await,
+            Err("this Host cannot read transcripts".to_owned())
+        );
+        connection.state.lock_or_recover().transcript_read = true;
+        assert!(connection.transcript_read_supported());
+        // Sent now; with no relay connection it fails there.
+        assert_eq!(
+            connection
+                .read_transcript("session-1", "run-1", TranscriptQuery::status())
+                .await,
+            Err("shared project disconnected".to_owned())
+        );
+    }
+
     #[test]
     fn input_requires_online_exact_run_controller_and_running_state() {
         let mut session = session();

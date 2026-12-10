@@ -339,6 +339,15 @@ impl TerminalSession {
     pub fn is_relay(&self) -> bool {
         self.join_share.is_some() || self.project_share.is_some()
     }
+    /// A relay tab whose size changes can't reach the terminal it shows: a
+    /// joined Live Share tab, or a shared-project tab without input control.
+    pub fn relay_cannot_resize_source(&self) -> bool {
+        self.join_share.is_some()
+            || self
+                .project_share
+                .as_ref()
+                .is_some_and(|project| !project.can_input())
+    }
     /// Shared-project paths belong to the Host. Until its own file capability
     /// exists, neither local IO nor the legacy SSH/file-fetch path may use them.
     pub fn client_file_operations_allowed(&self) -> bool {

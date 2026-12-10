@@ -144,7 +144,9 @@ fn create_root(requested: &Path) -> io::Result<PathBuf> {
     validate_ancestors(parent)?;
     let root = fs::canonicalize(parent)?.join(name);
     // Exclusive creation rejects even an existing empty directory or a link.
-    fs::create_dir(&root)?;
+    // A packaged run would otherwise keep a root placed directly in AppData in
+    // the package's private copy (ADR-0286).
+    crate::package_appdata::create_dir_exclusive(&root)?;
     let canonical = fs::canonicalize(&root)?;
     if canonical != root {
         return Err(io::Error::other("isolated root changed during creation"));

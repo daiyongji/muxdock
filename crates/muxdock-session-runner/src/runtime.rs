@@ -14,6 +14,7 @@ use std::{
 
 use muxdock_core::{
     MutexExt,
+    tool::ToolKind,
     vt::{ScreenBuffer, ScreenSize, VtParser},
 };
 use muxdock_platform::{
@@ -29,7 +30,7 @@ use crate::{
     native::NativeObserver,
     protocol::{
         COMPRESSED_SNAPSHOT_FILE, CompressedSnapshot, INPUT_MAX_BYTES, IPC_VERSION, LEASE_MAX_MS,
-        READ_MAX_BYTES, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, RunState, RunnerCommand,
+        NativeTool, READ_MAX_BYTES, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, RunState, RunnerCommand,
         RunnerConfig, RunnerDescriptor, RunnerEvent, RunnerReply, RunnerRequest, RunnerStatus,
         TerminalEvent,
     },
@@ -154,6 +155,10 @@ fn start(config: RunnerConfig, endpoint: String) -> io::Result<(Arc<Runtime>, Ru
         rows: config.rows,
     });
     screen.set_scrollback_capacity(1000);
+    // Agent TUIs repaint their own screen on resize (ADR-0015). Reflowing
+    // their live grid strands old frames in history, so the runner keeps it
+    // as a desktop tab does. Tabs take this rule from the snapshot (ADR-0288).
+    screen.set_app_managed_screen(repaints_own_screen(config.native_tool));
     screen.set_reply_writer(move |reply| {
         let _ = reply_tx.try_send(reply.as_bytes().to_vec());
     });
@@ -694,6 +699,17 @@ fn random_id() -> io::Result<String> {
             ]
         })
         .collect())
+}
+
+/// True when the run's program draws its own screen, as every agent does.
+fn repaints_own_screen(tool: Option<NativeTool>) -> bool {
+    match tool {
+        Some(NativeTool::ClaudeCode) => ToolKind::ClaudeCode,
+        Some(NativeTool::Codex) => ToolKind::Codex,
+        Some(NativeTool::OpenCode) => ToolKind::OpenCode,
+        None => ToolKind::Shell,
+    }
+    .repaints_own_screen()
 }
 
 #[cfg(test)]

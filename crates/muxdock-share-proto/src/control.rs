@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn protocol_version_tracks_current_wire_schema() {
-        assert_eq!(SHARE_PROTOCOL_VERSION, 10);
+        assert_eq!(SHARE_PROTOCOL_VERSION, 11);
     }
 
     #[test]

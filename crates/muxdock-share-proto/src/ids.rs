@@ -91,6 +91,7 @@ public_id!(SessionId);
 public_id!(ClientId);
 public_id!(TransferId);
 public_id!(SnapshotId);
+public_id!(RequestId);
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct Secret32([u8; SECRET_BYTES]);

@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::{Task, window};
@@ -30,11 +31,16 @@ use muxdock_core::session_connect::{
 };
 use muxdock_core::settings::UiLanguage;
 use muxdock_core::tool::ToolKind;
+use muxdock_project_proto::api::SessionStatus;
 use muxdock_ui::i18n::tr;
 use muxdock_ui::{SessionConnectDialogModel, SessionConnectRow};
 
+use crate::relay_transcript::{
+    HostTranscriptSource, RelaySource, TranscriptQuery, TranscriptReply, probe_relay_length,
+    read_relay_delta,
+};
 use crate::scheduled_input_runtime::DelayedEnter;
-use crate::{CodexBinding, Message, MuxDockApp, config, session};
+use crate::{CodexBinding, Message, MuxDockApp, config, live_share, session};
 
 /// Most bytes one transcript read takes (spec 5.2); a larger backlog is read
 /// in further steps.
@@ -68,6 +74,11 @@ pub enum TranscriptLocation {
         port: Option<u16>,
         spec: config::TranscriptSpec,
     },
+    /// A relay tab's transcript, read by asking the machine that runs the
+    /// Agent over the relay (ADR-0287). Reads name `binding`, so a Host that
+    /// moved to another transcript reads nothing. Never read by
+    /// [`read_delta`]: the app sends these through `relay_transcript`.
+    Relay { binding: String },
 }
 
 /// Why a transcript read gave no bytes.
@@ -803,7 +814,7 @@ pub fn read_delta(location: &TranscriptLocation, offset: u64) -> Result<DeltaRea
     read_range(location, offset, READ_CAP)
 }
 
-fn read_range(
+pub fn read_range(
     location: &TranscriptLocation,
     offset: u64,
     cap: usize,
@@ -819,6 +830,9 @@ fn read_range(
                     .ok_or(ReadError::Missing)?;
             read_local(&path, offset, cap)
         }
+        TranscriptLocation::Relay { .. } => Err(ReadError::Failed(
+            "relay transcripts are read over the relay".into(),
+        )),
         TranscriptLocation::Remote {
             host_arg,
             port,
@@ -861,6 +875,26 @@ const ONLY_AGENTS: &str = "Only Claude Code and Codex sessions can be connected"
 const NO_TRANSCRIPT: &str = "MuxDock has not found this session's transcript yet";
 const CANT_TAKE_INPUT: &str = "This session can't take input";
 const LIMIT_REACHED: &str = "Connection limit reached";
+const LIVE_SHARE_ENDED: &str = "This Live Share has ended";
+const RELAY_RECONNECTING: &str = "The relay is reconnecting";
+const HOST_TOO_OLD: &str = "The Host needs a newer MuxDock for Session Connect";
+const TAKE_CONTROL: &str = "Take control of this tab to connect it";
+const SHARED_SESSION_NOT_RUNNING: &str = "The shared session is not running";
+const RELAY_GONE: &str = "the relay tab is gone";
+
+/// `project`'s session as the Host last reported it: its status, and
+/// whether it is still this tab's run.
+fn project_session(
+    project: &crate::shared_project_connection::ProjectTerminal,
+) -> Option<(SessionStatus, bool)> {
+    project
+        .connection
+        .snapshot()
+        .sessions
+        .iter()
+        .find(|shared| shared.session_id == project.session_id())
+        .map(|shared| (shared.status, shared.run_id == project.run_id()))
+}
 
 /// The open Session Connect dialog (spec 2.1).
 pub struct SessionConnectDialogState {
@@ -886,9 +920,64 @@ impl MuxDockApp {
     /// Code or Codex session this MuxDock runs itself (not a joined Live
     /// Share) that can take scheduled input (spec 3.2).
     fn session_connect_live(session: &session::TerminalSession) -> bool {
+        if session.is_relay() {
+            return Self::session_connect_relay_live(session);
+        }
         matches!(session.tool, ToolKind::ClaudeCode | ToolKind::Codex)
-            && session.join_share.is_none()
             && Self::schedule_unavailable_reason(session).is_none()
+    }
+
+    /// A relay tab Session Connect may keep following: a Claude Code or
+    /// Codex tab whose Live Share has not ended, or whose shared session is
+    /// still this tab's run (ADR-0287). A reconnecting relay, or a
+    /// shared-project tab without control, stays live; delivery waits
+    /// ([`Self::relay_can_type`]).
+    fn session_connect_relay_live(session: &session::TerminalSession) -> bool {
+        if !matches!(session.tool, ToolKind::ClaudeCode | ToolKind::Codex)
+            || session.exit_state.is_some()
+        {
+            return false;
+        }
+        if let Some(join) = &session.join_share {
+            return !matches!(join.phase(), live_share::JoinSharePhase::Ended(_));
+        }
+        session
+            .project_share
+            .as_ref()
+            .and_then(project_session)
+            .is_some_and(|(status, current)| {
+                current && matches!(status, SessionStatus::Starting | SessionStatus::Running)
+            })
+    }
+
+    /// A relay tab can take typed text now: its Live Share is active, or its
+    /// shared session runs and this tab holds control.
+    fn relay_can_type(session: &session::TerminalSession) -> bool {
+        if let Some(join) = &session.join_share {
+            return join.phase() == live_share::JoinSharePhase::Active;
+        }
+        session.project_share.as_ref().is_some_and(|project| {
+            project.can_input()
+                && project_session(project)
+                    .is_some_and(|(status, current)| current && status == SessionStatus::Running)
+        })
+    }
+
+    /// Where `session`'s transcript requests go, if it is a relay tab whose
+    /// Host can answer them.
+    pub(crate) fn relay_source(session: &session::TerminalSession) -> Option<RelaySource> {
+        if let Some(join) = &session.join_share {
+            return Some(RelaySource::LiveShare(join.clone()));
+        }
+        let project = session.project_share.as_ref()?;
+        project
+            .connection
+            .transcript_read_supported()
+            .then(|| RelaySource::Project {
+                connection: Arc::clone(&project.connection),
+                session_id: project.session_id().to_owned(),
+                run_id: project.run_id().to_owned(),
+            })
     }
 
     /// The Codex thread the card is bound to: the locked id, else the
@@ -916,6 +1005,16 @@ impl MuxDockApp {
         idx: usize,
         session: &session::TerminalSession,
     ) -> (Option<String>, Option<TranscriptLocation>) {
+        if session.is_relay() {
+            let binding = self
+                .session_connect_relay
+                .view(idx, session.started_at, Instant::now())
+                .binding;
+            let location = binding
+                .clone()
+                .map(|binding| TranscriptLocation::Relay { binding });
+            return (binding, location);
+        }
         match (&session.dock_target, session.tool) {
             (session::DockTarget::Local, ToolKind::ClaudeCode) => {
                 let Some(id) = self.live_session_id(session) else {
@@ -994,6 +1093,9 @@ impl MuxDockApp {
         idx: usize,
         session: &session::TerminalSession,
     ) -> SessionInfo {
+        if let Some(info) = Self::relay_session_info(session) {
+            return info;
+        }
         let (path, host) = match &session.dock_target {
             session::DockTarget::Ssh {
                 host_arg,
@@ -1030,8 +1132,45 @@ impl MuxDockApp {
         }
     }
 
+    /// A relay tab's name (spec 2.3): the Host's project and label for a
+    /// Live Share, the session title and the project's label for a shared
+    /// project.
+    fn relay_session_info(session: &session::TerminalSession) -> Option<SessionInfo> {
+        let (project, host) = if let Some(join) = &session.join_share {
+            let metadata = join.display().metadata;
+            (
+                muxdock_core::project_view::last_path_segment(&metadata.project_path).to_owned(),
+                metadata.host_label,
+            )
+        } else {
+            let project = session.project_share.as_ref()?;
+            (
+                Self::session_label(session),
+                project.connection.recent.label.clone(),
+            )
+        };
+        let project = if project.trim().is_empty() {
+            Self::session_label(session)
+        } else {
+            project
+        };
+        let host = Some(host.trim().to_owned()).filter(|host| !host.is_empty());
+        let name = host
+            .as_deref()
+            .map_or_else(|| project.clone(), |host| format!("{project}@{host}"));
+        Some(SessionInfo {
+            name,
+            tool: session.tool,
+            project,
+            host,
+        })
+    }
+
     fn session_connect_snapshot(&self, idx: usize, now_ms: u64) -> Option<SessionSnapshot> {
         let session = self.sessions.get(idx)?.as_ref()?;
+        if session.is_relay() {
+            return Some(self.relay_connect_snapshot(idx, session, now_ms));
+        }
         let live = Self::session_connect_live(session);
         let hint = self.status_hint_for(idx, session);
         let codex_busy = session.tool == ToolKind::Codex
@@ -1063,6 +1202,116 @@ impl MuxDockApp {
         })
     }
 
+    /// A relay tab as the runtime sees it (spec 3.1): status and binding
+    /// from its Host's last answer; a Codex tab whose Host reports no status
+    /// falls back to its own copy of the title.
+    fn relay_connect_snapshot(
+        &self,
+        idx: usize,
+        session: &session::TerminalSession,
+        now_ms: u64,
+    ) -> SessionSnapshot {
+        let live = Self::session_connect_relay_live(session);
+        let view = self
+            .session_connect_relay
+            .view(idx, session.started_at, Instant::now());
+        let hint = view.status.or_else(|| {
+            (session.tool == ToolKind::Codex && view.answered)
+                .then(|| self.status_hint_for(idx, session))
+                .flatten()
+        });
+        let codex_busy = session.tool == ToolKind::Codex
+            && muxdock_core::agent_dock::capacity_retry::codex_turn_in_progress(
+                &session.screen.lock_or_recover(),
+            );
+        let working = matches!(hint, Some(StatusHint::Running | StatusHint::Waiting)) || codex_busy;
+        let quiet_ms = match (
+            session.activity.ms_since_human_input(now_ms),
+            view.input_idle_ms,
+        ) {
+            (Some(here), Some(there)) => Some(here.min(there)),
+            (here, there) => here.or(there),
+        };
+        let ready = core_connect::is_ready(
+            session.tool,
+            hint,
+            codex_busy,
+            quiet_ms,
+            live && Self::relay_can_type(session),
+        );
+        let location = view
+            .binding
+            .clone()
+            .map(|binding| TranscriptLocation::Relay { binding });
+        SessionSnapshot {
+            idx,
+            tool: session.tool,
+            live,
+            ready,
+            working,
+            human_input_ms: session.activity.last_human_input_ms(),
+            location,
+            binding_key: view.binding,
+        }
+    }
+
+    /// Relay tabs whose Host status Session Connect needs: the tracked ones,
+    /// and while the dialog is open every relay Agent tab (its rows).
+    fn relay_status_targets(&self) -> Vec<usize> {
+        let tracked = self.session_connect.tracked_sessions();
+        let dialog_open = self.session_connect_dialog.is_some();
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|session| (idx, session)))
+            .filter(|&(idx, session)| {
+                Self::session_connect_relay_live(session) && (dialog_open || tracked.contains(&idx))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Ask the due relay tabs for their status (spec 3).
+    fn poll_relay_statuses(&mut self) -> Vec<Task<Message>> {
+        let now = Instant::now();
+        let targets = self.relay_status_targets();
+        self.session_connect_relay
+            .retain(|idx| targets.contains(&idx));
+        let mut tasks = Vec::new();
+        for idx in targets {
+            let Some(session) = self.sessions.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some(source) = Self::relay_source(session) else {
+                continue;
+            };
+            let started_at = session.started_at;
+            if !self.session_connect_relay.take_due(idx, started_at, now) {
+                continue;
+            }
+            tasks.push(Task::perform(
+                async move { source.request(TranscriptQuery::status()).await },
+                move |result| Message::SessionConnectRelayStatus {
+                    idx,
+                    started_at,
+                    result,
+                },
+            ));
+        }
+        tasks
+    }
+
+    pub(crate) fn session_connect_relay_status(
+        &mut self,
+        idx: usize,
+        started_at: std::time::SystemTime,
+        result: Result<TranscriptReply, String>,
+    ) {
+        self.session_connect_relay
+            .record(idx, started_at, Instant::now(), result);
+        self.refresh_session_connect_views();
+    }
+
     /// The 1 s Session Connect tick: snapshot the tracked sessions and run
     /// what the runtime asks for. Starts no process itself.
     pub(crate) fn session_connect_tick(&mut self) -> Task<Message> {
@@ -1076,9 +1325,10 @@ impl MuxDockApp {
         let actions = self
             .session_connect
             .tick(Instant::now(), &snapshots, connect_lang());
-        let task = self.run_session_connect_actions(actions);
+        let mut tasks = self.poll_relay_statuses();
+        tasks.push(self.run_session_connect_actions(actions));
         self.refresh_session_connect_views();
-        task
+        Task::batch(tasks)
     }
 
     pub(crate) fn session_connect_length(
@@ -1108,6 +1358,49 @@ impl MuxDockApp {
         let mut tasks = Vec::new();
         for action in actions {
             match action {
+                Action::ProbeLength {
+                    idx,
+                    generation,
+                    location: TranscriptLocation::Relay { binding },
+                } => {
+                    let source = self.relay_source_at(idx);
+                    tasks.push(Task::perform(
+                        async move {
+                            let Some(source) = source else {
+                                return Err(ReadError::Failed(RELAY_GONE.into()));
+                            };
+                            probe_relay_length(&binding, |query| source.request(query)).await
+                        },
+                        move |result| Message::SessionConnectLength {
+                            idx,
+                            generation,
+                            result,
+                        },
+                    ));
+                }
+                Action::ReadDelta {
+                    idx,
+                    generation,
+                    location: TranscriptLocation::Relay { binding },
+                    offset,
+                } => {
+                    let source = self.relay_source_at(idx);
+                    tasks.push(Task::perform(
+                        async move {
+                            let Some(source) = source else {
+                                return Err(ReadError::Failed(RELAY_GONE.into()));
+                            };
+                            let chunk = source.chunk_bytes();
+                            read_relay_delta(&binding, offset, chunk, |query| source.request(query))
+                                .await
+                        },
+                        move |result| Message::SessionConnectDelta {
+                            idx,
+                            generation,
+                            result,
+                        },
+                    ));
+                }
                 Action::ProbeLength {
                     idx,
                     generation,
@@ -1164,6 +1457,13 @@ impl MuxDockApp {
         Task::batch(tasks)
     }
 
+    fn relay_source_at(&self, idx: usize) -> Option<RelaySource> {
+        self.sessions
+            .get(idx)
+            .and_then(Option::as_ref)
+            .and_then(Self::relay_source)
+    }
+
     /// Open the dialog for `session_idx` (terminal menu, card menu, card line).
     pub(crate) fn open_session_connect(
         &mut self,
@@ -1207,6 +1507,8 @@ impl MuxDockApp {
     ) -> Option<&'static str> {
         if !matches!(session.tool, ToolKind::ClaudeCode | ToolKind::Codex) {
             Some(ONLY_AGENTS)
+        } else if session.is_relay() {
+            self.relay_unavailable(idx, session)
         } else if matches!(session.dock_target, session::DockTarget::Wsl { .. }) {
             Some("WSL sessions can't be connected yet")
         } else if !Self::session_connect_live(session) {
@@ -1218,6 +1520,43 @@ impl MuxDockApp {
         }
     }
 
+    /// Why relay tab `session` can't be connected now (spec 2), or `None`.
+    fn relay_unavailable(
+        &self,
+        idx: usize,
+        session: &session::TerminalSession,
+    ) -> Option<&'static str> {
+        if let Some(join) = &session.join_share {
+            match join.phase() {
+                live_share::JoinSharePhase::Ended(_) => return Some(LIVE_SHARE_ENDED),
+                live_share::JoinSharePhase::Reconnecting { .. } => {
+                    return Some(RELAY_RECONNECTING);
+                }
+                live_share::JoinSharePhase::Active => {}
+            }
+        } else if let Some(project) = &session.project_share {
+            if !project.connection.transcript_read_supported() {
+                return Some(HOST_TOO_OLD);
+            }
+            if !Self::session_connect_relay_live(session) || !Self::relay_can_type(session) {
+                let running = project_session(project)
+                    .is_some_and(|(status, current)| current && status == SessionStatus::Running);
+                return Some(if running {
+                    TAKE_CONTROL
+                } else {
+                    SHARED_SESSION_NOT_RUNNING
+                });
+            }
+        }
+        if session.exit_state.is_some() {
+            return Some(CANT_TAKE_INPUT);
+        }
+        self.session_connect_transcript(idx, session)
+            .0
+            .is_none()
+            .then_some(NO_TRANSCRIPT)
+    }
+
     fn session_connect_dialog_model(
         &self,
         dialog: &SessionConnectDialogState,
@@ -1226,7 +1565,10 @@ impl MuxDockApp {
         let Some(opener_session) = self.sessions.get(opener).and_then(Option::as_ref) else {
             return SessionConnectDialogModel::default();
         };
-        let sender_note = if !Self::session_connect_live(opener_session) {
+        let sender_note = if opener_session.is_relay() {
+            self.relay_unavailable(opener, opener_session)
+                .map(|reason| tr(reason).to_owned())
+        } else if !Self::session_connect_live(opener_session) {
             Some(tr(CANT_TAKE_INPUT).to_owned())
         } else if self
             .session_connect_transcript(opener, opener_session)
@@ -1417,7 +1759,43 @@ impl MuxDockApp {
     pub(crate) fn background_readiness_targets(&self) -> BTreeSet<usize> {
         let mut targets = self.scheduled_readiness_targets();
         targets.extend(self.session_connect.tracked_sessions());
+        // A shared session whose viewers ask for its transcript: they wait
+        // on its status (ADR-0287).
+        targets.extend(self.sessions.iter().enumerate().filter_map(|(idx, slot)| {
+            slot.as_ref()?
+                .live_share
+                .as_ref()?
+                .transcript_wanted()
+                .then_some(idx)
+        }));
         targets
+    }
+
+    /// Push each shared session's transcript source into its Live Share, so
+    /// the share loop can answer viewers' Session Connect requests
+    /// (ADR-0287). Called whenever live statuses are recomputed.
+    pub(crate) fn sync_host_transcript_sources(&self) {
+        for (idx, slot) in self.sessions.iter().enumerate() {
+            let Some(session) = slot.as_ref() else {
+                continue;
+            };
+            let Some(controller) = session.live_share.as_ref() else {
+                continue;
+            };
+            let source = if matches!(session.tool, ToolKind::ClaudeCode | ToolKind::Codex)
+                && !session.is_relay()
+            {
+                let (binding, location) = self.session_connect_transcript(idx, session);
+                HostTranscriptSource {
+                    binding,
+                    location,
+                    status: self.status_hint_for(idx, session),
+                }
+            } else {
+                HostTranscriptSource::default()
+            };
+            controller.set_transcript_source(source);
+        }
     }
 
     /// A session leaves its slot (closed, relaunched, or the slot is reused):
@@ -2167,5 +2545,297 @@ mod tests {
             session_id: "019ece2b-d4ea-7821-9165-854a02ce4571".to_owned(),
         };
         assert_eq!(read_delta(&codex, 0), Err(ReadError::Missing));
+    }
+}
+
+/// App wiring for relay tabs (ADR-0287): rows, readiness and the status book.
+#[cfg(test)]
+mod relay_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::live_share::{JoinShareController, JoinSharePhase};
+    use crate::relay_transcript::RelayRead;
+
+    /// A joined Live Share tab running `tool`, with no relay behind it.
+    fn relay_tab(tool: ToolKind, join: JoinShareController) -> session::TerminalSession {
+        let screen = Arc::new(Mutex::new(muxdock_core::vt::ScreenBuffer::new(
+            muxdock_core::vt::ScreenSize { cols: 80, rows: 24 },
+        )));
+        session::TerminalSession {
+            terminal_runtime: session::TerminalRuntime::new(Arc::clone(&screen)),
+            screen,
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            profile_id: String::new(),
+            profile_name: "relay".into(),
+            tool,
+            cwd: String::new(),
+            program: String::new(),
+            adapter: Arc::new(Mutex::new(muxdock_core::agent::AgentAdapter::Shell)),
+            pty: None,
+            exited: Arc::new(AtomicBool::new(false)),
+            exit_watch_armed: true,
+            session_entry_id: None,
+            dock_target: session::DockTarget::Unsupported,
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            activity: Arc::new(session::SessionActivity::default()),
+            exit_state: None,
+            relaunch: None,
+            live_share: None,
+            live_share_connecting: false,
+            join_share: Some(join),
+            project_share: None,
+        }
+    }
+
+    fn answer(
+        app: &mut MuxDockApp,
+        idx: usize,
+        at: Instant,
+        binding: Option<&str>,
+        status: StatusHint,
+        input_idle_ms: u64,
+    ) {
+        let started_at = app.sessions[idx].as_ref().unwrap().started_at;
+        assert!(app.session_connect_relay.take_due(idx, started_at, at));
+        app.session_connect_relay.record(
+            idx,
+            started_at,
+            at,
+            Ok(TranscriptReply {
+                binding: binding.map(str::to_owned),
+                status: Some(status),
+                input_idle_ms: Some(input_idle_ms),
+                read: RelayRead::Bytes {
+                    file_len: 0,
+                    bytes: Vec::new(),
+                },
+            }),
+        );
+    }
+
+    fn app_with_relay(tool: ToolKind) -> (MuxDockApp, JoinShareController) {
+        let mut app = MuxDockApp::new_inner();
+        app.sessions.clear();
+        let join = JoinShareController::detached_for_test();
+        app.sessions.push(Some(relay_tab(tool, join.clone())));
+        (app, join)
+    }
+
+    fn reason(app: &MuxDockApp) -> Option<&'static str> {
+        app.session_connect_unavailable(0, app.sessions[0].as_ref().unwrap())
+    }
+
+    /// Before ADR-0287 every relay tab read "This session can't take input".
+    #[test]
+    fn a_joined_live_share_row_is_enabled_once_its_host_reports_a_transcript() {
+        for tool in [ToolKind::ClaudeCode, ToolKind::Codex] {
+            let (mut app, join) = app_with_relay(tool);
+            assert_eq!(reason(&app), Some(NO_TRANSCRIPT));
+            answer(
+                &mut app,
+                0,
+                Instant::now(),
+                Some("abc"),
+                StatusHint::Idle,
+                60_000,
+            );
+            assert_eq!(reason(&app), None, "{tool:?}");
+            join.set_phase_for_test(JoinSharePhase::Reconnecting {
+                attempt: 1,
+                reason: "network changed".into(),
+            });
+            assert_eq!(reason(&app), Some(RELAY_RECONNECTING));
+            join.set_phase_for_test(JoinSharePhase::Ended("host left".into()));
+            assert_eq!(reason(&app), Some(LIVE_SHARE_ENDED));
+        }
+    }
+
+    fn host_metadata(
+        project_path: &str,
+        host_label: &str,
+        target_kind: muxdock_core::profile::TargetKind,
+    ) -> live_share::LiveShareSessionMetadata {
+        live_share::LiveShareSessionMetadata {
+            project_path: project_path.into(),
+            host_label: host_label.into(),
+            target_kind,
+            ..live_share::LiveShareSessionMetadata::default()
+        }
+    }
+
+    /// Spec 2.3: a joined Live Share is named after the Host's project and
+    /// label, and introduced as running there.
+    #[test]
+    fn a_joined_live_share_is_named_after_the_hosts_project() {
+        let (app, join) = app_with_relay(ToolKind::ClaudeCode);
+        join.set_metadata_for_test(host_metadata(
+            "/git/orchard",
+            "vega",
+            muxdock_core::profile::TargetKind::Ssh,
+        ));
+        let info = app.session_connect_info(0, app.sessions[0].as_ref().unwrap());
+        assert_eq!(info.name, "orchard@vega");
+        assert_eq!(info.project, "orchard");
+        assert_eq!(info.host.as_deref(), Some("vega"));
+    }
+
+    /// Spec 3.2: on a Live Share of an SSH session, DEC mode 9001 belongs to
+    /// the host's `ssh.exe`, so a multi-line message goes as a forwarded
+    /// bracketed paste, as on a local SSH tab; a local share keeps the plain
+    /// key burst.
+    #[test]
+    fn a_live_share_of_an_ssh_session_gets_a_forwarded_bracketed_paste() {
+        use muxdock_core::vt::parser::VtSink;
+        let (app, join) = app_with_relay(ToolKind::ClaudeCode);
+        app.sessions[0]
+            .as_ref()
+            .unwrap()
+            .screen
+            .lock()
+            .unwrap()
+            .csi_dispatch(b'h', &[9001], b"?");
+        join.set_metadata_for_test(host_metadata(
+            "/git/orchard",
+            "vega",
+            muxdock_core::profile::TargetKind::Ssh,
+        ));
+        assert_eq!(
+            app.encoded_text_for_session(
+                0, "a
+b"
+            ),
+            Some(muxdock_core::vt::paste::forwarded_bracketed_paste_bytes(
+                "a
+b", true
+            ))
+        );
+        join.set_metadata_for_test(host_metadata(
+            "/git/orchard",
+            "laptop",
+            muxdock_core::profile::TargetKind::Local,
+        ));
+        assert_eq!(
+            app.encoded_text_for_session(
+                0, "a
+b"
+            ),
+            Some(crate::terminal_handler::terminal_paste_bytes(
+                "a
+b", false, true, true
+            ))
+        );
+    }
+
+    #[test]
+    fn a_relay_shell_is_not_an_agent() {
+        let (app, _join) = app_with_relay(ToolKind::Shell);
+        assert_eq!(reason(&app), Some(ONLY_AGENTS));
+    }
+
+    #[test]
+    fn a_relay_tab_is_ready_only_on_a_fresh_idle_status_with_nobody_typing_at_the_host() {
+        let (mut app, join) = app_with_relay(ToolKind::ClaudeCode);
+        let now_ms = u64::try_from(config::epoch_ms()).unwrap();
+        let t0 = Instant::now();
+
+        // No answer yet: live (stays connected) but nothing is known.
+        let snap = app.session_connect_snapshot(0, now_ms).unwrap();
+        assert!(snap.live);
+        assert!(!snap.ready);
+        assert_eq!(snap.binding_key, None);
+
+        answer(&mut app, 0, t0, Some("abc"), StatusHint::Idle, 60_000);
+        let snap = app.session_connect_snapshot(0, now_ms).unwrap();
+        assert!(snap.ready);
+        assert!(!snap.working);
+        assert_eq!(snap.binding_key.as_deref(), Some("abc"));
+        assert_eq!(
+            snap.location,
+            Some(TranscriptLocation::Relay {
+                binding: "abc".into()
+            })
+        );
+
+        // Someone typed at the Host a moment ago: wait.
+        answer(
+            &mut app,
+            0,
+            t0 + crate::relay_transcript::STATUS_EVERY,
+            Some("abc"),
+            StatusHint::Idle,
+            500,
+        );
+        assert!(!app.session_connect_snapshot(0, now_ms).unwrap().ready);
+
+        // Working at the Host.
+        answer(
+            &mut app,
+            0,
+            t0 + 2 * crate::relay_transcript::STATUS_EVERY,
+            Some("abc"),
+            StatusHint::Running,
+            60_000,
+        );
+        let snap = app.session_connect_snapshot(0, now_ms).unwrap();
+        assert!(snap.working);
+        assert!(!snap.ready);
+
+        // Reconnecting: still live (the connection stays), never ready.
+        answer(
+            &mut app,
+            0,
+            t0 + 3 * crate::relay_transcript::STATUS_EVERY,
+            Some("abc"),
+            StatusHint::Idle,
+            60_000,
+        );
+        join.set_phase_for_test(JoinSharePhase::Reconnecting {
+            attempt: 1,
+            reason: "network changed".into(),
+        });
+        let snap = app.session_connect_snapshot(0, now_ms).unwrap();
+        assert!(snap.live);
+        assert!(!snap.ready);
+
+        // Ended: no longer live, so the runtime drops its connections.
+        join.set_phase_for_test(JoinSharePhase::Ended("host left".into()));
+        assert!(!app.session_connect_snapshot(0, now_ms).unwrap().live);
+    }
+
+    #[test]
+    fn a_stale_status_keeps_the_binding_but_is_not_ready() {
+        let (mut app, _join) = app_with_relay(ToolKind::ClaudeCode);
+        let now_ms = u64::try_from(config::epoch_ms()).unwrap();
+        let Some(long_ago) = Instant::now()
+            .checked_sub(crate::relay_transcript::STATUS_STALE + Duration::from_secs(1))
+        else {
+            return;
+        };
+        answer(&mut app, 0, long_ago, Some("abc"), StatusHint::Idle, 60_000);
+        let snap = app.session_connect_snapshot(0, now_ms).unwrap();
+        assert!(!snap.ready);
+        assert_eq!(snap.binding_key.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn relay_tabs_are_polled_only_while_session_connect_needs_them() {
+        let (mut app, _join) = app_with_relay(ToolKind::ClaudeCode);
+        assert!(app.relay_status_targets().is_empty());
+        app.session_connect_dialog = Some(SessionConnectDialogState {
+            window: window::Id::unique(),
+            session_idx: 0,
+            checked: BTreeSet::new(),
+            initial: BTreeSet::new(),
+            model: SessionConnectDialogModel::default(),
+        });
+        assert_eq!(app.relay_status_targets(), vec![0]);
+        // The first tick asks; the next one, a second later, does not.
+        assert_eq!(app.poll_relay_statuses().len(), 1);
+        assert!(app.poll_relay_statuses().is_empty());
+        app.session_connect_dialog = None;
+        assert!(app.relay_status_targets().is_empty());
     }
 }

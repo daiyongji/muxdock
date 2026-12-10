@@ -107,6 +107,7 @@ mod pane_ctrl;
 mod prompt_history;
 mod provider_ctrl;
 mod redraw_signal;
+mod relay_transcript;
 mod remote_tail;
 mod scheduled_input_form;
 mod scheduled_input_projects;
@@ -1582,6 +1583,10 @@ fn main() -> iced::Result {
         }
         Ok(None) => {}
     }
+    // A Store (MSIX) run would otherwise keep MuxDock's own AppData folders in
+    // the package's private copy, unseen by editors, shells and Agents
+    // (ADR-0286). A no-op unless this process runs packaged.
+    muxdock_platform::package_appdata::prepare_user_dirs();
 
     install_tls_crypto_provider();
 
@@ -3905,6 +3910,9 @@ struct MuxDockApp {
     scheduled_input_list_window: Option<window::Id>,
     /// Session Connect connections, queues and transcript cursors (ADR-0267).
     session_connect: session_connect::SessionConnectRuntime,
+    /// The last transcript status of each relay tab Session Connect needs
+    /// (ADR-0287).
+    session_connect_relay: relay_transcript::RelayStatusBook,
     /// The open Session Connect dialog, if any.
     session_connect_dialog: Option<session_connect::SessionConnectDialogState>,
     scheduled_input_project_error: Option<String>,
@@ -4812,6 +4820,13 @@ enum Message {
         idx: usize,
         generation: u64,
         result: Result<session_connect::DeltaRead, session_connect::ReadError>,
+    },
+    /// A relay tab's Host answered a Session Connect status request
+    /// (ADR-0287). `started_at` tells a reused slot apart.
+    SessionConnectRelayStatus {
+        idx: usize,
+        started_at: std::time::SystemTime,
+        result: Result<relay_transcript::TranscriptReply, String>,
     },
     /// Close the Agent Dock per-session action menu.
     SessionActionsClose,
@@ -6599,12 +6614,27 @@ fn resolve_local_dock_stat_inputs(sources: &[LocalDockStatSource]) -> Vec<LocalD
             let session_model = jsonl
                 .as_deref()
                 .and_then(muxdock_core::project_view::claude_code::read_session_model);
-            (source, jsonl, session_model)
+            // Claude writes no transcript before the first prompt. Until then
+            // the model its settings name stands in, so the card shows a model
+            // line from launch (ADR-0285).
+            let configured_model = (source.tool == muxdock_core::tool::ToolKind::ClaudeCode
+                && jsonl.is_none())
+            .then(|| {
+                muxdock_core::project_view::claude_code::read_configured_model(
+                    std::path::Path::new(&source.cwd),
+                )
+            })
+            .flatten();
+            let launch_model = source
+                .profile_model
+                .clone()
+                .filter(|model| !model.is_empty())
+                .or(configured_model);
+            (source, jsonl, session_model, launch_model)
         })
         .collect::<Vec<_>>();
-    let needs_project_fallback = partial.iter().any(|(source, _, session_model)| {
-        session_model.as_ref().is_none_or(String::is_empty)
-            && source.profile_model.as_ref().is_none_or(String::is_empty)
+    let needs_project_fallback = partial.iter().any(|(_, _, session_model, launch_model)| {
+        session_model.as_ref().is_none_or(String::is_empty) && launch_model.is_none()
     });
     // `~/.claude.json` is global and can be large. Parse it at most once per
     // poll, and only when neither a live transcript nor a configured profile
@@ -6619,7 +6649,7 @@ fn resolve_local_dock_stat_inputs(sources: &[LocalDockStatSource]) -> Vec<LocalD
 
     partial
         .into_iter()
-        .map(|(source, jsonl, session_model)| {
+        .map(|(source, jsonl, session_model, launch_model)| {
             let project_model = project_config.as_ref().and_then(|root| {
                 muxdock_core::project_view::claude_code::project_model_from_config(
                     root,
@@ -6628,7 +6658,7 @@ fn resolve_local_dock_stat_inputs(sources: &[LocalDockStatSource]) -> Vec<LocalD
             });
             let model = muxdock_core::project_view::claude_code::resolve_context_model(
                 session_model,
-                source.profile_model.clone(),
+                launch_model,
                 project_model,
             );
             LocalDockStatInput {
@@ -8150,6 +8180,7 @@ impl MuxDockApp {
             scheduled_input_dialog: None,
             scheduled_input_list_window: None,
             session_connect: session_connect::SessionConnectRuntime::default(),
+            session_connect_relay: relay_transcript::RelayStatusBook::default(),
             session_connect_dialog: None,
             scheduled_input_project_error: None,
             delayed_agent_enters: Vec::new(),
@@ -12228,6 +12259,21 @@ impl MuxDockApp {
         s.set_retain_alt_scrollback(retain_alt_scrollback_for(tool, self.codex_fullscreen));
     }
 
+    /// Local settings for a screen that mirrors a terminal on another machine
+    /// (a joined Live Share tab, a shared-project tab). Its resize rules
+    /// (`app_managed_screen`, `retain_alt_scrollback`) arrive in the source's
+    /// snapshot and must stay as the source has them: the source resizes its
+    /// own copy and keeps streaming output drawn for that layout, so a mirror
+    /// that reflows another way drifts on every resize (ADR-0288).
+    pub(crate) fn apply_mirror_screen_config(
+        &self,
+        screen: &Arc<Mutex<muxdock_core::vt::ScreenBuffer>>,
+    ) {
+        let mut s = screen.lock_or_recover();
+        s.set_scrollback_capacity(self.scrollback_rows);
+        s.set_reported_colors(terminal_color_palette(&self.theme));
+    }
+
     fn refresh_terminal_color_palettes(&self) {
         let colors = terminal_color_palette(&self.theme);
         for session in self.sessions.iter().flatten() {
@@ -14519,7 +14565,7 @@ impl MuxDockApp {
         let tool = relayed_tool_kind(&joined.tool);
         let project_path = joined.metadata.project_path.clone();
         let screen = joined.terminal.screen();
-        self.apply_screen_config(&screen, tool);
+        self.apply_mirror_screen_config(&screen);
         let session = TerminalSession {
             screen,
             terminal_runtime: joined.terminal,
@@ -16818,6 +16864,7 @@ impl MuxDockApp {
         }
         let changed = self.dock_polling.live_status != next;
         self.dock_polling.live_status = next;
+        self.sync_host_transcript_sources();
         changed
     }
 
@@ -19305,6 +19352,14 @@ impl MuxDockApp {
                 generation,
                 result,
             } => self.session_connect_delta(idx, generation, result),
+            Message::SessionConnectRelayStatus {
+                idx,
+                started_at,
+                result,
+            } => {
+                self.session_connect_relay_status(idx, started_at, result);
+                Task::none()
+            }
             Message::AgentEnter { idx, written_ms } => {
                 self.press_agent_enter(idx, written_ms);
                 Task::none()

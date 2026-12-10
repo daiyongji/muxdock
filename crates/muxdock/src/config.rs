@@ -1233,6 +1233,8 @@ pub fn remote_session_status(
         .map(|(name, tail)| (name.as_str(), tail.as_str()))
         .collect();
     let claimed: std::collections::HashSet<&str> = exclude_ids.iter().map(String::as_str).collect();
+    let configured_model =
+        muxdock_core::project_view::claude_code::parse_settings_model(&reply.settings);
     let mut status = resolve_remote_status_excluding_with_pid(
         &reply.manifests,
         &transcripts,
@@ -1244,6 +1246,7 @@ pub fn remote_session_status(
         },
         project_path,
         &claimed,
+        configured_model.as_deref(),
     );
     status.git = git;
     status.effort = muxdock_core::project_view::claude_code::parse_effort_level(&reply.settings);
@@ -2108,8 +2111,9 @@ fn is_path_descendant(cwd: &str, base: &str) -> bool {
 }
 
 /// Escape a string for embedding inside a double-quoted POSIX shell word.
-/// `encode_project_path` already strips `/\:`, so in practice this only guards
-/// against an exotic remote path carrying `$`, `` ` ``, `"`, or `\`.
+/// `encode_project_path` yields only ASCII letters, digits and `-`, so for
+/// project directories this is defense in depth against `$`, `` ` ``, `"`
+/// or `\`.
 fn sh_double_quote_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -2174,6 +2178,7 @@ fn resolve_remote_status_excluding(
         },
         project_path,
         claimed_by_siblings,
+        None,
     )
 }
 
@@ -2199,6 +2204,11 @@ fn resolve_remote_status_excluding(
 /// `session_id` take over. Without this, a stale pinned id whose tiny *stub*
 /// transcript still exists on disk would keep the exact match locked onto a
 /// dead idle manifest forever (the nova kestrelgen bug).
+///
+/// `configured_model` is the `model` the remote `~/.claude/settings.json`
+/// names. It stands in for the model, and sets the context window, only while
+/// the matched session has no transcript, i.e. before its first prompt
+/// (ADR-0285).
 fn resolve_remote_status_excluding_with_pid(
     manifests_text: &str,
     transcripts: &std::collections::HashSet<&str>,
@@ -2206,6 +2216,7 @@ fn resolve_remote_status_excluding_with_pid(
     identity: RemoteClaudeIdentity<'_>,
     project_path: &str,
     claimed_by_siblings: &std::collections::HashSet<&str>,
+    configured_model: Option<&str>,
 ) -> RemoteStatus {
     let manifests: Vec<_> = manifests_text
         .lines()
@@ -2302,7 +2313,13 @@ fn resolve_remote_status_excluding_with_pid(
     let task = tail.and_then(muxdock_core::project_view::claude_code::parse_last_human_message);
     let action = tail.and_then(muxdock_core::project_view::claude_code::parse_last_action);
     let ai_title = tail.and_then(muxdock_core::project_view::claude_code::parse_session_title);
-    let model = tail.and_then(muxdock_core::project_view::claude_code::parse_model_from_tail);
+    let model = tail
+        .and_then(muxdock_core::project_view::claude_code::parse_model_from_tail)
+        .or_else(|| {
+            (!resumable)
+                .then(|| configured_model.map(str::to_owned))
+                .flatten()
+        });
     let usage = model
         .as_deref()
         .and_then(|m| {
@@ -3133,6 +3150,62 @@ mod tests {
     }
 
     #[test]
+    fn remote_status_uses_the_configured_model_only_before_the_first_prompt() {
+        let identity = RemoteClaudeIdentity {
+            remote_pid: None,
+            session_id: "fresh",
+            banner_id: "",
+        };
+        let text = manifest("fresh", "/home/d/plan", "idle", 5);
+
+        // No transcript yet: the settings model names the card and its window.
+        let r = resolve_remote_status_excluding_with_pid(
+            &text,
+            &HashSet::new(),
+            &no_tails(),
+            identity,
+            "/home/d/plan",
+            &HashSet::new(),
+            Some("opus"),
+        );
+        assert_eq!(r.model.as_deref(), Some("opus"));
+        assert_eq!(
+            r.usage,
+            Some(muxdock_core::agent_dock::SessionUsage {
+                used_tokens: 0,
+                limit_tokens: 1_000_000,
+            })
+        );
+
+        // Once the transcript exists its model wins, and a tick that ships no
+        // tail reports none (the caller keeps the last one).
+        let present: HashSet<&str> = std::iter::once("fresh.jsonl").collect();
+        let tail = r#"{"type":"assistant","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let tails: std::collections::HashMap<&str, &str> =
+            std::iter::once(("fresh.jsonl", tail)).collect();
+        let with_tail = resolve_remote_status_excluding_with_pid(
+            &text,
+            &present,
+            &tails,
+            identity,
+            "/home/d/plan",
+            &HashSet::new(),
+            Some("opus"),
+        );
+        assert_eq!(with_tail.model.as_deref(), Some("claude-sonnet-4-6"));
+        let without_tail = resolve_remote_status_excluding_with_pid(
+            &text,
+            &present,
+            &no_tails(),
+            identity,
+            "/home/d/plan",
+            &HashSet::new(),
+            Some("opus"),
+        );
+        assert_eq!(without_tail.model, None);
+    }
+
+    #[test]
     fn remote_status_id_match_picks_newest_when_duplicate_ids() {
         use muxdock_core::agent_dock::StatusHint;
         // Resuming a session (`claude --resume <id>`) while its original process
@@ -3178,6 +3251,7 @@ mod tests {
             },
             "/git/foo",
             &HashSet::new(),
+            None,
         );
 
         assert_eq!(r.hint, Some(StatusHint::Running));
@@ -3203,6 +3277,7 @@ mod tests {
             },
             "/git/foo",
             &HashSet::new(),
+            None,
         );
 
         assert_eq!(r.hint, None);
@@ -4560,13 +4635,16 @@ mod tests {
     }
 
     #[test]
-    fn transcript_delta_script_escapes_the_claude_project_dir() {
+    fn transcript_delta_script_names_the_claude_project_dir_without_shell_metacharacters() {
+        // Claude Code turns every non-alphanumeric character into `-`
+        // (ADR-0285), so no `$`, `` ` `` or `"` of the path reaches the script.
         let script =
             remote_transcript_delta_script(&claude_spec("/srv/a$b`c\"d", "abc"), 0, 1).unwrap();
         assert!(
-            script.contains("projects/-srv-a\\$b\\`c\\\"d/abc.jsonl"),
+            script.contains("projects/-srv-a-b-c-d/abc.jsonl"),
             "script: {script}"
         );
+        assert!(!script.contains("a$b"), "script: {script}");
     }
 
     #[test]

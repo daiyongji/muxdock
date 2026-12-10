@@ -334,6 +334,20 @@ impl MuxDockApp {
         ))
     }
 
+    /// Whether MuxDock may type into `session` itself: what scheduled input
+    /// targets, plus a shared-project Agent tab holding control, which
+    /// Session Connect types into (ADR-0287). Scheduled input still refuses
+    /// shared-project tabs in its own checks.
+    pub(crate) fn agent_text_writable(session: &crate::session::TerminalSession) -> bool {
+        Self::schedule_capable(session)
+            || (session.tool != muxdock_core::tool::ToolKind::Shell
+                && session.exit_state.is_none()
+                && session
+                    .project_share
+                    .as_ref()
+                    .is_some_and(crate::shared_project_connection::ProjectTerminal::can_input))
+    }
+
     fn write_agent_bytes(&mut self, index: usize, bytes: &[u8]) -> io::Result<()> {
         if let Some(handle) = self.terminal_states.get(&index) {
             handle.lock_or_recover().clear_selection_for_user_input();
@@ -343,7 +357,7 @@ impl MuxDockApp {
                 .sessions
                 .get(index)
                 .and_then(Option::as_ref)
-                .filter(|session| Self::schedule_capable(session))
+                .filter(|session| Self::agent_text_writable(session))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "Session is no longer available")
                 })?;

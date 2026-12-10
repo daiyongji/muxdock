@@ -1234,6 +1234,36 @@ mod tests {
         assert!((app.font_config.size_pt - font_before).abs() < f32::EPSILON);
     }
 
+    /// T37: 重新排版 did nothing in a relay tab (it nudged a PTY the tab
+    /// doesn't own); there it now resets the view like Ctrl+0 (ADR-0289).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn reformat_in_a_relay_tab_resets_the_view() {
+        use muxdock_core::MutexExt;
+        let mut app = crate::MuxDockApp::new_inner();
+        let font_before = app.font_config.size_pt;
+        let idx = app.sessions.len();
+        app.sessions
+            .push(Some(relay_terminal(ScreenBuffer::new(ScreenSize {
+                cols: 120,
+                rows: 40,
+            }))));
+        let state: muxdock_ui::TerminalStateHandle = std::sync::Arc::default();
+        app.terminal_states
+            .insert(idx, std::sync::Arc::clone(&state));
+        let _ = app.apply_terminal_zoom(Some(idx), 4);
+        state.lock_or_recover().pan_relay(12, 40);
+
+        let _ = app.handle_terminal_event(idx, &muxdock_ui::TerminalEvent::Reformat);
+
+        assert_eq!(state.lock_or_recover().relay_zoom_steps(), 0);
+        assert_eq!(state.lock_or_recover().relay_pan_col(), 0);
+        let session = app.sessions[idx].as_ref().unwrap();
+        let size = session.screen.lock_or_recover().size();
+        assert_eq!((size.cols, size.rows), (120, 40));
+        assert!((app.font_config.size_pt - font_before).abs() < f32::EPSILON);
+    }
+
     #[test]
     fn only_relay_sessions_take_the_pane_local_zoom() {
         let mut app = crate::MuxDockApp::new_inner();

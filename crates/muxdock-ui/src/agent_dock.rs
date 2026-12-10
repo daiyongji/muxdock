@@ -2537,6 +2537,16 @@ fn model_effort_line<'a, Message: 'a>(
 fn humanize_model(id: &str) -> String {
     let id = id.trim();
     let id = id.split('[').next().unwrap_or(id); // drop "[1m]"
+    // Claude settings aliases, shown before a session's first prompt (ADR-0285).
+    match id.to_ascii_lowercase().as_str() {
+        "opus" => return "Opus".to_owned(),
+        "sonnet" => return "Sonnet".to_owned(),
+        "haiku" => return "Haiku".to_owned(),
+        "fable" => return "Fable".to_owned(),
+        "mythos" => return "Mythos".to_owned(),
+        "opusplan" => return "Opus Plan".to_owned(),
+        _ => {}
+    }
     let is_claude = id.starts_with("claude-");
     let body = id.strip_prefix("claude-").unwrap_or(id);
     let mut parts = body.split('-');
@@ -2882,6 +2892,11 @@ mod tests {
         assert_eq!(humanize_model("claude-opus-4-8[1m]"), "Opus 4.8");
         // Unknown shape: strip the claude- prefix, otherwise pass through.
         assert_eq!(humanize_model("gpt-5"), "gpt-5");
+        // Settings aliases (ADR-0285).
+        assert_eq!(humanize_model("opus"), "Opus");
+        assert_eq!(humanize_model("sonnet[1m]"), "Sonnet");
+        assert_eq!(humanize_model("opusplan"), "Opus Plan");
+        assert_eq!(humanize_model("codex"), "codex");
     }
 
     #[test]

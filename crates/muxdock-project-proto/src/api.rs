@@ -1,6 +1,7 @@
 //! Typed commands and events carried exclusively inside the encrypted channel.
 
 use crate::{snapshot::SnapshotPayload, upload};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +252,18 @@ pub enum Command {
     UploadAbort {
         upload_id: String,
     },
+    /// Session Connect (ADR-0287): the session's transcript status and, when
+    /// `max_bytes > 0`, up to `max_bytes` of its transcript from `offset`.
+    /// A Host bound to another id than `binding` reads nothing. Only Hosts
+    /// that report `transcript_read` understand it.
+    ReadTranscript {
+        session_id: String,
+        run_id: String,
+        #[serde(default)]
+        binding: Option<String>,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -270,6 +283,10 @@ pub enum ApiResult {
         /// older Host implies) means it has no upload commands at all.
         #[serde(default)]
         upload_max_bytes: u64,
+        /// The Host answers `ReadTranscript`; false from an older Host, which
+        /// drops the connection on a command it cannot parse (ADR-0287).
+        #[serde(default)]
+        transcript_read: bool,
     },
     AdminAuthenticated,
     Projects {
@@ -301,6 +318,82 @@ pub enum ApiResult {
     Uploaded {
         path: String,
     },
+    /// The answer to `ReadTranscript`.
+    Transcript {
+        /// The Host's current transcript id for the session (Claude session
+        /// id, Codex thread id), if it has one.
+        binding: Option<String>,
+        /// The Agent's status, when the Host can tell.
+        status: Option<AgentStatusDto>,
+        /// Milliseconds since the last accepted `Input` for the session.
+        input_idle_ms: Option<u64>,
+        read: TranscriptReadDto,
+    },
+}
+
+/// An Agent's status as its transcript source reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatusDto {
+    Idle,
+    Busy,
+    Waiting,
+}
+
+/// Longest `TranscriptReadDto::Failed` reason in bytes.
+pub const TRANSCRIPT_REASON_MAX_BYTES: usize = 256;
+
+/// The range part of `ApiResult::Transcript`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TranscriptReadDto {
+    /// Up to `max_bytes` from the requested offset (none at or past the
+    /// end) as standard base64, and the file's length when it was read.
+    Bytes { file_len: u64, bytes_b64: String },
+    /// The transcript file does not exist yet.
+    Missing,
+    /// The Host has no transcript id for the session.
+    Unbound,
+    /// The request named another id than the Host's current one.
+    BindingChanged,
+    /// Anything else, with a reason of at most
+    /// [`TRANSCRIPT_REASON_MAX_BYTES`].
+    Failed { reason: String },
+}
+
+impl TranscriptReadDto {
+    /// A `Bytes` read carrying `bytes`.
+    #[must_use]
+    pub fn bytes(file_len: u64, bytes: &[u8]) -> Self {
+        Self::Bytes {
+            file_len,
+            bytes_b64: STANDARD.encode(bytes),
+        }
+    }
+
+    /// A `Failed` read whose reason is cut to
+    /// [`TRANSCRIPT_REASON_MAX_BYTES`] at a character boundary.
+    #[must_use]
+    pub fn failed(reason: &str) -> Self {
+        let mut end = reason.len().min(TRANSCRIPT_REASON_MAX_BYTES);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::Failed {
+            reason: reason[..end].to_owned(),
+        }
+    }
+
+    /// The bytes of a `Bytes` read, or `None` if they are not standard
+    /// base64 of at most [`crate::TRANSCRIPT_READ_MAX_BYTES`].
+    #[must_use]
+    pub fn decode_bytes(bytes_b64: &str) -> Option<Vec<u8>> {
+        if bytes_b64.len() > crate::TRANSCRIPT_READ_MAX_BYTES.div_ceil(3) * 4 {
+            return None;
+        }
+        let bytes = STANDARD.decode(bytes_b64).ok()?;
+        (bytes.len() <= crate::TRANSCRIPT_READ_MAX_BYTES).then_some(bytes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,6 +632,21 @@ impl Request {
                     valid_id(upload_id) && upload::valid_sha256(sha256)
                 }
                 Command::UploadAbort { upload_id } => valid_id(upload_id),
+                Command::ReadTranscript {
+                    session_id,
+                    run_id,
+                    binding,
+                    max_bytes,
+                    ..
+                } => {
+                    valid_id(session_id)
+                        && valid_id(run_id)
+                        && binding
+                            .as_ref()
+                            .is_none_or(|id| !id.is_empty() && id.len() <= ID_MAX_BYTES)
+                        && usize::try_from(*max_bytes)
+                            .is_ok_and(|max| max <= crate::TRANSCRIPT_READ_MAX_BYTES)
+                }
             };
         if valid {
             Ok(())
@@ -571,6 +679,7 @@ fn valid_size(cols: u16, rows: u16) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -621,5 +730,130 @@ mod tests {
             invite_secret: "11".repeat(32),
         };
         assert!(request.validate().is_ok());
+    }
+
+    fn read_transcript(binding: Option<&str>, max_bytes: usize) -> Request {
+        Request {
+            id: "r1".into(),
+            command: Command::ReadTranscript {
+                session_id: "s1".into(),
+                run_id: "run1".into(),
+                binding: binding.map(str::to_owned),
+                offset: u64::MAX,
+                max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
+            },
+        }
+    }
+
+    #[test]
+    fn transcript_reads_are_bounded() {
+        let max = crate::TRANSCRIPT_READ_MAX_BYTES;
+        assert!(read_transcript(None, 0).validate().is_ok());
+        assert!(read_transcript(Some("abc"), max).validate().is_ok());
+        assert!(read_transcript(Some("abc"), max + 1).validate().is_err());
+        assert!(read_transcript(Some(""), 0).validate().is_err());
+        let longest = "a".repeat(ID_MAX_BYTES);
+        assert!(read_transcript(Some(&longest), 0).validate().is_ok());
+        let too_long = "a".repeat(ID_MAX_BYTES + 1);
+        assert!(read_transcript(Some(&too_long), 0).validate().is_err());
+        let mut bad_session = read_transcript(None, 0);
+        if let Command::ReadTranscript { session_id, .. } = &mut bad_session.command {
+            *session_id = "../s1".into();
+        }
+        assert!(bad_session.validate().is_err());
+    }
+
+    #[test]
+    fn transcript_command_and_result_round_trip() {
+        let request = read_transcript(Some("abc"), 4096);
+        let json = serde_json::to_string(&request).unwrap();
+        let back: Request = serde_json::from_str(&json).unwrap();
+        let Command::ReadTranscript {
+            binding,
+            offset,
+            max_bytes,
+            ..
+        } = back.command
+        else {
+            unreachable!("decoded another command from {json}")
+        };
+        assert_eq!(
+            (binding.as_deref(), offset, max_bytes),
+            (Some("abc"), u64::MAX, 4096)
+        );
+        // A status request may leave the binding out.
+        let status: Request = serde_json::from_str(
+            r#"{"id":"r2","command":{"type":"read_transcript","session_id":"s1","run_id":"run1","offset":0,"max_bytes":0}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            status.command,
+            Command::ReadTranscript { binding: None, .. }
+        ));
+
+        for read in [
+            TranscriptReadDto::bytes(10, b"{\"a\":1}\n"),
+            TranscriptReadDto::Missing,
+            TranscriptReadDto::Unbound,
+            TranscriptReadDto::BindingChanged,
+            TranscriptReadDto::failed("disk"),
+        ] {
+            let result = ApiResult::Transcript {
+                binding: Some("abc".into()),
+                status: Some(AgentStatusDto::Busy),
+                input_idle_ms: Some(1500),
+                read: read.clone(),
+            };
+            let json = serde_json::to_string(&result).unwrap();
+            assert!(json.contains(r#""status":"busy""#), "{json}");
+            let Ok(ApiResult::Transcript {
+                binding,
+                status,
+                input_idle_ms,
+                read: back,
+            }) = serde_json::from_str::<ApiResult>(&json)
+            else {
+                unreachable!("decoded another result from {json}")
+            };
+            assert_eq!(binding.as_deref(), Some("abc"));
+            assert_eq!(status, Some(AgentStatusDto::Busy));
+            assert_eq!(input_idle_ms, Some(1500));
+            assert_eq!(back, read);
+        }
+        let TranscriptReadDto::Bytes { bytes_b64, .. } = TranscriptReadDto::bytes(3, b"abc") else {
+            unreachable!()
+        };
+        assert_eq!(
+            TranscriptReadDto::decode_bytes(&bytes_b64).as_deref(),
+            Some(&b"abc"[..])
+        );
+        assert_eq!(TranscriptReadDto::decode_bytes("not base64!"), None);
+    }
+
+    #[test]
+    fn failure_reasons_are_cut_at_a_character_boundary() {
+        let TranscriptReadDto::Failed { reason } =
+            TranscriptReadDto::failed(&"界".repeat(TRANSCRIPT_REASON_MAX_BYTES))
+        else {
+            unreachable!()
+        };
+        assert!(reason.len() <= TRANSCRIPT_REASON_MAX_BYTES);
+        assert!(reason.len() > TRANSCRIPT_REASON_MAX_BYTES - 3);
+        assert!(reason.chars().all(|c| c == '界'));
+    }
+
+    #[test]
+    fn an_older_host_reports_no_transcript_reads() {
+        let json = r#"{"type":"authenticated","participant":{"participant_id":"p","project_id":"x","nickname":"carol","role":"engineer","revoked":false},"participant_secret":"","upload_max_bytes":5}"#;
+        let Ok(ApiResult::Authenticated {
+            transcript_read,
+            upload_max_bytes,
+            ..
+        }) = serde_json::from_str::<ApiResult>(json)
+        else {
+            unreachable!("not an authentication result")
+        };
+        assert!(!transcript_read);
+        assert_eq!(upload_max_bytes, 5);
     }
 }

@@ -185,6 +185,7 @@ impl Fixture {
             participant,
             participant_secret,
             upload_max_bytes,
+            transcript_read,
         } = result
         else {
             panic!("expected participant")
@@ -193,6 +194,7 @@ impl Fixture {
             upload_max_bytes,
             muxdock_project_proto::upload::UPLOAD_MAX_BYTES
         );
+        assert!(transcript_read, "the Host answers ReadTranscript");
         Admission {
             connection,
             participant,
@@ -1507,6 +1509,232 @@ async fn upload_limits_and_idle_timeout() {
         .execute(me, begin(&session, 7, "sixth", "a.bin", 1))
         .await
         .unwrap();
+    drop(fixture);
+}
+
+/// The files a running Claude session leaves for Session Connect reads
+/// (ADR-0287): the run's config naming its Claude directory, the runner's
+/// descriptor with the Agent's pid, Claude's manifest and its transcript.
+fn claude_transcript_files(fixture: &Fixture, session: &SessionDto, project: &std::path::Path) {
+    use muxdock_session_runner::protocol::{NativeTool, RunnerConfig, RunnerDescriptor};
+    let claude = fixture
+        .host
+        .store
+        .directory()
+        .parent()
+        .unwrap()
+        .join("claude");
+    let run = fixture.host.run_directory(&session.run_id);
+    let config = RunnerConfig {
+        session_id: session.session_id.clone(),
+        run_id: session.run_id.clone(),
+        project_id: session.project_id.clone(),
+        project_path: project.to_owned(),
+        program: "/usr/bin/true".into(),
+        args: vec![],
+        env: HashMap::from([(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            claude.to_string_lossy().into_owned(),
+        )]),
+        cols: 80,
+        rows: 24,
+        ipc_secret: random_secret().unwrap(),
+        native_session_id: session.native_session_id.clone(),
+        native_tool: Some(NativeTool::ClaudeCode),
+    };
+    write_private_atomic(
+        &run.join("config.json"),
+        &serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let descriptor = RunnerDescriptor {
+        protocol_version: 1,
+        run_id: session.run_id.clone(),
+        session_id: session.session_id.clone(),
+        project_id: session.project_id.clone(),
+        instance_id: "instance".into(),
+        boot_id: None,
+        runner_pid: 1,
+        child_pid: Some(4242),
+        endpoint: "unused".into(),
+    };
+    write_private_atomic(
+        &run.join("descriptor.json"),
+        &serde_json::to_vec(&descriptor).unwrap(),
+    )
+    .unwrap();
+    let id = session.native_session_id.as_deref().unwrap();
+    let transcripts =
+        claude
+            .join("projects")
+            .join(muxdock_core::project_view::encode_project_path(
+                &project.to_string_lossy(),
+            ));
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(transcripts.join(format!("{id}.jsonl")), b"hello\n").unwrap();
+    fs::create_dir_all(claude.join("sessions")).unwrap();
+    fs::write(
+        claude.join("sessions").join("4242.json"),
+        format!(r#"{{"pid":4242,"sessionId":"{id}","status":"idle"}}"#),
+    )
+    .unwrap();
+}
+
+fn read_transcript(session: &SessionDto, run: &str, binding: Option<&str>) -> Command {
+    Command::ReadTranscript {
+        session_id: session.session_id.clone(),
+        run_id: run.into(),
+        binding: binding.map(str::to_owned),
+        offset: 0,
+        max_bytes: 1024,
+    }
+}
+
+#[tokio::test]
+async fn transcript_reads_answer_engineers_of_the_current_run() {
+    use muxdock_project_proto::api::{AgentStatusDto, TranscriptReadDto};
+    let mut fixture = Fixture::new();
+    let (owner, session, project) = controlling_engineer(&mut fixture).await;
+    claude_transcript_files(&fixture, &session, &project);
+    let id = session.native_session_id.clone().unwrap();
+
+    let result = fixture
+        .host
+        .execute(
+            &owner.connection,
+            read_transcript(&session, &session.run_id, Some(&id)),
+        )
+        .await
+        .unwrap();
+    let ApiResult::Transcript {
+        binding,
+        status,
+        input_idle_ms,
+        read,
+    } = result
+    else {
+        panic!("expected a transcript answer")
+    };
+    assert_eq!(binding.as_deref(), Some(id.as_str()));
+    assert_eq!(status, Some(AgentStatusDto::Idle));
+    assert_eq!(input_idle_ms, None, "nobody typed yet");
+    assert_eq!(read, TranscriptReadDto::bytes(6, b"hello\n"));
+
+    // An accepted keystroke starts the input clock; the status is not
+    // persisted or broadcast.
+    fixture
+        .host
+        .note_input(&session.session_id, &session.run_id);
+    let ApiResult::Transcript { input_idle_ms, .. } = fixture
+        .host
+        .execute(
+            &owner.connection,
+            read_transcript(&session, &session.run_id, None),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a transcript answer")
+    };
+    assert!(input_idle_ms.is_some_and(|idle| idle < 60_000));
+
+    // Another engineer of the project may read without holding control.
+    let admin = fixture.admin().await;
+    let (_, engineer_invite) = fixture
+        .invitation(&admin, "project-a", ParticipantRole::Engineer, 1)
+        .await;
+    let engineer = fixture
+        .join(
+            &KeyPair::generate().unwrap(),
+            "project-a",
+            "carol",
+            &engineer_invite,
+        )
+        .await;
+    assert!(matches!(
+        fixture
+            .host
+            .execute(
+                &engineer.connection,
+                read_transcript(&session, &session.run_id, Some("another-id")),
+            )
+            .await
+            .unwrap(),
+        ApiResult::Transcript {
+            read: TranscriptReadDto::BindingChanged,
+            ..
+        }
+    ));
+
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn transcript_reads_refuse_old_runs_observers_and_outsiders() {
+    let mut fixture = Fixture::new();
+    let (owner, session, project) = controlling_engineer(&mut fixture).await;
+    claude_transcript_files(&fixture, &session, &project);
+    let admin = fixture.admin().await;
+    denied(
+        fixture
+            .host
+            .execute(
+                &owner.connection,
+                read_transcript(&session, "older-run", None),
+            )
+            .await,
+        ErrorCode::Conflict,
+    );
+    let (_, observer_invite) = fixture
+        .invitation(&admin, "project-a", ParticipantRole::Observer, 1)
+        .await;
+    let observer = fixture
+        .join(
+            &KeyPair::generate().unwrap(),
+            "project-a",
+            "bob",
+            &observer_invite,
+        )
+        .await;
+    denied(
+        fixture
+            .host
+            .execute(
+                &observer.connection,
+                read_transcript(&session, &session.run_id, None),
+            )
+            .await,
+        ErrorCode::Forbidden,
+    );
+    let (_, other_invite) = fixture
+        .invitation(&admin, "project-b", ParticipantRole::Engineer, 1)
+        .await;
+    let outsider = fixture
+        .join(
+            &KeyPair::generate().unwrap(),
+            "project-b",
+            "vega",
+            &other_invite,
+        )
+        .await;
+    denied(
+        fixture
+            .host
+            .execute(
+                &outsider.connection,
+                read_transcript(&session, &session.run_id, None),
+            )
+            .await,
+        ErrorCode::Forbidden,
+    );
+    let anonymous = fixture.peer(&KeyPair::generate().unwrap());
+    denied(
+        fixture
+            .host
+            .execute(&anonymous, read_transcript(&session, &session.run_id, None))
+            .await,
+        ErrorCode::Unauthorized,
+    );
     drop(fixture);
 }
 

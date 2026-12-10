@@ -133,6 +133,9 @@ impl MuxDockApp {
                 self.shared_projects.window = Some(window);
                 self.shared_projects.recent = connection::recent_projects();
                 self.shared_projects.install_command_copied = false;
+                // Each opening starts on the person's own sessions; 全部会话
+                // shows everyone's until the window closes.
+                self.shared_projects.only_mine = true;
                 // Opening the window is a sign the user wants the project
                 // now: retry offline projects instead of waiting up to a
                 // minute for the next scheduled attempt (ADR-0235).
@@ -523,7 +526,7 @@ impl MuxDockApp {
         };
         let tool = tool_kind(attached.session.tool);
         let screen = attached.runtime.screen();
-        self.apply_screen_config(&screen, tool);
+        self.apply_mirror_screen_config(&screen);
         let session = TerminalSession {
             screen,
             terminal_runtime: Arc::clone(&attached.runtime),
@@ -970,10 +973,15 @@ fn connection_section<'a>(
         ));
     }
     if visible_sessions == 0 {
+        let others = !snapshot.sessions.is_empty();
         section = section.push(
-            text("暂无会话")
-                .size(layout.text_size_sm())
-                .color(theme.text_muted.to_iced()),
+            text(if others {
+                "你还没有会话；点“全部会话”看其他成员的"
+            } else {
+                "暂无会话"
+            })
+            .size(layout.text_size_sm())
+            .color(theme.text_muted.to_iced()),
         );
     }
 
@@ -1333,6 +1341,7 @@ mod view_tests {
             error: None,
             reconnecting: false,
             upload_max_bytes: muxdock_project_proto::upload::UPLOAD_MAX_BYTES,
+            transcript_read: true,
             terminal_errors: std::collections::HashMap::new(),
         }
     }
@@ -1358,6 +1367,19 @@ mod view_tests {
         assert!(!app.shared_projects.create_help_is_expanded());
         drop(app.update_shared_project(Action::ToggleCreateHelp));
         assert!(app.shared_projects.create_help_is_expanded());
+    }
+
+    #[test]
+    fn the_window_opens_on_my_sessions() {
+        let mut app = MuxDockApp::new_inner();
+        let window = app.active_window_id().unwrap();
+        drop(app.update_shared_project(Action::Open(window)));
+        assert!(app.shared_projects.only_mine);
+        drop(app.update_shared_project(Action::Mine(false)));
+        assert!(!app.shared_projects.only_mine);
+        drop(app.update_shared_project(Action::Close));
+        drop(app.update_shared_project(Action::Open(window)));
+        assert!(app.shared_projects.only_mine);
     }
 
     #[test]
@@ -1409,5 +1431,62 @@ mod view_tests {
         snapshot.error = Some("连接已断开".to_owned());
         snapshot.sessions.clear();
         let _ = connection_section(&state, "工程", &snapshot, &theme, layout);
+    }
+
+    /// History then the live grid: everything a person can scroll to.
+    fn screen_lines(screen: &muxdock_core::vt::ScreenBuffer) -> Vec<String> {
+        let mut lines: Vec<String> = (0..screen.scrollback_rows())
+            .map(|i| {
+                screen
+                    .scrollback_row(i)
+                    .iter()
+                    .map(|cell| cell.ch)
+                    .collect()
+            })
+            .collect();
+        lines.extend((0..screen.size().rows).map(|row| screen.row_text(row)));
+        lines
+    }
+
+    #[test]
+    fn a_shared_project_tab_follows_the_hosts_reflow_through_resizes() {
+        use muxdock_core::MutexExt;
+        use muxdock_core::vt::{ScreenBuffer, ScreenSize, VtParser};
+        let app = MuxDockApp::new_inner();
+        // Hosts before ADR-0288 reflow a Claude grid on resize; a desktop
+        // Live Share host and newer Hosts leave it to Claude. The tab's
+        // screen must do what its source does either way.
+        for host_app_managed in [false, true] {
+            let mut host = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 40, rows: 8 }));
+            host.sink_mut().set_scrollback_capacity(1000);
+            host.sink_mut().set_app_managed_screen(host_app_managed);
+            let frame = |cols: u16| format!("{}\r\n> 继续", "─".repeat(usize::from(cols)));
+            let start = format!(
+                "● 调整 Max 的步骤已经写进生产改造手册，新增 B12 一节。\r\n\r\n{}",
+                frame(40)
+            );
+            host.feed(start.as_bytes());
+            let bootstrap = host
+                .export_terminal_bootstrap(muxdock_share_proto::payload::TerminalSeq::new(0))
+                .unwrap();
+            let (_, runtime) = crate::session::TerminalRuntime::from_bootstrap(bootstrap).unwrap();
+            let screen = runtime.screen();
+            app.apply_mirror_screen_config(&screen);
+            // The controller zooms and drags the window: each resize reaches
+            // the Host first, then comes back in order with Claude's repaint,
+            // which erases the frame rows it drew at the previous width.
+            for (cols, rows) in [(24, 8), (40, 8), (30, 7), (52, 9), (40, 8)] {
+                host.sink_mut().resize(ScreenSize { cols, rows });
+                runtime.apply_relay_resize(cols, rows);
+                let repaint = format!("\x1b[2K\x1b[1A\x1b[2K\r{}", frame(cols));
+                host.feed(repaint.as_bytes());
+                runtime.apply_relay_output_classified(repaint.as_bytes());
+            }
+            assert_eq!(
+                screen_lines(&screen.lock_or_recover()),
+                screen_lines(host.sink()),
+                "host_app_managed = {host_app_managed}"
+            );
+        }
     }
 }

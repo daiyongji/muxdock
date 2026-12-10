@@ -425,6 +425,17 @@ impl MuxDockApp {
                 Task::none()
             }
             TE::Reformat => {
+                // A tab that can't resize what it shows has nothing to
+                // re-wrap, so 重新排版 does what Ctrl+0 does there: back to
+                // the unpanned full-grid fit (ADR-0289).
+                if self
+                    .sessions
+                    .get(sidx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(crate::session::TerminalSession::relay_cannot_resize_source)
+                {
+                    return self.reset_terminal_zoom(Some(sidx));
+                }
                 // Read the current grid; the nudge shrinks it one column, then
                 // a delayed ReformatRestore puts it back — two SIGWINCHs make
                 // the agent + buffer re-wrap at the true width.
@@ -678,8 +689,14 @@ impl MuxDockApp {
             .screen
             .lock()
             .map_or_default(|screen| *screen.modes());
+        // On a Live Share of an SSH session, DEC mode 9001 belongs to the
+        // host's `ssh.exe` just as it does on a local SSH tab (ADR-0287).
+        let behind_ssh = matches!(session.dock_target, crate::session::DockTarget::Ssh { .. })
+            || session.join_share.as_ref().is_some_and(|join| {
+                join.display().metadata.target_kind == muxdock_core::profile::TargetKind::Ssh
+            });
         if modes.win32_input_mode
-            && matches!(session.dock_target, crate::session::DockTarget::Ssh { .. })
+            && behind_ssh
             && session.tool != muxdock_core::tool::ToolKind::Shell
         {
             return Some(muxdock_core::vt::paste::forwarded_bracketed_paste_bytes(

@@ -65,6 +65,7 @@ impl HostService {
             | Command::UploadChunk { .. }
             | Command::UploadFinish { .. }
             | Command::UploadAbort { .. } => self.upload_command(connection, command),
+            Command::ReadTranscript { .. } => self.transcript_command(connection, command).await,
         }
     }
 
@@ -306,6 +307,7 @@ impl HostService {
                     },
                 )
                 .await?;
+                self.note_input(&session_id, &run_id);
                 Ok(ApiResult::Ok)
             }
             Command::Resize {
@@ -615,6 +617,7 @@ impl HostService {
             participant,
             participant_secret,
             upload_max_bytes: UPLOAD_MAX_BYTES,
+            transcript_read: true,
         })
     }
 
@@ -651,6 +654,7 @@ impl HostService {
             participant,
             participant_secret: secret.into(),
             upload_max_bytes: UPLOAD_MAX_BYTES,
+            transcript_read: true,
         })
     }
 

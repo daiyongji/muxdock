@@ -1,5 +1,23 @@
 [
   {
+    "version": "0.1.40",
+    "date": "2026-12-10",
+    "en": [
+      "Session Connect now reaches joined Live Share tabs and shared-project tabs, both ways: the machine running the Agent answers for it. Live Share moves to protocol 11, so every MuxDock in a share, and the browser page, must be this version or newer.",
+      "Shared projects: zooming a tab or resizing the window no longer garbles the session's text. The tab now resizes its copy of the screen the same way as the Host. A tab already garbled by an older version is fixed by closing it and opening the session again.",
+      "Shared projects: the shared-project window opens on 我的会话 (My sessions). When you have none, it points to 全部会话 (All sessions).",
+      "Reformat in a joined Live Share tab, or a shared-project tab you don't control, now resets the view like Ctrl+0 instead of doing nothing.",
+      "Agent cards show the model, context window and effort before the first prompt, read from Claude's settings. Projects whose path contains a dot, underscore, space or non-ASCII text now find their Claude transcript."
+    ],
+    "zh": [
+      "会话连接可以连接加入的 Live Share 标签页和共享工程标签页，双向都行，由运行 Agent 的那台机器应答。Live Share 升级到协议 11，同一个分享里的 MuxDock 和浏览器页面都需要这个版本或更新。",
+      "共享工程：缩放标签页或调整窗口大小，会话文字不再错乱。标签页现在和主机用同样的方式调整屏幕。旧版本里已经乱掉的标签页，关掉后重新打开这个会话即可。",
+      "共享工程：共享工程窗口打开时默认显示「我的会话」；自己没有会话时提示去看「全部会话」。",
+      "在加入的 Live Share 标签页，或没有控制权的共享工程标签页里，「重新排版」现在会像 Ctrl+0 一样重置视图，不再没有反应。",
+      "Agent 卡片在第一次提问前就显示模型、上下文窗口和推理强度（从 Claude 设置读取）。路径含点、下划线、空格或非 ASCII 字符的项目，现在能找到 Claude 的会话记录。"
+    ]
+  },
+  {
     "version": "0.1.39",
     "date": "2026-12-06",
     "en": [

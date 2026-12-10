@@ -450,7 +450,9 @@ impl HostState {
             | SealedPayloadV1::ExecutionRequest { .. }
             | SealedPayloadV1::ExecutionEvent { .. }
             | SealedPayloadV1::CapabilityRequest { .. }
-            | SealedPayloadV1::CapabilityEvent { .. } => {
+            | SealedPayloadV1::CapabilityEvent { .. }
+            | SealedPayloadV1::TranscriptRequest { .. }
+            | SealedPayloadV1::TranscriptResponse { .. } => {
                 return Err(io::Error::other(
                     "browser sent an encrypted payload for the wrong role",
                 )

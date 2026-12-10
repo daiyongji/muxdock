@@ -11,8 +11,8 @@ use muxdock_core::agent_dock::SessionUsage;
 use muxdock_core::git::{parse_porcelain_v2, parse_shortstat, parse_worktree};
 use muxdock_core::project_view::OpenCodeReader;
 use muxdock_core::project_view::claude_code::{
-    fetch_subscription_usage_resolved, model_context_limit, read_project_model, read_session_model,
-    read_session_usage, resolve_context_model,
+    fetch_subscription_usage_resolved, model_context_limit, read_configured_model,
+    read_project_model, read_session_model, read_session_usage, resolve_context_model,
 };
 use muxdock_core::project_view::codex::{
     codex_usage_for_resolved_rollout, fetch_codex_usage_resolved, read_codex_default_config,
@@ -61,9 +61,17 @@ pub fn compute(
     // aggregate and only a last resort — see resolve_context_model. (Preferring
     // lastModelUsage made a 200k session report the project's
     // historically-dominant model's 1M window — the SSH kestrelgen bug.)
+    // Before the first prompt there is no transcript; the model the remote
+    // settings name then sets the window, after the client's (ADR-0285).
+    let launch_model = (!model.is_empty()).then(|| model.to_string()).or_else(|| {
+        claude_jsonl
+            .is_none()
+            .then(|| read_configured_model(Path::new(project_path)))
+            .flatten()
+    });
     let resolved_model = resolve_context_model(
         claude_jsonl.as_deref().and_then(read_session_model),
-        (!model.is_empty()).then(|| model.to_string()),
+        launch_model,
         read_project_model(project_path),
     );
     // Context-window usage follows each tool's own semantics: Claude reads its

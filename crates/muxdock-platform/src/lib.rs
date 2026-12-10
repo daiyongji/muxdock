@@ -53,6 +53,7 @@ pub mod mouse;
 pub mod mru_store;
 #[cfg(feature = "desktop")]
 pub mod open_external;
+pub mod package_appdata;
 pub mod path_translate;
 pub mod paths;
 pub mod proc_kill;

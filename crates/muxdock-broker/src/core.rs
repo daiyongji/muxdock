@@ -381,6 +381,8 @@ impl RoomState {
         connections
     }
 
+    // One exhaustive (sender, route) table keeps every role check reviewable.
+    #[allow(clippy::too_many_lines)]
     fn route_sealed(
         &mut self,
         sender: SenderId,
@@ -485,7 +487,79 @@ impl RoomState {
                 | RouteMetadataV1::ExecutionEvent
                 | RouteMetadataV1::CapabilityEvent,
             ) => self.relay_execution_event(client_id, frame, now),
+            (SenderId::Joiner(client_id), RouteMetadataV1::TranscriptRequest) => {
+                self.relay_transcript_request(client_id, frame, now)
+            }
+            (SenderId::Host, RouteMetadataV1::TranscriptResponse { target_client_id }) => {
+                Ok(self.relay_transcript_response(*target_client_id, frame, now))
+            }
             _ => Err(RelayFailure::fatal(ProtocolErrorCode::InvalidRole)),
+        }
+    }
+
+    /// A Session Connect transcript request (ADR-0287). Stateless: unlike a
+    /// file fetch it holds no transfer slot. It reads no more than input
+    /// could make the Agent print, so it needs input to be allowed.
+    fn relay_transcript_request(
+        &mut self,
+        client_id: ClientId,
+        frame: RelayFrame,
+        now: Instant,
+    ) -> Result<RelayOutcome, RelayFailure> {
+        let joiner = self
+            .joiners
+            .get_mut(&client_id)
+            .ok_or_else(|| RelayFailure::fatal(ProtocolErrorCode::InvalidRole))?;
+        if !matches!(joiner.relay, JoinerRelayState::Active(_)) {
+            return Err(RelayFailure::fatal(ProtocolErrorCode::InvalidRole));
+        }
+        if !self.allow_input {
+            return Err(RelayFailure::recoverable(ProtocolErrorCode::InputDisabled));
+        }
+        joiner.last_activity_at = now;
+        Ok(RelayOutcome {
+            deliveries: vec![RelayDelivery::Binary {
+                connection_id: self.host_connection_id,
+                frame,
+                direction: RelayDirection::JoinerToHost,
+                traffic: Arc::clone(&self.traffic),
+                priority: RelayPriority::Normal,
+                overflow: RelayOverflowPolicy::RejectSource {
+                    source_connection_id: joiner.connection_id,
+                },
+            }],
+            ..RelayOutcome::default()
+        })
+    }
+
+    /// The host's answer to one transcript request, for the joiner that
+    /// asked. A joiner that left or is rejoining while the host read is gone;
+    /// its answer is dropped without failing the host.
+    fn relay_transcript_response(
+        &mut self,
+        target_client_id: ClientId,
+        frame: RelayFrame,
+        now: Instant,
+    ) -> RelayOutcome {
+        let Some(joiner) = self
+            .joiners
+            .get_mut(&target_client_id)
+            .filter(|joiner| matches!(joiner.relay, JoinerRelayState::Active(_)))
+        else {
+            return RelayOutcome::default();
+        };
+        joiner.last_activity_at = now;
+        RelayOutcome {
+            deliveries: vec![RelayDelivery::Binary {
+                connection_id: joiner.connection_id,
+                frame,
+                direction: RelayDirection::HostToJoiner,
+                traffic: Arc::clone(&self.traffic),
+                // Ranges are up to 64 KiB; terminal output goes first.
+                priority: RelayPriority::Bulk,
+                overflow: RelayOverflowPolicy::DisconnectSlowConsumer,
+            }],
+            ..RelayOutcome::default()
         }
     }
 
@@ -3185,10 +3259,11 @@ mod tests {
             CapabilityAdvertisementV1, ExecuteRequestV1, ExecutionCapabilityKindV1,
             ExecutionCapabilityV1, ExecutionEventV1, ExecutionOperationV1,
         },
-        ids::RoomKey,
+        ids::{RequestId, RoomKey},
         payload::{
-            AttachmentKindV1, AttachmentResultV1, FileFetchKindV1, FileFetchResponseV1,
-            SealedPayloadV1,
+            AgentStatusV1, AttachmentKindV1, AttachmentResultV1, FileFetchKindV1,
+            FileFetchResponseV1, SealedPayloadV1, TranscriptReadV1, TranscriptRequestV1,
+            TranscriptResponseV1,
         },
         sealed::{self, SealedEnvelopeV1},
     };
@@ -4809,6 +4884,228 @@ mod tests {
         let error = core.accept_sealed(host, &envelope, frame, now).err();
         assert_eq!(
             error.map(|failure| failure.code),
+            Some(ProtocolErrorCode::InvalidRole)
+        );
+    }
+
+    fn transcript_request_payload() -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptRequest {
+            request: TranscriptRequestV1 {
+                request_id: RequestId::from_bytes([0x21; 16]),
+                binding: Some("abc".into()),
+                offset: 0,
+                max_bytes: 1024,
+            },
+        }
+    }
+
+    fn transcript_response_payload() -> SealedPayloadV1 {
+        SealedPayloadV1::TranscriptResponse {
+            response: TranscriptResponseV1 {
+                request_id: RequestId::from_bytes([0x21; 16]),
+                binding: Some("abc".into()),
+                status: Some(AgentStatusV1::Idle),
+                input_idle_ms: Some(5_000),
+                read: TranscriptReadV1::Bytes {
+                    file_len: 2,
+                    bytes: b"{}".to_vec(),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn transcript_requests_reach_the_host_and_answers_only_the_joiner_that_asked() {
+        let now = Instant::now();
+        let room_id = sid(10);
+        let bearer = token(10);
+        let room_key = RoomKey::from_bytes([0x7a; 32]);
+        let mut core = BrokerCore::new(limits());
+        let host = connect(&mut core, 20, now);
+        let asking = connect(&mut core, 21, now);
+        let other = connect(&mut core, 22, now);
+        open(&mut core, host, room_id, &bearer, now);
+        core.join_room(asking, room_id, &bearer, client(21), now)
+            .unwrap();
+        core.join_room(other, room_id, &bearer, client(22), now)
+            .unwrap();
+        mark_joiner_active(&mut core, room_id, client(21));
+        mark_joiner_active(&mut core, room_id, client(22));
+
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Joiner(client(21)),
+            1,
+            RouteMetadataV1::TranscriptRequest,
+            &transcript_request_payload(),
+        );
+        let routed = core
+            .accept_sealed(asking, &envelope, frame.clone(), now)
+            .unwrap();
+        match routed.deliveries.as_slice() {
+            [
+                RelayDelivery::Binary {
+                    connection_id,
+                    frame: delivered,
+                    direction: RelayDirection::JoinerToHost,
+                    overflow:
+                        RelayOverflowPolicy::RejectSource {
+                            source_connection_id,
+                        },
+                    ..
+                },
+            ] => {
+                assert_eq!(*connection_id, host);
+                assert_eq!(delivered, &frame);
+                assert_eq!(*source_connection_id, asking);
+            }
+            _ => panic!("expected the transcript request to reach the host only"),
+        }
+
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Host,
+            1,
+            RouteMetadataV1::TranscriptResponse {
+                target_client_id: client(21),
+            },
+            &transcript_response_payload(),
+        );
+        let routed = core
+            .accept_sealed(host, &envelope, frame.clone(), now)
+            .unwrap();
+        assert!(matches!(
+            routed.deliveries.as_slice(),
+            [RelayDelivery::Binary {
+                connection_id,
+                direction: RelayDirection::HostToJoiner,
+                priority: RelayPriority::Bulk,
+                frame: delivered,
+                ..
+            }] if *connection_id == asking && delivered == &frame
+        ));
+
+        // A joiner that left while the host read: the answer is dropped and
+        // the host stays connected.
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Host,
+            2,
+            RouteMetadataV1::TranscriptResponse {
+                target_client_id: client(23),
+            },
+            &transcript_response_payload(),
+        );
+        let routed = core.accept_sealed(host, &envelope, frame, now).unwrap();
+        assert!(routed.deliveries.is_empty());
+        assert!(routed.responses.is_empty());
+    }
+
+    #[test]
+    fn transcript_requests_need_an_active_joiner_and_input() {
+        let now = Instant::now();
+        let room_id = sid(11);
+        let bearer = token(11);
+        let room_key = RoomKey::from_bytes([0x7b; 32]);
+        let mut core = BrokerCore::new(limits());
+        let host = connect(&mut core, 30, now);
+        let joiner = connect(&mut core, 31, now);
+        open(&mut core, host, room_id, &bearer, now);
+        core.join_room(joiner, room_id, &bearer, client(31), now)
+            .unwrap();
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Joiner(client(31)),
+            1,
+            RouteMetadataV1::TranscriptRequest,
+            &transcript_request_payload(),
+        );
+        let bootstrapping = core.accept_sealed(joiner, &envelope, frame, now).err();
+        assert!(matches!(
+            bootstrapping,
+            Some(RelayFailure {
+                code: ProtocolErrorCode::InvalidRole,
+                close_connection: true,
+            })
+        ));
+
+        let room_id = sid(12);
+        let bearer = token(12);
+        let host = connect(&mut core, 32, now);
+        let joiner = connect(&mut core, 33, now);
+        open_with_input(&mut core, host, room_id, &bearer, false, now);
+        core.join_room(joiner, room_id, &bearer, client(33), now)
+            .unwrap();
+        mark_joiner_active(&mut core, room_id, client(33));
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Joiner(client(33)),
+            1,
+            RouteMetadataV1::TranscriptRequest,
+            &transcript_request_payload(),
+        );
+        let disabled = core.accept_sealed(joiner, &envelope, frame, now).err();
+        assert!(matches!(
+            disabled,
+            Some(RelayFailure {
+                code: ProtocolErrorCode::InputDisabled,
+                close_connection: false,
+            })
+        ));
+    }
+
+    #[test]
+    fn bridge_rooms_refuse_transcript_routes() {
+        let now = Instant::now();
+        let room_id = sid(13);
+        let bearer = token(13);
+        let room_key = RoomKey::from_bytes([0x7c; 32]);
+        let mut core = BrokerCore::new(limits());
+        let host = connect(&mut core, 40, now);
+        let executor = connect(&mut core, 41, now);
+        core.open_bridge_room(
+            host,
+            room_id,
+            JoinTokenDigest::from_token(&bearer),
+            HostResumeTokenDigest::from_token(&resume_token(13)),
+            now,
+        )
+        .unwrap();
+        core.join_bridge_room(executor, room_id, &bearer, client(41), now)
+            .unwrap();
+
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Joiner(client(41)),
+            1,
+            RouteMetadataV1::TranscriptRequest,
+            &transcript_request_payload(),
+        );
+        let request = core.accept_sealed(executor, &envelope, frame, now).err();
+        assert_eq!(
+            request.map(|failure| failure.code),
+            Some(ProtocolErrorCode::InvalidRole)
+        );
+
+        let (envelope, frame) = sealed_frame(
+            &room_key,
+            room_id,
+            SenderId::Host,
+            1,
+            RouteMetadataV1::TranscriptResponse {
+                target_client_id: client(41),
+            },
+            &transcript_response_payload(),
+        );
+        let response = core.accept_sealed(host, &envelope, frame, now).err();
+        assert_eq!(
+            response.map(|failure| failure.code),
             Some(ProtocolErrorCode::InvalidRole)
         );
     }
