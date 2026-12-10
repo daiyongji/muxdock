@@ -9,7 +9,9 @@
 //! Shortcuts/About are static read-only sections.
 //! See spec `2026-07-01-settings-ui-design`.
 
-use iced::widget::{button, column, container, pick_list, progress_bar, row, scrollable, text};
+use iced::widget::{
+    button, column, container, pick_list, progress_bar, row, scrollable, text, tooltip,
+};
 use iced::{Background, Border, Element, Length, Padding};
 use muxdock_core::settings::{
     CategoryId, EmbeddedKind, Field, FieldId, FieldKind, FieldValue, Section, SectionBody,
@@ -20,11 +22,14 @@ use muxdock_theme::ThemeTokens;
 use std::collections::{HashMap, HashSet};
 
 use crate::i18n::{language, theme_display_name, tr, tr_owned, translate};
+use crate::icon_art::{BUILTIN_ICONS, IconArt};
 use crate::icons::Icon;
 use crate::layout::LayoutScale;
 use crate::provider_view::ProviderViewEntry;
 use crate::standard_text_edit::text_input;
 use crate::theme_ext::ToIced;
+use crate::tool_icon::tool_icon;
+use muxdock_core::tool::ToolKind;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -177,6 +182,8 @@ pub struct SettingsState {
     pub shortcut_capture: Option<&'static str>,
     /// Validation/conflict feedback for the most recent capture attempt.
     pub shortcut_error: Option<String>,
+    /// The session-icon field whose picker is open (ADR-0294).
+    pub icon_picker: Option<FieldId>,
 }
 
 impl Default for SettingsState {
@@ -193,6 +200,7 @@ impl Default for SettingsState {
             shortcut_values: HashMap::new(),
             shortcut_capture: None,
             shortcut_error: None,
+            icon_picker: None,
         }
     }
 }
@@ -280,6 +288,10 @@ pub struct SettingsMsgs<Message> {
     pub on_shortcut_disable: fn(&'static str) -> Message,
     /// Remove the override and restore the built-in binding.
     pub on_shortcut_reset: fn(&'static str) -> Message,
+    /// Open a session-icon picker, or close it with `None` (ADR-0294).
+    pub on_icon_picker: fn(Option<FieldId>) -> Message,
+    /// Choose an image file for a session icon.
+    pub on_icon_browse: fn(FieldId) -> Message,
     /// Check the configured release channel for a newer version.
     pub on_check_update: Message,
     /// Gracefully close live sessions, then install the reviewed version.
@@ -704,6 +716,18 @@ fn field_row<'a, Message: Clone + 'a + 'static>(
         };
         return theme_selector(state, &current, field, msgs, theme, layout);
     }
+    if let FieldKind::SessionIcon(tool) = field.kind {
+        return session_icon_row(
+            tool,
+            field,
+            &current_val,
+            state,
+            restart_dirty.contains(&id),
+            msgs,
+            theme,
+            layout,
+        );
+    }
 
     let input_style = crate::settings_controls::input_style_fn(theme, layout, false);
     let control_width = Length::Fixed(280.0 * layout.ui_scale);
@@ -845,8 +869,9 @@ fn field_row<'a, Message: Clone + 'a + 'static>(
             .into()
         }
 
-        // ThemeSelect is handled by the early return above.
+        // ThemeSelect and SessionIcon are handled by the early returns above.
         FieldKind::ThemeSelect => unreachable!("ThemeSelect returns early above"),
+        FieldKind::SessionIcon(_) => unreachable!("SessionIcon returns early above"),
 
         FieldKind::FontFamily { optional } => {
             font_picker(field, *optional, state, settings, msgs, theme, layout)
@@ -863,6 +888,183 @@ fn field_row<'a, Message: Clone + 'a + 'static>(
         theme,
         layout,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Session icon (ADR-0294)
+// ---------------------------------------------------------------------------
+
+/// One Agent's icon: its current mark and choice, 更换… (opens the built-in
+/// marks and 选择文件… below the row) and 恢复默认 once changed.
+#[allow(clippy::too_many_arguments)]
+fn session_icon_row<'a, Message: Clone + 'a + 'static>(
+    tool: ToolKind,
+    field: &Field,
+    current: &FieldValue,
+    state: &SettingsState,
+    restart_dirty: bool,
+    msgs: &SettingsMsgs<Message>,
+    theme: &'a ThemeTokens,
+    layout: LayoutScale,
+) -> Element<'a, Message> {
+    let id = field.id;
+    let on_set = msgs.on_set_field;
+    let chosen = match current {
+        FieldValue::OptStr(Some(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let open = state.icon_picker == Some(id);
+    let primary = theme.text_primary.to_iced();
+    let muted = theme.text_muted.to_iced();
+    let small_button = |label: &'static str, message: Message, active: bool| {
+        button(text(tr(label)).size(layout.text_size_sm()))
+            .padding(Padding::from([layout.padding_xs(), layout.padding_sm()]))
+            .on_press(message)
+            .style(nav_btn_style(theme, active, layout))
+    };
+
+    let mut control = row![
+        tool_icon(tool, Some(primary), layout.text_size_xl()),
+        text(session_icon_summary(chosen))
+            .size(layout.text_size_sm())
+            .color(muted),
+        small_button(
+            "Change…",
+            (msgs.on_icon_picker)((!open).then_some(id)),
+            open
+        ),
+    ]
+    .spacing(layout.padding_sm())
+    .align_y(iced::Alignment::Center);
+    if chosen.is_some() {
+        control = control.push(small_button(
+            "Reset",
+            on_set(id, FieldValue::OptStr(None)),
+            false,
+        ));
+    }
+    let setting = crate::settings_controls::setting_row(
+        field.label,
+        field.description,
+        control.into(),
+        restart_dirty,
+        theme,
+        layout,
+    );
+    if !open {
+        return setting;
+    }
+
+    let picker = session_icon_picker(id, chosen, msgs, theme, layout);
+    column![
+        setting,
+        container(picker).padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: layout.padding_sm(),
+            left: layout.padding_md(),
+        }),
+    ]
+    .into()
+}
+
+/// The open picker: one tile per built-in mark (its name on hover), then
+/// 选择文件….
+fn session_icon_picker<'a, Message: Clone + 'a + 'static>(
+    id: FieldId,
+    chosen: Option<&str>,
+    msgs: &SettingsMsgs<Message>,
+    theme: &'a ThemeTokens,
+    layout: LayoutScale,
+) -> Element<'a, Message> {
+    let on_set = msgs.on_set_field;
+    let primary = theme.text_primary.to_iced();
+    let tile_size = layout.text_size_lg();
+    let accent = theme.accent.to_iced();
+    let accent_soft = crate::style::with_alpha(theme.accent, 0.18).to_iced();
+    let hover = theme.hover.to_iced();
+    let border = theme.border_subtle.to_iced();
+    let tooltip_background = theme.bg_overlay.to_iced();
+    let mut tiles: Vec<Element<'a, Message>> = Vec::with_capacity(BUILTIN_ICONS.len() + 1);
+    for icon in BUILTIN_ICONS {
+        let Some(art) = IconArt::builtin(icon.id) else {
+            continue;
+        };
+        let selected = chosen == Some(icon.id);
+        let tile = button(
+            container(art.view(Some(primary), tile_size))
+                .center_x(Length::Fixed(tile_size))
+                .center_y(Length::Fixed(tile_size)),
+        )
+        .padding(layout.padding_xs())
+        .style(move |_theme, status| button::Style {
+            background: Some(Background::Color(if selected {
+                accent_soft
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                hover
+            } else {
+                iced::Color::TRANSPARENT
+            })),
+            text_color: primary,
+            border: Border {
+                radius: layout.border_radius_sm().into(),
+                color: if selected { accent } else { border },
+                width: layout.border_thin(),
+            },
+            ..Default::default()
+        })
+        .on_press(on_set(id, FieldValue::OptStr(Some(icon.id.to_owned()))));
+        tiles.push(
+            tooltip(
+                tile,
+                container(text(icon.label).size(layout.text_size_sm()).color(primary))
+                    .padding(Padding::from([layout.padding_xs(), layout.padding_sm()]))
+                    .style(move |_theme| container::Style {
+                        background: Some(Background::Color(tooltip_background)),
+                        border: Border {
+                            radius: layout.border_radius_sm().into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
+    tiles.push(
+        button(text(tr("Choose file…")).size(layout.text_size_sm()))
+            .padding(Padding::from([layout.padding_xs(), layout.padding_sm()]))
+            .on_press((msgs.on_icon_browse)(id))
+            .style(nav_btn_style(theme, false, layout))
+            .into(),
+    );
+    iced::widget::Row::with_children(tiles)
+        .spacing(layout.padding_xs())
+        .align_y(iced::Alignment::Center)
+        .wrap()
+        .vertical_spacing(layout.padding_xs())
+        .into()
+}
+
+/// What a session-icon field is set to, in words: 默认, a built-in mark's
+/// name, or the image file's name.
+fn session_icon_summary(chosen: Option<&str>) -> String {
+    let Some(chosen) = chosen else {
+        return tr("Default").to_owned();
+    };
+    BUILTIN_ICONS
+        .iter()
+        .find(|icon| icon.id == chosen)
+        .map_or_else(
+            || {
+                std::path::Path::new(chosen).file_name().map_or_else(
+                    || chosen.to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            },
+            |icon| icon.label.to_owned(),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1635,6 +1837,16 @@ fn nav_btn_style(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_icon_summary_names_the_choice() {
+        assert_eq!(session_icon_summary(None), tr("Default"));
+        assert_eq!(session_icon_summary(Some("openai")), "OpenAI");
+        assert_eq!(
+            session_icon_summary(Some("C:/Users/carol/icons/robot.png")),
+            "robot.png"
+        );
+    }
 
     #[test]
     fn str_list_to_text_joins_with_comma_space() {

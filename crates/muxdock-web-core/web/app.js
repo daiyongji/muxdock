@@ -47,6 +47,7 @@ const attachmentButtons = document.querySelectorAll("[data-attach]");
 const enterButton = document.querySelector(".enter-key");
 const voiceButton = document.querySelector("#voice-input");
 const pasteButton = document.querySelector("#paste-input");
+const pasteBubble = document.querySelector("#paste-bubble");
 const voiceHelp = document.querySelector("#voice-help");
 const voiceRetryButton = document.querySelector("#voice-retry");
 const fileInput = document.querySelector("#file-input");
@@ -92,7 +93,12 @@ const ATTACHMENT_QUEUE_MAX_FILES = 16;
 const NARROW_SCREEN_QUERY = "(max-width: 560px)";
 const NARROW_TERMINAL_MIN_FONT_SIZE = 11;
 const TERMINAL_MIN_FONT_SIZE = 8;
-const TERMINAL_MAX_FONT_SIZE = 13;
+const TERMINAL_DEFAULT_FONT_SIZE = 13;
+// A cell is at most this wide in em (generous for Cascadia Mono, Consolas and
+// SF Mono), so a width fit never pushes the last column past the viewport.
+const TERMINAL_ADVANCE_EM = 0.62;
+// Matches `#terminal { line-height: 1.48 }` and `.terminal-row` in style.css.
+const TERMINAL_LINE_HEIGHT_EM = 1.48;
 const TERMINAL_CELL_COLUMN = 0;
 const TERMINAL_CELL_WIDTH = 1;
 const TERMINAL_CELL_CHARACTER = 2;
@@ -1518,18 +1524,30 @@ function handleTerminalViewportScroll() {
   else syncTerminalScrollbar();
 }
 
+// ADR-0292: the grid takes the largest size at which every column and row
+// fits the viewport, like a native relay pane (ADR-0079), so a large window is
+// not left mostly blank. Height only limits growth past the default size: a
+// short viewport (an open phone keyboard) never shrinks the text below the
+// width fit, and a narrow one still pans at its readable floor.
 function fitTerminal() {
   const viewportStyle = window.getComputedStyle(terminalViewport);
   const horizontalPadding =
     (Number.parseFloat(viewportStyle.paddingLeft) || 0) +
     (Number.parseFloat(viewportStyle.paddingRight) || 0);
+  const verticalPadding =
+    (Number.parseFloat(viewportStyle.paddingTop) || 0) +
+    (Number.parseFloat(viewportStyle.paddingBottom) || 0);
   const usable = Math.max(1, terminalViewport.clientWidth - horizontalPadding);
-  const fitted = usable / Math.max(1, currentGrid.cols) / 0.62;
+  const usableHeight = Math.max(1, terminalViewport.clientHeight - verticalPadding);
+  const widthFit = usable / Math.max(1, currentGrid.cols) / TERMINAL_ADVANCE_EM;
+  const heightFit = usableHeight / Math.max(1, currentGrid.rows) / TERMINAL_LINE_HEIGHT_EM;
   const minimumFontSize = window.matchMedia(NARROW_SCREEN_QUERY).matches
     ? NARROW_TERMINAL_MIN_FONT_SIZE
     : TERMINAL_MIN_FONT_SIZE;
-  const fontSize = Math.max(minimumFontSize, Math.min(TERMINAL_MAX_FONT_SIZE, fitted));
-  terminal.style.fontSize = `${fontSize.toFixed(2)}px`;
+  const readable = Math.max(minimumFontSize, Math.min(TERMINAL_DEFAULT_FONT_SIZE, widthFit));
+  const fontSize = Math.max(readable, Math.min(widthFit, heightFit));
+  // Round down so the last row and column stay inside the viewport.
+  terminal.style.fontSize = `${(Math.floor(fontSize * 100) / 100).toFixed(2)}px`;
 }
 
 function historyPageRows() {
@@ -2253,6 +2271,91 @@ pasteButton.hidden = !(window.isSecureContext && typeof navigator.clipboard?.rea
 // Keep the textarea focused, so the phone keyboard stays open.
 pasteButton.addEventListener("pointerdown", (event) => event.preventDefault());
 pasteButton.addEventListener("click", pasteFromClipboard);
+
+// WeChat's own long-press 粘贴 failed with the keyboard up: the bubble took
+// the keyboard down with it and vanished as the page grew back, and with
+// the keyboard down it came late and far from the box (2026-12-10). In
+// WeChat a long press on the message box shows this page's 粘贴 just above
+// the finger instead. It moves with the box when the keyboard goes and
+// reads the clipboard like the 粘贴 button (ADR-0291).
+const LONG_PRESS_PASTE_MS = 350;
+const LONG_PRESS_SLOP_PX = 10;
+function createLongPressPaste({ input, bubble, row, setTimer, clearTimer }) {
+  let press = null;
+  let timer = null;
+  const stopTimer = () => {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+  };
+  const hide = () => {
+    bubble.hidden = true;
+  };
+  const show = () => {
+    if (!press || input.readOnly || input.disabled) return;
+    const rowRect = row.getBoundingClientRect();
+    const inputRect = input.getBoundingClientRect();
+    bubble.hidden = false;
+    const width = bubble.offsetWidth || 64;
+    const left = Math.max(4, Math.min(press.x - rowRect.left - width / 2, rowRect.width - width - 4));
+    bubble.style.left = `${Math.round(left)}px`;
+    bubble.style.bottom = `${Math.round(rowRect.bottom - inputRect.top + 6)}px`;
+  };
+  return {
+    hide,
+    pointerdown(event) {
+      hide();
+      stopTimer();
+      press = event.pointerType === "touch" ? { x: event.clientX, y: event.clientY } : null;
+      if (!press || input.readOnly || input.disabled) return;
+      timer = setTimer(() => {
+        timer = null;
+        show();
+      }, LONG_PRESS_PASTE_MS);
+    },
+    pointermove(event) {
+      if (timer === null || !press) return;
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > LONG_PRESS_SLOP_PX) {
+        stopTimer();
+        press = null;
+      }
+    },
+    pointerend() {
+      stopTimer();
+    },
+    // WeChat's long press arrives as contextmenu; its native menu is the
+    // one that takes the keyboard down.
+    contextmenu(event) {
+      if (!press) return;
+      event.preventDefault();
+      stopTimer();
+      if (bubble.hidden) show();
+    },
+  };
+}
+if (pasteBubble && /MicroMessenger/i.test(navigator.userAgent)) {
+  const longPress = createLongPressPaste({
+    input: terminalInput,
+    bubble: pasteBubble,
+    row: pasteBubble.parentElement,
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (id) => clearTimeout(id),
+  });
+  terminalInput.addEventListener("pointerdown", longPress.pointerdown);
+  terminalInput.addEventListener("pointermove", longPress.pointermove);
+  terminalInput.addEventListener("pointerup", longPress.pointerend);
+  terminalInput.addEventListener("pointercancel", longPress.pointerend);
+  terminalInput.addEventListener("contextmenu", longPress.contextmenu);
+  terminalInput.addEventListener("input", longPress.hide);
+  terminalInput.addEventListener("blur", longPress.hide);
+  document.addEventListener("pointerdown", (event) => {
+    if (event.target !== terminalInput && event.target !== pasteBubble) longPress.hide();
+  }, true);
+  pasteBubble.addEventListener("pointerdown", (event) => event.preventDefault());
+  pasteBubble.addEventListener("click", () => {
+    longPress.hide();
+    pasteFromClipboard();
+  });
+}
 window.addEventListener("dragenter", (event) => {
   if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
   event.preventDefault();

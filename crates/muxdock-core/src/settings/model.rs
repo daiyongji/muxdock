@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::tool::ToolKind;
+
 pub const ZOOM_MIN: f32 = -8.0;
 pub const ZOOM_MAX: f32 = 8.0;
 pub const SCROLLBACK_MIN: usize = 1;
@@ -115,6 +117,26 @@ pub struct Settings {
     pub remote_probe_timeout_secs: u64,
     pub shutdown_timeout_ms: u64,
     pub present_mode: Option<String>,
+    /// The icon each Agent's sessions show on tabs and Agent Dock cards in
+    /// place of the tool's own mark (ADR-0294): a built-in mark id or an
+    /// image file path. `None` keeps the tool's mark.
+    pub claude_code_icon: Option<String>,
+    pub codex_icon: Option<String>,
+    pub opencode_icon: Option<String>,
+    pub shell_icon: Option<String>,
+}
+
+impl Settings {
+    /// The icon chosen for `tool`'s sessions, if any (ADR-0294).
+    #[must_use]
+    pub fn session_icon(&self, tool: ToolKind) -> Option<&str> {
+        match tool {
+            ToolKind::ClaudeCode => self.claude_code_icon.as_deref(),
+            ToolKind::Codex => self.codex_icon.as_deref(),
+            ToolKind::OpenCode => self.opencode_icon.as_deref(),
+            ToolKind::Shell => self.shell_icon.as_deref(),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -146,6 +168,10 @@ impl Default for Settings {
             remote_probe_timeout_secs: 20,
             shutdown_timeout_ms: 2_000,
             present_mode: None,
+            claude_code_icon: None,
+            codex_icon: None,
+            opencode_icon: None,
+            shell_icon: None,
         }
     }
 }
@@ -178,11 +204,15 @@ pub enum FieldId {
     RemoteProbeTimeoutSecs,
     ShutdownTimeoutMs,
     PresentMode,
+    ClaudeCodeIcon,
+    CodexIcon,
+    OpenCodeIcon,
+    ShellIcon,
 }
 
 impl FieldId {
     /// Every scalar field, for completeness tests and catalog coverage.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::Language,
         Self::Theme,
         Self::ZoomLevel,
@@ -204,7 +234,34 @@ impl FieldId {
         Self::RemoteProbeTimeoutSecs,
         Self::ShutdownTimeoutMs,
         Self::PresentMode,
+        Self::ClaudeCodeIcon,
+        Self::CodexIcon,
+        Self::OpenCodeIcon,
+        Self::ShellIcon,
     ];
+
+    /// The field holding `tool`'s session icon (ADR-0294).
+    #[must_use]
+    pub const fn session_icon(tool: ToolKind) -> Self {
+        match tool {
+            ToolKind::ClaudeCode => Self::ClaudeCodeIcon,
+            ToolKind::Codex => Self::CodexIcon,
+            ToolKind::OpenCode => Self::OpenCodeIcon,
+            ToolKind::Shell => Self::ShellIcon,
+        }
+    }
+
+    /// The tool whose session icon this field holds, if it is one.
+    #[must_use]
+    pub const fn session_icon_tool(self) -> Option<ToolKind> {
+        Some(match self {
+            Self::ClaudeCodeIcon => ToolKind::ClaudeCode,
+            Self::CodexIcon => ToolKind::Codex,
+            Self::OpenCodeIcon => ToolKind::OpenCode,
+            Self::ShellIcon => ToolKind::Shell,
+            _ => return None,
+        })
+    }
 }
 
 /// A typed field value passed between the UI, validation, and write-back.
@@ -258,6 +315,14 @@ pub fn field_value(s: &Settings, id: FieldId) -> FieldValue {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         FieldId::ShutdownTimeoutMs => FieldValue::Int(s.shutdown_timeout_ms as i64),
         FieldId::PresentMode => FieldValue::OptStr(s.present_mode.clone()),
+        FieldId::ClaudeCodeIcon
+        | FieldId::CodexIcon
+        | FieldId::OpenCodeIcon
+        | FieldId::ShellIcon => FieldValue::OptStr(
+            id.session_icon_tool()
+                .and_then(|tool| s.session_icon(tool))
+                .map(str::to_owned),
+        ),
     }
 }
 
@@ -358,9 +423,24 @@ pub fn set_field(s: &mut Settings, id: FieldId, v: FieldValue) -> Result<(), Set
                 return Err(SettingsError::InvalidValue(id));
             }
         }
+        (F::ClaudeCodeIcon | F::CodexIcon | F::OpenCodeIcon | F::ShellIcon, V::OptStr(x)) => {
+            *session_icon_slot(s, id) = x.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        }
+        (F::ClaudeCodeIcon | F::CodexIcon | F::OpenCodeIcon | F::ShellIcon, V::Str(x)) => {
+            *session_icon_slot(s, id) = Some(x.trim().to_owned()).filter(|v| !v.is_empty());
+        }
         (id, _) => return Err(SettingsError::TypeMismatch(id)),
     }
     Ok(())
+}
+
+fn session_icon_slot(s: &mut Settings, id: FieldId) -> &mut Option<String> {
+    match id {
+        FieldId::CodexIcon => &mut s.codex_icon,
+        FieldId::OpenCodeIcon => &mut s.opencode_icon,
+        FieldId::ShellIcon => &mut s.shell_icon,
+        _ => &mut s.claude_code_icon,
+    }
 }
 
 fn canonical_broker_url(
@@ -407,6 +487,29 @@ mod tests {
         assert_eq!(s.remote_status_secs, 4);
         assert_eq!(s.remote_probe_timeout_secs, 20);
         assert_eq!(s.shutdown_timeout_ms, 2_000);
+        for tool in ToolKind::ALL {
+            assert_eq!(s.session_icon(tool), None);
+        }
+    }
+
+    #[test]
+    fn session_icon_fields_round_trip_and_clear() {
+        let mut s = Settings::default();
+        for tool in ToolKind::ALL {
+            let id = FieldId::session_icon(tool);
+            assert_eq!(id.session_icon_tool(), Some(tool));
+            set_field(&mut s, id, FieldValue::OptStr(Some(" openai ".into()))).unwrap();
+            assert_eq!(s.session_icon(tool), Some("openai"));
+            assert_eq!(
+                field_value(&s, id),
+                FieldValue::OptStr(Some("openai".into()))
+            );
+            set_field(&mut s, id, FieldValue::Str("C:/icons/a.png".into())).unwrap();
+            assert_eq!(s.session_icon(tool), Some("C:/icons/a.png"));
+            set_field(&mut s, id, FieldValue::OptStr(Some("  ".into()))).unwrap();
+            assert_eq!(s.session_icon(tool), None);
+        }
+        assert_eq!(FieldId::Theme.session_icon_tool(), None);
     }
 
     #[test]

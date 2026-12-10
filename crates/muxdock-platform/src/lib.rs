@@ -66,6 +66,7 @@ pub mod recent_store;
 pub mod relaunch;
 pub mod remote;
 pub mod remote_shell;
+pub mod saved_host_rooms;
 pub mod scheduled_input;
 pub mod secrets;
 pub mod session_store;

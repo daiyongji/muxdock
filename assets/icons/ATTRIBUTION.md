@@ -21,6 +21,45 @@ Notes:
 - If a brand owner's usage guidelines require a change, replace the SVG
   here; no code change is needed unless the colour policy changes.
 
+## Brand icons
+
+The marks in `brands/` are the built-in choices for an Agent's session icon
+(Settings → Appearance → Session icons, ADR-0294; nominative use). They are
+unmodified copies from [lobehub/lobe-icons](https://github.com/lobehub/lobe-icons)
+(`@lobehub/icons-static-svg` 1.107.0, MIT licence, Copyright (c) LobeHub).
+The trademarks remain the property of their owners.
+
+| File | lobe-icons source |
+|------|-------------------|
+| `anthropic.svg` | `anthropic` |
+| `claude.svg` | `claude-color` |
+| `openai.svg` | `openai` |
+| `gemini.svg` | `gemini-color` |
+| `deepseek.svg` | `deepseek-color` |
+| `kimi.svg` | `kimi` |
+| `zhipu.svg` | `zhipu-color` |
+| `zai.svg` | `zai` |
+| `qwen.svg` | `qwen-color` |
+| `minimax.svg` | `minimax-color` |
+| `doubao.svg` | `doubao-color` |
+| `volcengine.svg` | `volcengine-color` |
+| `siliconflow.svg` | `siliconcloud-color` |
+| `openrouter.svg` | `openrouter` |
+| `github-copilot.svg` | `githubcopilot` |
+| `bedrock.svg` | `bedrock-color` |
+| `vertex-ai.svg` | `vertexai-color` |
+| `xai.svg` | `xai` |
+| `mistral.svg` | `mistral-color` |
+| `ollama.svg` | `ollama` |
+| `stepfun.svg` | `stepfun-color` |
+| `hunyuan.svg` | `hunyuan-color` |
+
+Monochrome marks (drawn in `currentColor`) tint to the theme; the `-color`
+marks keep their colours. `kimi` and `openrouter` use the monochrome variant:
+the coloured Kimi mark mixes `currentColor` with a fixed blue, and the
+coloured OpenRouter mark is a pale yellow that disappears on light themes.
+
+
 ## Interface icons
 
 `search.svg`, `folder.svg`, `folder-plus.svg`, `users.svg`, `history.svg`,

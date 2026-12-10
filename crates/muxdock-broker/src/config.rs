@@ -18,8 +18,9 @@ const MAX_UNAUTHENTICATED_TIMEOUT_SECONDS: u64 = 60;
 const MAX_WEBSOCKET_WRITE_TIMEOUT_SECONDS: u64 = 60;
 const DEFAULT_ROOM_IDLE_TIMEOUT_SECONDS: u64 = 60 * 60;
 const MAX_ROOM_IDLE_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
-const DEFAULT_HOST_RECONNECT_GRACE_SECONDS: u64 = 30 * 60;
-const MAX_HOST_RECONNECT_GRACE_SECONDS: u64 = 24 * 60 * 60;
+// A host that quits or restarts keeps its room for three days (ADR-0293).
+const DEFAULT_HOST_RECONNECT_GRACE_SECONDS: u64 = 3 * 24 * 60 * 60;
+const MAX_HOST_RECONNECT_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS: u64 = 15;
 const MAX_BOOTSTRAP_TIMEOUT_SECONDS: u64 = 60;
 const DEFAULT_ATTACHMENT_IDLE_TIMEOUT_SECONDS: u64 = 30;
@@ -288,7 +289,7 @@ impl BrokerLimits {
             || self.host_reconnect_grace_seconds > MAX_HOST_RECONNECT_GRACE_SECONDS
         {
             return Err(ConfigError::Invalid(
-                "host_reconnect_grace_seconds must be between 1 and 86400",
+                "host_reconnect_grace_seconds must be between 1 and 604800",
             ));
         }
         if self.bootstrap_timeout_seconds == 0
@@ -529,7 +530,7 @@ mod tests {
         assert_eq!(config.limits.join_token_ttl_seconds, None);
         assert_eq!(
             config.limits.host_reconnect_grace(),
-            Duration::from_mins(30)
+            Duration::from_hours(72)
         );
         assert_eq!(config.limits.data_queue_frames, DEFAULT_DATA_QUEUE_FRAMES);
         assert_eq!(config.limits.data_queue_bytes, BOOTSTRAP_BUFFER_MAX_BYTES);
@@ -674,7 +675,16 @@ mod tests {
         assert!(BrokerConfig::from_toml("[limits]\njoin_token_ttl_seconds = 999999").is_err());
         assert!(BrokerConfig::from_toml("[limits]\nwebsocket_write_timeout_seconds = 0").is_err());
         assert!(BrokerConfig::from_toml("[limits]\nhost_reconnect_grace_seconds = 0").is_err());
-        assert!(BrokerConfig::from_toml("[limits]\nhost_reconnect_grace_seconds = 86401").is_err());
+        assert!(
+            BrokerConfig::from_toml("[limits]\nhost_reconnect_grace_seconds = 604801").is_err()
+        );
+        assert!(
+            BrokerConfig::from_toml(
+                "[limits]
+host_reconnect_grace_seconds = 604800"
+            )
+            .is_ok()
+        );
         assert!(
             BrokerConfig::from_toml("[limits]\nwebsocket_write_timeout_seconds = 999999").is_err()
         );

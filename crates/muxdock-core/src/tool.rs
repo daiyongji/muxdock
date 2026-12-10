@@ -23,6 +23,9 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
+    /// Every tool, in Settings order.
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::OpenCode, Self::Shell];
+
     /// Human-facing name, used where the card/header label must match the icon.
     #[must_use]
     pub fn display_name(self) -> &'static str {

@@ -260,8 +260,10 @@ fn run_outside_mkdir(_dir: &Path) -> io::Result<std::process::ExitStatus> {
 }
 
 /// Drop a `\\?\` prefix (from `fs::canonicalize`), which `cmd.exe` and the
-/// package's `LocalCache` layout do not use.
-pub(crate) fn plain_path(path: &Path) -> PathBuf {
+/// package's `LocalCache` layout do not use, and which makes a path MuxDock
+/// writes into `config.toml` hard to read.
+#[must_use]
+pub fn plain_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));

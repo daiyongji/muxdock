@@ -150,6 +150,12 @@ impl FileSettings {
             }
         }
         s.present_mode = str_at(&["ui", "present_mode"]);
+        for tool in muxdock_core::tool::ToolKind::ALL {
+            let id = FieldId::session_icon(tool);
+            if let Some(v) = str_at(field_toml_path(id)) {
+                let _ = muxdock_core::settings::set_field(&mut s, id, FieldValue::Str(v));
+            }
+        }
         s
     }
 
@@ -494,6 +500,36 @@ mod tests {
         s.write_field(FieldId::PresentMode, &FieldValue::OptStr(None))
             .unwrap();
         assert_eq!(s.load().present_mode, None);
+    }
+
+    #[test]
+    fn session_icons_live_under_ui_icons() {
+        let s = isolated("icons");
+        s.write_field(
+            FieldId::CodexIcon,
+            &FieldValue::OptStr(Some("openai".into())),
+        )
+        .unwrap();
+        s.write_field(
+            FieldId::ClaudeCodeIcon,
+            &FieldValue::OptStr(Some(r"C:\icons\claude.png".into())),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(s.path.as_ref().unwrap()).unwrap();
+        assert!(text.contains("[ui.icons]"), "{text}");
+        assert!(text.contains("codex = \"openai\""), "{text}");
+        let loaded = s.load();
+        assert_eq!(loaded.codex_icon.as_deref(), Some("openai"));
+        assert_eq!(
+            loaded.claude_code_icon.as_deref(),
+            Some(r"C:\icons\claude.png")
+        );
+        assert_eq!(loaded.opencode_icon, None);
+        s.write_field(FieldId::CodexIcon, &FieldValue::OptStr(None))
+            .unwrap();
+        assert_eq!(s.load().codex_icon, None);
+        std::fs::write(s.path.as_ref().unwrap(), "[ui.icons]\nshell = \"  \"\n").unwrap();
+        assert_eq!(s.load().shell_icon, None);
     }
 
     #[test]

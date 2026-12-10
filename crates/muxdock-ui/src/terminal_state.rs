@@ -218,6 +218,17 @@ impl PendingCommit {
     }
 }
 
+/// Who sizes a relay pane's host grid (ADR-0290).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RelaySizing {
+    /// The host keeps its own size; the pane fits it (a joined Live Share
+    /// tab, or a shared-project tab without control). Owned panes too.
+    #[default]
+    HostOwnsSize,
+    /// The host resizes to the pane's grid.
+    HostFollowsPane,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TerminalState {
     pub selection: Option<Selection>,
@@ -310,6 +321,10 @@ pub struct TerminalState {
     /// that grid (ADR-0282), as last laid out. Every view of the pane maps
     /// rows through it.
     relay_top_rows: u16,
+    /// Whether the source resizes to this relay pane's grid (a
+    /// shared-project tab in control), so a host grid that differs from the
+    /// pane is a resize still on its way (ADR-0290).
+    relay_sizing: RelaySizing,
     stable_bar_cursor: Option<(u16, u16)>,
     bar_cursor_candidate: Option<(u16, u16)>,
     bar_cursor_candidate_since: Option<Instant>,
@@ -335,6 +350,26 @@ impl TerminalState {
     #[must_use]
     pub fn relay_zoom(&self) -> f32 {
         RELAY_ZOOM_STEP.powi(self.relay_zoom_steps)
+    }
+
+    /// Whether the source resizes to this relay pane's grid (ADR-0290).
+    #[must_use]
+    pub const fn relay_host_follows_pane(&self) -> bool {
+        matches!(self.relay_sizing, RelaySizing::HostFollowsPane)
+    }
+
+    /// Record whether the source resizes to this relay pane's grid. A pane
+    /// that has just taken control reports its grid again, so the Host
+    /// resizes to it instead of keeping the previous controller's size.
+    pub const fn set_relay_host_follows_pane(&mut self, follows: bool) {
+        if follows && !self.relay_host_follows_pane() {
+            self.reported_grid = None;
+        }
+        self.relay_sizing = if follows {
+            RelaySizing::HostFollowsPane
+        } else {
+            RelaySizing::HostOwnsSize
+        };
     }
 
     /// Current relay zoom in steps; 0 is the fit.

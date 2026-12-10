@@ -21,6 +21,7 @@ pub mod exit_confirmation;
 pub mod exit_footer;
 pub mod find_bar;
 pub mod i18n;
+pub mod icon_art;
 pub mod icons;
 pub mod launch_config_dialog;
 pub mod layout;
@@ -82,6 +83,9 @@ pub use drop_overlay::{DropPreview, drop_overlay};
 pub use exit_confirmation::exit_confirmation;
 pub use exit_footer::{FooterTone, exit_footer, notice_footer};
 pub use find_bar::{FIND_INPUT_ID, FindBarMessages, find_bar};
+pub use icon_art::{
+    BUILTIN_ICONS, BuiltinIcon, ICON_FILE_EXTENSIONS, IconArt, MAX_ICON_FILE_BYTES,
+};
 pub use icons::Icon;
 pub use launch_config_dialog::{
     LaunchConfigState, ProviderEntry as LaunchProviderEntry, apply_preset, launch_config_dialog,
@@ -142,5 +146,5 @@ pub use terminal_state::{
 };
 pub use test_request_dialog::test_request_dialog;
 pub use theme_ext::ToIced;
-pub use tool_icon::{tool_icon, tool_icon_bytes};
+pub use tool_icon::{set_tool_icon_override, tool_icon, tool_icon_bytes};
 pub use upload_overlay::{UploadOverlayInput, upload_overlay};

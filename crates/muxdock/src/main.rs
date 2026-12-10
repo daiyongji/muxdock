@@ -103,6 +103,7 @@ mod isolated_gui_cli;
 mod isolated_gui_event_trace;
 mod key_handler;
 mod live_share;
+mod live_share_rooms;
 mod pane_ctrl;
 mod prompt_history;
 mod provider_ctrl;
@@ -115,6 +116,7 @@ mod scheduled_input_runtime;
 mod session;
 mod session_cache;
 mod session_connect;
+mod session_icons;
 mod shared_project;
 mod shared_project_connection;
 mod shared_project_upload;
@@ -2319,6 +2321,9 @@ enum UpdateCheckKind {
 }
 
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(1);
+/// How often open Agent sessions are matched with their saved Live Share
+/// rooms (ADR-0293).
+const LIVE_SHARE_ROOMS_TICK: Duration = Duration::from_secs(5);
 
 struct ShutdownGroup {
     #[allow(dead_code)]
@@ -4027,6 +4032,9 @@ struct MuxDockApp {
     recent_locations: muxdock_platform::FileRecentLocations,
     /// Non-secret display metadata for successfully joined Live Share rooms.
     recent_live_shares: muxdock_platform::FileRecentLiveShares,
+    /// Rooms this MuxDock hosts, kept across restarts so the same Agent
+    /// session takes its link back (ADR-0293).
+    host_rooms: Arc<live_share_rooms::HostRooms>,
     /// File-backed launch-preset + per-row default store (N19).
     launch_cfg_store: muxdock_platform::FileLaunchConfig,
     /// Pre-launch configuration modal state (Some when the ⚙ modal is open).
@@ -4555,6 +4563,16 @@ enum Message {
     },
     /// Independent UI deadline check for an in-flight room creation.
     LiveShareStartWatchdog,
+    /// Match open Agent sessions with their saved Live Share rooms: follow
+    /// a session's new id and take a room back when its session opens
+    /// (ADR-0293).
+    LiveShareRoomsTick,
+    /// A saved room was read back and its share started reconnecting.
+    LiveShareResumed {
+        session_idx: usize,
+        room: muxdock_share_proto::ids::SessionId,
+        result: Result<live_share::HostShareController, String>,
+    },
     /// Copy the session's browser link to the system clipboard: the host's
     /// current invite, or the invite a relay joined with (ADR-0279).
     LiveShareCopyInvite(usize),
@@ -5061,6 +5079,12 @@ enum Message {
     SettingsShortcutDisable(&'static str),
     /// Remove an override and restore the built-in shortcut.
     SettingsShortcutReset(&'static str),
+    /// Open a session-icon picker in Settings, or close it (ADR-0294).
+    SettingsIconPicker(Option<muxdock_core::settings::FieldId>),
+    /// Choose an image file for a session icon.
+    SettingsIconBrowse(muxdock_core::settings::FieldId),
+    /// The image file the picker returned; `None` when it was cancelled.
+    SettingsIconPicked(muxdock_core::settings::FieldId, Option<std::path::PathBuf>),
     /// Cancel an in-progress key capture without changing the binding.
     SettingsShortcutCaptureCancel,
     /// Check the configured signed release channel off the UI thread.
@@ -5402,7 +5426,9 @@ fn record_render_stats_message(message: &Message) {
         Message::ProjectLoadTick => stats.project_load += 1,
         Message::ReapPoll => stats.reap += 1,
         Message::ShutdownPoll => stats.shutdown += 1,
-        Message::LiveShareStartWatchdog | Message::LiveShareJoinWatchdog => stats.watchdog += 1,
+        Message::LiveShareStartWatchdog
+        | Message::LiveShareJoinWatchdog
+        | Message::LiveShareRoomsTick => stats.watchdog += 1,
         Message::PollTestLoops => stats.test_loop += 1,
         Message::WindowOpened { .. }
         | Message::WindowClosed(_)
@@ -8062,6 +8088,7 @@ impl MuxDockApp {
                 .collect(),
         };
         let secret_store = policy.credentials(|| Arc::new(KeyringSecretStore::new()));
+        let host_rooms = live_share_rooms::HostRooms::open(Arc::clone(&secret_store));
         let provider_pool = config::load_provider_pool();
         let provider_entries: Vec<ProviderViewEntry> = provider_pool
             .providers
@@ -8094,6 +8121,7 @@ impl MuxDockApp {
         let confirm_on_close = file_settings.confirm_on_close;
         let automatic_updates = policy.automatic_updates(file_settings.automatic_updates);
         muxdock_ui::i18n::set_language(file_settings.language);
+        session_icons::apply_all(&file_settings);
         let live_share_config = live_share::HostShareConfig::from_settings(&file_settings);
         let live_share_invite_policy = live_share::broker_policy_from_settings(&file_settings);
         let font_cfg = config::load_font_config();
@@ -8245,6 +8273,7 @@ impl MuxDockApp {
             recent_store,
             recent_locations,
             recent_live_shares,
+            host_rooms,
             recent_locations_loaded,
             launch_cfg_store,
             launch_config: None,
@@ -13164,6 +13193,7 @@ impl MuxDockApp {
                     metadata,
                 },
                 attachment_target,
+                Some(Arc::clone(&self.host_rooms) as Arc<dyn live_share::HostRoomStore>),
             ),
             move |result| Message::LiveShareStarted {
                 session_idx,
@@ -13226,6 +13256,8 @@ impl MuxDockApp {
                 if let Some(metadata) = self.live_share_metadata(session_idx) {
                     let _updated = controller.update_metadata(metadata);
                 }
+                let owner = self.live_share_room_owner(session_idx);
+                self.host_rooms.set_owner(controller.room_id(), owner);
                 let clipboard_result = controller
                     .clipboard_text()
                     .and_then(|link| set_clipboard_text(&link, "session browser link"));
@@ -13348,10 +13380,162 @@ impl MuxDockApp {
                 session.live_share_connecting = false;
                 session.live_share.take()
             })
+            // Only an explicit stop closes the room; a dropped controller
+            // leaves it for the session to take back (ADR-0293).
+            .inspect(live_share::HostShareController::stop)
             .is_some();
         if stopped {
             self.flash("session sharing stopped; terminal remains active");
         }
+    }
+
+    /// The `<tool>:<agent session id>` a shared room belongs to (ADR-0293):
+    /// the id the Recent list resumes, so reopening the session finds its
+    /// room. `None` for shells and for sessions without an id yet.
+    fn live_share_room_owner(&self, session_idx: usize) -> Option<String> {
+        let session = self.sessions.get(session_idx)?.as_ref()?;
+        let relaunch = session.relaunch.as_ref()?;
+        let codex_locked_id = self
+            .dock_polling
+            .codex_bindings
+            .get(&session_idx)
+            .and_then(CodexBinding::locked_id);
+        let id = resolve_pending_session_id(
+            self.live_session_id(session),
+            &self.dock_polling.remote_session_ids,
+            codex_locked_id,
+            session_idx,
+        )
+        .or_else(|| session.session_entry_id.clone())
+        .or_else(|| relaunch.resume_id.clone())
+        .filter(|id| !id.is_empty())?;
+        Some(format!("{}:{id}", agent_tool_to_wire(&relaunch.tool)))
+    }
+
+    /// Keep each shared room named after its session's current id, which
+    /// `/clear` changes, and take a saved room back when its session is
+    /// open and not shared (ADR-0293).
+    fn match_saved_live_share_rooms(&mut self) -> Task<Message> {
+        if !app_isolation_policy::current().external_work() {
+            return Task::none();
+        }
+        let mut claimed = Vec::new();
+        for (session_idx, session) in self.sessions.iter().enumerate() {
+            let Some(session) = session.as_ref() else {
+                continue;
+            };
+            if let Some(controller) = session.live_share.as_ref() {
+                if !matches!(
+                    controller.display().phase,
+                    live_share::HostSharePhase::Ended(_)
+                ) {
+                    let owner = self.live_share_room_owner(session_idx);
+                    self.host_rooms.set_owner(controller.room_id(), owner);
+                }
+                continue;
+            }
+            if session.live_share_connecting
+                || session.pty.is_none()
+                || session.is_relay()
+                || session.exit_state.is_some()
+            {
+                continue;
+            }
+            let Some(owner) = self.live_share_room_owner(session_idx) else {
+                continue;
+            };
+            if let Some(room) = self.host_rooms.claim(&owner) {
+                claimed.push((session_idx, room));
+            }
+        }
+        Task::batch(
+            claimed
+                .into_iter()
+                .map(|(session_idx, room)| self.resume_live_share(session_idx, room)),
+        )
+    }
+
+    fn resume_live_share(
+        &mut self,
+        session_idx: usize,
+        room: muxdock_share_proto::ids::SessionId,
+    ) -> Task<Message> {
+        let Some(Some(session)) = self.sessions.get(session_idx) else {
+            live_share::HostRoomStore::release(self.host_rooms.as_ref(), room);
+            return Task::none();
+        };
+        let terminal = Arc::clone(&session.terminal_runtime);
+        let writer = Arc::clone(&session.writer);
+        let activity = Arc::clone(&session.activity);
+        let session_info = live_share::HostShareSessionInfo {
+            title: Self::session_label(session),
+            tool: session.tool.display_name().to_owned(),
+            metadata: self.live_share_metadata_for_session(session_idx, session),
+        };
+        let attachment_target = live_share::HostAttachmentTarget {
+            dock_target: session.dock_target.clone(),
+            local_cwd: std::path::PathBuf::from(&session.cwd),
+        };
+        let rooms = Arc::clone(&self.host_rooms);
+        let policy = self.live_share_invite_policy;
+        if let Some(Some(session)) = self.sessions.get_mut(session_idx) {
+            session.live_share_connecting = true;
+        }
+        Task::perform(
+            async move {
+                let loader = Arc::clone(&rooms);
+                let saved = tokio::task::spawn_blocking(move || loader.load(room))
+                    .await
+                    .map_err(|_| "reading the saved link failed".to_owned())??;
+                live_share::resume_host_share(
+                    policy,
+                    saved,
+                    terminal,
+                    writer,
+                    activity,
+                    session_info,
+                    attachment_target,
+                    rooms as Arc<dyn live_share::HostRoomStore>,
+                )
+            },
+            move |result| Message::LiveShareResumed {
+                session_idx,
+                room,
+                result,
+            },
+        )
+    }
+
+    fn finish_live_share_resume(
+        &mut self,
+        session_idx: usize,
+        room: muxdock_share_proto::ids::SessionId,
+        result: Result<live_share::HostShareController, String>,
+    ) {
+        let Some(Some(session)) = self.sessions.get_mut(session_idx) else {
+            // The tab closed meanwhile. A dropped controller leaves the room
+            // for the next time the session opens.
+            if result.is_err() {
+                live_share::HostRoomStore::forget(self.host_rooms.as_ref(), room);
+            }
+            return;
+        };
+        session.live_share_connecting = false;
+        match result {
+            Ok(controller) if session.live_share.is_none() => {
+                session.live_share = Some(controller);
+                self.flash("Live Share link restored for this session");
+            }
+            // Shared again meanwhile: this copy leaves the room unused.
+            Ok(_controller) => {}
+            Err(error) => {
+                live_share::HostRoomStore::forget(self.host_rooms.as_ref(), room);
+                self.flash(format!(
+                    "the saved Live Share link was not restored: {error}"
+                ));
+            }
+        }
+        self.rebuild_agent_dock_entries();
     }
 
     fn open_live_share_join_in_window(&mut self, window: window::Id) -> Task<Message> {
@@ -18063,6 +18247,15 @@ impl MuxDockApp {
                 self.finish_live_share_start(session_idx, request_id, result);
                 Task::none()
             }
+            Message::LiveShareRoomsTick => self.match_saved_live_share_rooms(),
+            Message::LiveShareResumed {
+                session_idx,
+                room,
+                result,
+            } => {
+                self.finish_live_share_resume(session_idx, room, result);
+                Task::none()
+            }
             Message::LiveShareStartWatchdog => {
                 if let Some((session_idx, request_id)) = self
                     .live_share_start
@@ -20629,6 +20822,9 @@ impl MuxDockApp {
                     && matches!(&val, muxdock_core::settings::FieldValue::Bool(true));
                 if let Some(m) = self.settings_overlay.as_mut() {
                     m.state.drafts.remove(&id); // explicit set (stepper/toggle) wins over a stale draft
+                    if id.session_icon_tool().is_some() {
+                        m.state.icon_picker = None;
+                    }
                 }
                 self.settings_commit_drafts(None);
                 self.settings_apply_field(id, val);
@@ -20827,6 +21023,45 @@ impl MuxDockApp {
                     m.state.shortcut_error = None;
                 }
                 Task::none()
+            }
+            Message::SettingsIconPicker(id) => {
+                if let Some(m) = self.settings_overlay.as_mut() {
+                    m.state.icon_picker = id;
+                }
+                Task::none()
+            }
+            Message::SettingsIconBrowse(id) => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Image", muxdock_ui::ICON_FILE_EXTENSIONS)
+                        .pick_file()
+                        .await
+                        .map(|file| file.path().to_path_buf())
+                },
+                move |path| Message::SettingsIconPicked(id, path),
+            ),
+            Message::SettingsIconPicked(id, path) => {
+                let Some(path) = path else {
+                    return Task::none();
+                };
+                match session_icons::import_icon_file(&path) {
+                    Ok(copy) => Task::done(Message::SettingsSetField(
+                        id,
+                        muxdock_core::settings::FieldValue::OptStr(Some(
+                            copy.to_string_lossy().into_owned(),
+                        )),
+                    )),
+                    Err(error) => {
+                        eprintln!("[muxdock] icon {} not imported: {error}", path.display());
+                        let message = if error == session_icons::UNSUPPORTED_ICON_FILE {
+                            session_icons::UNSUPPORTED_ICON_FILE
+                        } else {
+                            "Could not save the icon"
+                        };
+                        self.flash(muxdock_ui::i18n::tr(message));
+                        Task::none()
+                    }
+                }
             }
             Message::SettingsShortcutReset(id) => {
                 let Some(chord) = input::Chord::from_id(id) else {
@@ -22561,6 +22796,13 @@ impl MuxDockApp {
                                 .set_scrollback_capacity(rows);
                         }
                     }
+                    id if id.session_icon_tool().is_some() => {
+                        if let (Some(tool), Some(model)) =
+                            (id.session_icon_tool(), self.settings_overlay.as_ref())
+                        {
+                            session_icons::apply(tool, model.settings.session_icon(tool));
+                        }
+                    }
                     _ => {
                         // Unknown Live field — treat as Restart to be safe.
                         if let Some(m2) = self.settings_overlay.as_mut() {
@@ -22848,6 +23090,7 @@ impl MuxDockApp {
                 };
                 let term_widget = terminal_shader
                     .with_canonical_grid(session.is_relay())
+                    .with_relay_host_following_pane(session.relay_host_follows_pane())
                     .with_codex_frame_retention(
                         session.tool == muxdock_core::tool::ToolKind::Codex && !session.is_relay(),
                     )
@@ -24209,6 +24452,8 @@ impl MuxDockApp {
                     on_shortcut_capture: Message::SettingsShortcutCapture,
                     on_shortcut_disable: Message::SettingsShortcutDisable,
                     on_shortcut_reset: Message::SettingsShortcutReset,
+                    on_icon_picker: Message::SettingsIconPicker,
+                    on_icon_browse: Message::SettingsIconBrowse,
                     on_check_update: Message::UpdateCheck(UpdateCheckKind::Manual),
                     on_install_update: Message::UpdateInstall,
                 },
@@ -24876,6 +25121,13 @@ impl MuxDockApp {
             Subscription::none()
         };
 
+        let live_share_rooms_sub =
+            if app_isolation_policy::current().external_work() && self.host_rooms.has_rooms() {
+                iced::time::every(LIVE_SHARE_ROOMS_TICK).map(|_| Message::LiveShareRoomsTick)
+            } else {
+                Subscription::none()
+            };
+
         let live_share_join_watchdog_sub = if self
             .live_share_join
             .as_ref()
@@ -24945,6 +25197,7 @@ impl MuxDockApp {
             scheduled_input_sub,
             session_connect_sub,
             live_share_start_watchdog_sub,
+            live_share_rooms_sub,
             live_share_join_watchdog_sub,
             update_check_sub,
             native_overlay_cancel_sub,

@@ -339,6 +339,13 @@ impl TerminalSession {
     pub fn is_relay(&self) -> bool {
         self.join_share.is_some() || self.project_share.is_some()
     }
+    /// A shared-project tab in control: it sends its grid size to the Host,
+    /// whose screen then follows the tab (ADR-0290).
+    pub fn relay_host_follows_pane(&self) -> bool {
+        self.project_share
+            .as_ref()
+            .is_some_and(crate::shared_project_connection::ProjectTerminal::can_input)
+    }
     /// A relay tab whose size changes can't reach the terminal it shows: a
     /// joined Live Share tab, or a shared-project tab without input control.
     pub fn relay_cannot_resize_source(&self) -> bool {
@@ -1192,12 +1199,23 @@ impl TerminalRuntime {
         &self,
         sender: mpsc::Sender<HostTerminalOutbound>,
     ) -> Result<u64, String> {
+        self.attach_host_share_after(sender, TerminalSeq::ZERO)
+    }
+
+    /// Attach a share whose first terminal event follows `last_terminal_seq`.
+    /// A room taken back after a restart starts above every sequence its
+    /// earlier run used (ADR-0293).
+    pub fn attach_host_share_after(
+        &self,
+        sender: mpsc::Sender<HostTerminalOutbound>,
+        last_terminal_seq: TerminalSeq,
+    ) -> Result<u64, String> {
         let mut relay = self.relay.lock_or_recover();
         if relay.sender.is_some() {
             return Err("this terminal is already being shared".to_owned());
         }
         relay.generation = relay.generation.wrapping_add(1).max(1);
-        relay.sequencer = HostTerminalSequencer::new();
+        relay.sequencer = HostTerminalSequencer::from_last_terminal_seq(last_terminal_seq);
         relay.active = true;
         relay.sender = Some(sender);
         relay.failure = None;

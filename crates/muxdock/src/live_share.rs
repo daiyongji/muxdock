@@ -321,6 +321,7 @@ impl HostShareStatus {
 
 struct HostShareControllerInner {
     command: mpsc::Sender<HostCommand>,
+    sid: SessionId,
     terminal: Arc<TerminalRuntime>,
     generation: u64,
     status: Arc<Mutex<HostShareStatus>>,
@@ -356,7 +357,9 @@ impl HostTranscriptState {
 
 impl Drop for HostShareControllerInner {
     fn drop(&mut self) {
-        let _queued = self.command.try_send(HostCommand::Stop);
+        // A closed tab or a quitting app keeps the link (ADR-0293); only
+        // `HostShareController::stop` closes the room.
+        let _queued = self.command.try_send(HostCommand::Leave);
         self.terminal.detach_host_share(self.generation);
     }
 }
@@ -428,6 +431,19 @@ impl HostShareController {
             .command
             .try_send(HostCommand::RotateInvite)
             .map_err(|_| "sharing command queue is unavailable".to_owned())
+    }
+
+    /// End the share for good: the relay closes the room and the saved link
+    /// is forgotten. Dropping the controller instead leaves the room
+    /// suspended (ADR-0293).
+    pub fn stop(&self) {
+        let _queued = self.inner.command.try_send(HostCommand::Stop);
+    }
+
+    /// The relay's id for this share's room.
+    #[must_use]
+    pub fn room_id(&self) -> SessionId {
+        self.inner.sid
     }
 
     /// Replace what the share loop answers transcript requests from
@@ -3981,7 +3997,11 @@ impl HostTerminalOutbound {
 enum HostCommand {
     RotateInvite,
     UpdateMetadata(Box<SessionMetadataV1>),
+    /// End the share and close its room: the link stops working.
     Stop,
+    /// Disconnect and leave the room suspended on the relay, so the same
+    /// Agent session can take it back after a restart (ADR-0293).
+    Leave,
 }
 
 struct IncomingAttachment {
@@ -4099,6 +4119,77 @@ struct HostAttachmentRuntime {
     transcript_reads: HashSet<(ClientId, RequestId)>,
 }
 
+/// Where a share keeps its room so the same Agent session can take it back
+/// after MuxDock restarts (ADR-0293). The share calls it from its async task,
+/// so an implementation must not block.
+pub trait HostRoomStore: Send + Sync {
+    /// The room opened or was taken back, or its invite or viewers changed.
+    fn save(&self, room: &SavedHostRoom);
+    /// The host is connected to the room.
+    fn touch(&self, sid: SessionId);
+    /// The share left the room without closing it: the room now waits for
+    /// its Agent session.
+    fn release(&self, sid: SessionId);
+    /// The room is gone for good: stopped, closed by the relay, or refused
+    /// when taken back.
+    fn forget(&self, sid: SessionId);
+}
+
+/// What a host needs to take its room back. `Debug` shows no secret.
+#[derive(Clone)]
+pub struct SavedHostRoom {
+    pub sid: SessionId,
+    /// The canonical invite: relay URL, room id, join token and room key.
+    pub invite: Zeroizing<String>,
+    pub resume_token: HostResumeToken,
+    pub attachment_credit_chunks: u32,
+    /// The first sequence of the run that saved the room. Its route and
+    /// terminal sequences are above it.
+    pub sequence_base: u64,
+    /// Every viewer that joined the room, in this run and earlier ones.
+    pub viewers: Vec<ClientId>,
+}
+
+impl fmt::Debug for SavedHostRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedHostRoom")
+            .field("sid", &self.sid)
+            .field("invite", &"<redacted>")
+            .field("resume_token", &self.resume_token)
+            .field("attachment_credit_chunks", &self.attachment_credit_chunks)
+            .field("sequence_base", &self.sequence_base)
+            .field("viewers", &self.viewers.len())
+            .finish()
+    }
+}
+
+/// Viewers one saved room remembers. A room that admits more is not kept
+/// across restarts: a viewer it forgot could have its frames replayed.
+pub const SAVED_ROOM_MAX_VIEWERS: usize = 256;
+
+/// Headroom above the previous run's base. One run sends far fewer frames,
+/// so a clock that went backwards still can't bring a new run's sequences
+/// down to an old run's.
+const SEQUENCE_BASE_STEP: u64 = 1 << 32;
+
+/// The first sequence of a run that takes a saved room back. The room key
+/// is the same, so every route and terminal sequence must be above any an
+/// earlier run sent: then neither the relay nor a viewer accepts an old
+/// frame in place of a new one (ADR-0293). Microseconds since the epoch
+/// grow faster than any run sends frames.
+#[must_use]
+pub fn next_sequence_base(previous: u64, now_micros: u64) -> u64 {
+    now_micros.max(previous.saturating_add(SEQUENCE_BASE_STEP))
+}
+
+fn unix_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+        })
+}
+
 struct HostRunContext {
     sid: SessionId,
     resume_token: HostResumeToken,
@@ -4116,21 +4207,112 @@ struct HostRunContext {
     attachment_credit_chunks: u32,
     status: Arc<Mutex<HostShareStatus>>,
     transcript: Arc<Mutex<HostTranscriptState>>,
+    rooms: Option<Arc<dyn HostRoomStore>>,
+    /// Route and terminal sequences of this run start above it (ADR-0293).
+    sequence_base: u64,
+    /// Viewers of earlier runs. They rejoin under new ids, so a frame from
+    /// one of them is a replay.
+    retired_viewers: HashSet<ClientId>,
+    /// Every viewer that joined, earlier runs included, for the saved room.
+    viewers: Mutex<Vec<ClientId>>,
+    /// The run ended without closing the room, so its saved copy stays.
+    room_kept: AtomicBool,
+    /// Cleared once the room can no longer be saved safely.
+    room_saved: AtomicBool,
+}
+
+impl HostRunContext {
+    /// End the run but leave the room suspended on the relay (ADR-0293).
+    fn leave(&self, message: &str) -> String {
+        self.room_kept.store(true, Ordering::Relaxed);
+        message.to_owned()
+    }
+
+    fn save_room(&self) {
+        let Some(rooms) = &self.rooms else {
+            return;
+        };
+        if !self.room_saved.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(invite) = self.status.lock().ok().and_then(|status| {
+            status
+                .invite
+                .as_ref()
+                .map(|invite| Zeroizing::new(invite.to_invite_string().expose_secret().to_owned()))
+        }) else {
+            return;
+        };
+        let viewers = self
+            .viewers
+            .lock()
+            .map_or_else(|_| Vec::new(), |viewers| viewers.clone());
+        rooms.save(&SavedHostRoom {
+            sid: self.sid,
+            invite,
+            resume_token: self.resume_token.clone(),
+            attachment_credit_chunks: self.attachment_credit_chunks,
+            sequence_base: self.sequence_base,
+            viewers,
+        });
+    }
+
+    fn touch_room(&self) {
+        if let Some(rooms) = &self.rooms
+            && self.room_saved.load(Ordering::Relaxed)
+        {
+            rooms.touch(self.sid);
+        }
+    }
+
+    /// Record a viewer that joined. `false` for a viewer of an earlier run,
+    /// which only a relay replaying old traffic would announce.
+    fn note_viewer(&self, client_id: ClientId) -> bool {
+        if self.retired_viewers.contains(&client_id) {
+            return false;
+        }
+        let count = {
+            let Ok(mut viewers) = self.viewers.lock() else {
+                return true;
+            };
+            if !viewers.contains(&client_id) {
+                viewers.push(client_id);
+            }
+            viewers.len()
+        };
+        if count > SAVED_ROOM_MAX_VIEWERS {
+            if self.room_saved.swap(false, Ordering::Relaxed)
+                && let Some(rooms) = &self.rooms
+            {
+                rooms.forget(self.sid);
+            }
+        } else {
+            self.save_room();
+        }
+        true
+    }
 }
 
 struct RouteSequences {
     values: HashMap<SealedRoute, u64>,
+    base: u64,
 }
 
 impl RouteSequences {
     fn new() -> Self {
+        Self::after(0)
+    }
+
+    /// Sequences that start above `base` on every route (ADR-0293).
+    fn after(base: u64) -> Self {
         Self {
             values: HashMap::new(),
+            base,
         }
     }
 
     fn next(&mut self, route: SealedRoute) -> Result<u64, String> {
-        let previous = self.values.get(&route).copied().unwrap_or(0);
+        let previous = self.values.get(&route).copied().unwrap_or(self.base);
         let next = previous
             .checked_add(1)
             .ok_or_else(|| "sealed route sequence is exhausted".to_owned())?;
@@ -4140,7 +4322,9 @@ impl RouteSequences {
 }
 
 /// Connect to the broker, open a room, and attach the ordered terminal
-/// producer. The returned controller owns the room lifecycle.
+/// producer. The returned controller owns the room lifecycle. `rooms` keeps
+/// the room so the same Agent session can take it back after a restart.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_host_share(
     config: HostShareConfig,
     terminal: Arc<TerminalRuntime>,
@@ -4148,6 +4332,7 @@ pub async fn start_host_share(
     activity: Arc<SessionActivity>,
     session_info: HostShareSessionInfo,
     attachment_target: HostAttachmentTarget,
+    rooms: Option<Arc<dyn HostRoomStore>>,
 ) -> Result<HostShareController, String> {
     let HostShareSessionInfo {
         title,
@@ -4213,9 +4398,16 @@ pub async fn start_host_share(
         attachment_credit_chunks,
         status: Arc::clone(&status),
         transcript: Arc::clone(&transcript),
+        rooms,
+        sequence_base: 0,
+        retired_viewers: HashSet::new(),
+        viewers: Mutex::new(Vec::new()),
+        room_kept: AtomicBool::new(false),
+        room_saved: AtomicBool::new(true),
     };
+    context.save_room();
     tokio::spawn(run_host_socket(
-        socket,
+        Some(socket),
         terminal_receiver,
         command_receiver,
         context,
@@ -4224,6 +4416,114 @@ pub async fn start_host_share(
     Ok(HostShareController {
         inner: Arc::new(HostShareControllerInner {
             command: command_sender,
+            sid,
+            terminal,
+            generation,
+            status,
+            metadata,
+            transcript,
+        }),
+    })
+}
+
+/// Take back a room saved by an earlier run of MuxDock, for the same Agent
+/// session (ADR-0293). Returns at once, and must run inside the Tokio
+/// runtime: the controller shows the share as reconnecting until the relay
+/// accepts the resume, and ends it, forgetting the room, if the relay no
+/// longer has it.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_host_share(
+    policy: BrokerUrlPolicy,
+    saved: SavedHostRoom,
+    terminal: Arc<TerminalRuntime>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    activity: Arc<SessionActivity>,
+    session_info: HostShareSessionInfo,
+    attachment_target: HostAttachmentTarget,
+    rooms: Arc<dyn HostRoomStore>,
+) -> Result<HostShareController, String> {
+    let invite = Invite::parse_with_policy(saved.invite.as_str(), policy)
+        .map_err(|_| "the saved Live Share link is invalid".to_owned())?;
+    if invite.session_id() != saved.sid {
+        return Err("the saved Live Share link names another room".to_owned());
+    }
+    if saved.attachment_credit_chunks == 0
+        || saved.attachment_credit_chunks > ATTACHMENT_CREDIT_MAX_CHUNKS
+    {
+        return Err("the saved Live Share room has an invalid attachment window".to_owned());
+    }
+    let HostShareSessionInfo {
+        title: _,
+        tool,
+        metadata,
+    } = session_info;
+    let metadata = metadata_to_wire(metadata);
+    metadata
+        .validate()
+        .map_err(|error| format!("Live Share session metadata is invalid: {error}"))?;
+    let config = HostShareConfig {
+        broker: invite.broker_request_url().clone(),
+        policy,
+    };
+    let label = invite.label().map(str::to_owned);
+    let room_key = invite.room_key().clone();
+    let sequence_base = next_sequence_base(saved.sequence_base, unix_micros());
+
+    let (terminal_sender, terminal_receiver) = mpsc::channel(HOST_TERMINAL_QUEUE_FRAMES);
+    let generation = terminal
+        .attach_host_share_after(terminal_sender.clone(), TerminalSeq::new(sequence_base))?;
+    let (command_sender, command_receiver) = mpsc::channel(HOST_COMMAND_QUEUE_FRAMES);
+    let metadata = Arc::new(Mutex::new(metadata));
+    let transcript = Arc::new(Mutex::new(HostTranscriptState::default()));
+    let status = Arc::new(Mutex::new(HostShareStatus {
+        invite: Some(invite),
+        viewer_count: 0,
+        active_viewer_count: 0,
+        phase: HostSharePhase::Reconnecting {
+            attempt: 0,
+            reason: "taking back the shared link".to_owned(),
+        },
+        attachment: None,
+        last_attachment_error: None,
+        attachment_settled_at: None,
+        file_fetch: None,
+    }));
+    let retired_viewers = saved.viewers.iter().copied().collect();
+    let context = HostRunContext {
+        sid: saved.sid,
+        resume_token: saved.resume_token,
+        room_key,
+        config,
+        label,
+        tool,
+        metadata: Arc::clone(&metadata),
+        terminal: Arc::clone(&terminal),
+        terminal_sender,
+        generation,
+        writer,
+        activity,
+        attachment_target,
+        attachment_credit_chunks: saved.attachment_credit_chunks,
+        status: Arc::clone(&status),
+        transcript: Arc::clone(&transcript),
+        rooms: Some(rooms),
+        sequence_base,
+        retired_viewers,
+        viewers: Mutex::new(saved.viewers),
+        room_kept: AtomicBool::new(false),
+        room_saved: AtomicBool::new(true),
+    };
+    tokio::spawn(run_host_socket(
+        None,
+        terminal_receiver,
+        command_receiver,
+        context,
+    ));
+
+    Ok(HostShareController {
+        inner: Arc::new(HostShareControllerInner {
+            command: command_sender,
+            sid: saved.sid,
             terminal,
             generation,
             status,
@@ -4304,13 +4604,16 @@ fn bounded_label(label: &str) -> Option<String> {
     Some(label[..end].to_owned())
 }
 
+/// Run one share until it ends. Without a `socket` the run starts by taking
+/// a saved room back (ADR-0293).
+#[allow(clippy::too_many_lines)]
 async fn run_host_socket(
-    mut socket: HostSocket,
+    socket: Option<HostSocket>,
     mut terminal_receiver: mpsc::Receiver<HostTerminalOutbound>,
     mut command_receiver: mpsc::Receiver<HostCommand>,
     context: HostRunContext,
 ) {
-    let mut route_sequences = RouteSequences::new();
+    let mut route_sequences = RouteSequences::after(context.sequence_base);
     let mut inbound_sequences = SequenceTracker::default();
     let mut attachments = HostAttachmentRuntime::default();
     let (attachment_completion_sender, mut attachment_completion_receiver) =
@@ -4324,6 +4627,38 @@ async fn run_host_socket(
     let mut pending_rotate = false;
     let mut pending_metadata = false;
     let mut output_encoder = OutputEncoderV1::new();
+    let mut socket = if let Some(socket) = socket {
+        socket
+    } else {
+        match reconnect_host_socket(
+            &mut terminal_receiver,
+            &context.terminal_sender,
+            &mut command_receiver,
+            &mut attachment_completion_receiver,
+            &mut file_fetch_completion_receiver,
+            &mut route_sequences,
+            &mut output_encoder,
+            &context,
+            &mut pending_rotate,
+            &mut pending_metadata,
+            "taking back the shared link".to_owned(),
+        )
+        .await
+        {
+            Ok(resumed_socket) => {
+                set_host_active(&context.status);
+                // The new sequence base is saved before the next restart
+                // needs it.
+                context.save_room();
+                context.terminal.flush_host_output(context.generation);
+                resumed_socket
+            }
+            Err(final_message) => {
+                finish_host_run(&context, &output_encoder, final_message);
+                return;
+            }
+        }
+    };
     let end_message = 'connections: loop {
         let mut heartbeat =
             time::interval_at(TokioInstant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -4386,7 +4721,7 @@ async fn run_host_socket(
                                 break error;
                             }
                         }
-                        Some(HostCommand::Stop) | None => {
+                        Some(HostCommand::Stop) => {
                             should_reconnect = false;
                             let _sent = send_control(
                                 &mut socket,
@@ -4394,6 +4729,12 @@ async fn run_host_socket(
                             ).await;
                             let _closed = send_ws(&mut socket, Message::Close(None)).await;
                             break "sharing stopped".to_owned();
+                        }
+                        Some(HostCommand::Leave) | None => {
+                            // No `HostClose`: the relay suspends the room.
+                            should_reconnect = false;
+                            let _closed = send_ws(&mut socket, Message::Close(None)).await;
+                            break context.leave(SHARING_LEFT);
                         }
                     }
                 }
@@ -4422,7 +4763,7 @@ async fn run_host_socket(
                 outbound = terminal_receiver.recv() => {
                     let Some(outbound) = outbound else {
                         should_reconnect = false;
-                        break "host relay queue is unavailable; sharing stopped".to_owned();
+                        break context.leave("host relay queue is unavailable; sharing stopped");
                     };
                     let is_output = matches!(outbound, HostTerminalOutbound::Output { .. });
                     if let Err(error) = send_terminal_outbound(
@@ -4578,6 +4919,7 @@ async fn run_host_socket(
                     if let Err(error) = send_control(&mut socket, &ControlFrameV1::Ping).await {
                         break error;
                     }
+                    context.touch_room();
                 }
             }
         };
@@ -4612,9 +4954,25 @@ async fn run_host_socket(
         }
     };
 
-    log_output_compression(&output_encoder, "share ended");
+    finish_host_run(&context, &output_encoder, end_message);
+}
+
+/// Why a share left its room without closing it (ADR-0293).
+const SHARING_LEFT: &str = "sharing left; the link waits for this session";
+
+fn finish_host_run(context: &HostRunContext, encoder: &OutputEncoderV1, message: String) {
+    log_output_compression(encoder, "share ended");
     context.terminal.detach_host_share(context.generation);
-    set_ended(&context.status, end_message);
+    if let Some(rooms) = &context.rooms {
+        if context.room_kept.load(Ordering::Relaxed) {
+            if context.room_saved.load(Ordering::Relaxed) {
+                rooms.release(context.sid);
+            }
+        } else {
+            rooms.forget(context.sid);
+        }
+    }
+    set_ended(&context.status, message);
 }
 
 /// ADR-0257: per-room output totals under `MUXDOCK_DEBUG`, so the ratio can be
@@ -4672,13 +5030,14 @@ async fn reconnect_host_socket(
                             command.as_ref(),
                             pending_rotate,
                             pending_metadata,
+                            context,
                         )?;
                     }
                     outbound = terminal_receiver.recv() => {
                         if outbound.is_none() {
-                            return Err(
-                                "host relay queue is unavailable; sharing stopped".to_owned(),
-                            );
+                            return Err(context.leave(
+                                "host relay queue is unavailable; sharing stopped",
+                            ));
                         }
                     }
                     completion = attachment_completion_receiver.recv() => {
@@ -4701,14 +5060,14 @@ async fn reconnect_host_socket(
             tokio::select! {
                 biased;
                 command = command_receiver.recv() => {
-                    stage_host_reconnect_command(command.as_ref(), pending_rotate, pending_metadata)?;
+                    stage_host_reconnect_command(command.as_ref(), pending_rotate, pending_metadata, context)?;
                 }
                 result = &mut connect => break result,
                 outbound = terminal_receiver.recv() => {
                     if outbound.is_none() {
-                        return Err(
-                            "host relay queue is unavailable; sharing stopped".to_owned(),
-                        );
+                        return Err(context.leave(
+                            "host relay queue is unavailable; sharing stopped",
+                        ));
                     }
                 }
                 completion = attachment_completion_receiver.recv() => {
@@ -4761,14 +5120,15 @@ async fn reconnect_host_socket(
                             command.as_ref(),
                             pending_rotate,
                             pending_metadata,
+                            context,
                         )?;
                     }
                     result = &mut handshake => break Some(result),
                     outbound = terminal_receiver.recv() => {
                         let Some(outbound) = outbound else {
-                            return Err(
-                                "host relay queue is unavailable; sharing stopped".to_owned(),
-                            );
+                            return Err(context.leave(
+                                "host relay queue is unavailable; sharing stopped",
+                            ));
                         };
                         if outbound
                             .terminal_seq()
@@ -4872,12 +5232,13 @@ fn stage_host_reconnect_command(
     command: Option<&HostCommand>,
     pending_rotate: &mut bool,
     pending_metadata: &mut bool,
+    context: &HostRunContext,
 ) -> Result<(), String> {
     match command {
         Some(HostCommand::RotateInvite) => *pending_rotate = true,
         Some(HostCommand::UpdateMetadata(_)) => *pending_metadata = true,
         Some(HostCommand::Stop) => return Err("sharing stopped".to_owned()),
-        None => return Err("sharing controller closed".to_owned()),
+        Some(HostCommand::Leave) | None => return Err(context.leave(SHARING_LEFT)),
     }
     Ok(())
 }
@@ -5189,6 +5550,11 @@ async fn handle_control(
 ) -> Result<HostIncoming, String> {
     match frame {
         ControlFrameV1::ViewerJoined { sid, client_id } if sid == context.sid => {
+            if !context.note_viewer(client_id) {
+                // A viewer from before a restart rejoins under a new id, so
+                // only a replay names an old one (ADR-0293).
+                return Ok(HostIncoming::Continue);
+            }
             let metadata = context
                 .metadata
                 .lock()
@@ -5226,6 +5592,7 @@ async fn handle_control(
             )?;
             replace_invite(&context.status, invite);
             *pending_rotate = false;
+            context.save_room();
             Ok(HostIncoming::Continue)
         }
         ControlFrameV1::Closed { sid, reason } if sid == context.sid => {
@@ -5368,6 +5735,9 @@ fn handle_binary(
     let SenderId::Joiner(client_id) = envelope.sender else {
         return Err("Live Share broker sent host-originated data back to the host".to_owned());
     };
+    if context.retired_viewers.contains(&client_id) {
+        return Err("Live Share broker relayed a frame from before the restart".to_owned());
+    }
     let payload = sealed::open(
         &context.room_key,
         context.sid,
@@ -8172,6 +8542,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8202,6 +8573,7 @@ mod tests {
         );
         assert_eq!(host.display().viewer_count, 0);
 
+        host.stop();
         drop(host);
         timeout(TEST_TIMEOUT, async {
             loop {
@@ -8277,6 +8649,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8320,6 +8693,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8397,6 +8771,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8516,6 +8891,8 @@ mod tests {
             }
         ));
 
+        // Only an explicit stop closes the room (ADR-0293).
+        controller.stop();
         drop(controller);
         loop {
             if let ControlFrameV1::Closed {
@@ -8569,6 +8946,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8661,6 +9039,7 @@ mod tests {
         .await
         .unwrap();
 
+        host.stop();
         drop(host);
         timeout(TEST_TIMEOUT, async {
             loop {
@@ -8707,6 +9086,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8829,6 +9209,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -8976,6 +9357,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -9079,6 +9461,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -9162,6 +9545,7 @@ mod tests {
                 dock_target: DockTarget::Local,
                 local_cwd: root.clone(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -9500,6 +9884,7 @@ mod tests {
                 metadata: test_session_metadata(),
             },
             test_attachment_target(),
+            None,
         )
         .await
         .unwrap();
@@ -9755,6 +10140,7 @@ mod tests {
                 dock_target: DockTarget::Local,
                 local_cwd: root.clone(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -9897,6 +10283,7 @@ mod tests {
                 dock_target: DockTarget::Unsupported,
                 local_cwd: std::env::temp_dir(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -9951,5 +10338,321 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Keeps what a share saves, like the app's store (ADR-0293).
+    #[derive(Default)]
+    struct RecordingRooms {
+        saved: Mutex<Option<SavedHostRoom>>,
+        released: AtomicBool,
+        forgotten: AtomicBool,
+    }
+
+    impl HostRoomStore for RecordingRooms {
+        fn save(&self, room: &SavedHostRoom) {
+            *self.saved.lock().unwrap() = Some(room.clone());
+        }
+
+        fn touch(&self, _sid: SessionId) {}
+
+        fn release(&self, _sid: SessionId) {
+            self.released.store(true, Ordering::Relaxed);
+        }
+
+        fn forget(&self, _sid: SessionId) {
+            self.forgotten.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn small_terminal(text: &[u8]) -> Arc<TerminalRuntime> {
+        let terminal = TerminalRuntime::new(Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 32,
+            rows: 5,
+        }))));
+        terminal.feed_output(text);
+        terminal
+    }
+
+    fn capture_writer() -> (Arc<Mutex<Vec<u8>>>, Arc<Mutex<Box<dyn Write + Send>>>) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(CaptureWriter {
+                bytes: Arc::clone(&bytes),
+            })));
+        (bytes, writer)
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        if timeout(Duration::from_secs(6), async {
+            while !done() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_err()
+        {
+            panic!("timed out waiting until {what}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_run_starts_above_every_earlier_sequence() {
+        // A first restart starts at the clock.
+        assert_eq!(
+            next_sequence_base(0, 1_800_000_000_000_000),
+            1_800_000_000_000_000
+        );
+        // A clock that went back still leaves room for the earlier run.
+        let earlier = 1_800_000_000_000_000;
+        assert_eq!(
+            next_sequence_base(earlier, earlier - 1_000_000),
+            earlier + (1 << 32)
+        );
+        assert_eq!(next_sequence_base(u64::MAX - 1, 0), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_takes_its_room_back_and_the_old_link_still_joins() {
+        let broker = TestBroker::start().await;
+        let rooms = Arc::new(RecordingRooms::default());
+        let (_first_input, first_writer) = capture_writer();
+        let host = start_host_share(
+            HostShareConfig::loopback(&broker.endpoint).unwrap(),
+            small_terminal(b"first-run"),
+            first_writer,
+            Arc::new(SessionActivity::default()),
+            HostShareSessionInfo {
+                title: "Restart session".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+            Some(Arc::clone(&rooms) as Arc<dyn HostRoomStore>),
+        )
+        .await
+        .unwrap();
+        let link = host.invite_text().unwrap();
+        let joined = join_live_share(BrokerUrlPolicy::LoopbackDevelopment, link.clone())
+            .await
+            .unwrap();
+        wait_for_active_viewer(&host).await;
+
+        // MuxDock quits: the controller goes without a stop.
+        drop(host);
+        wait_until("the share left its room", || {
+            rooms.released.load(Ordering::Relaxed)
+        })
+        .await;
+        assert!(!rooms.forgotten.load(Ordering::Relaxed));
+        let saved = rooms.saved.lock().unwrap().clone().unwrap();
+        assert_eq!(saved.viewers.len(), 1, "the first viewer is remembered");
+        wait_until("the viewer sees the host offline", || {
+            matches!(
+                joined.controller.display().phase,
+                JoinSharePhase::Reconnecting { .. }
+            )
+        })
+        .await;
+
+        // MuxDock starts again and the same Agent session opens.
+        let second_terminal = small_terminal(b"second-run");
+        let (second_input, second_writer) = capture_writer();
+        let resumed = resume_host_share(
+            BrokerUrlPolicy::LoopbackDevelopment,
+            saved.clone(),
+            Arc::clone(&second_terminal),
+            second_writer,
+            Arc::new(SessionActivity::default()),
+            HostShareSessionInfo {
+                title: "Restart session".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+            Arc::clone(&rooms) as Arc<dyn HostRoomStore>,
+        )
+        .unwrap();
+        assert_eq!(resumed.invite_text().unwrap(), link, "the same link");
+        assert_eq!(resumed.room_id(), saved.sid);
+        wait_until("the room is taken back", || {
+            resumed.display().phase == HostSharePhase::Active
+        })
+        .await;
+
+        // The viewer that waited comes back to the new run.
+        wait_until("the old viewer sees the new run", || {
+            joined.controller.display().phase == JoinSharePhase::Active
+                && terminal_visible_text(&joined.terminal).contains("second-run")
+        })
+        .await;
+        second_terminal.feed_output(b"\r\nafter-restart");
+        wait_until("new output reaches the viewer", || {
+            terminal_visible_text(&joined.terminal).contains("after-restart")
+        })
+        .await;
+        joined.writer.lock().unwrap().write_all(b"typed\r").unwrap();
+        wait_until("viewer input reaches the new run", || {
+            second_input.lock().unwrap().ends_with(b"typed\r")
+        })
+        .await;
+
+        let resaved = rooms.saved.lock().unwrap().clone().unwrap();
+        assert!(resaved.sequence_base >= saved.sequence_base + (1 << 32));
+        assert!(
+            resaved.viewers.len() >= 2,
+            "the old viewer rejoined under a new id"
+        );
+        assert!(resaved.viewers.starts_with(&saved.viewers));
+
+        // Stopping closes the room for good.
+        drop(joined);
+        resumed.stop();
+        wait_until("the stopped room is forgotten", || {
+            rooms.forgotten.load(Ordering::Relaxed)
+        })
+        .await;
+        assert!(
+            join_live_share(BrokerUrlPolicy::LoopbackDevelopment, link)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_room_the_relay_dropped_ends_the_resumed_share_and_is_forgotten() {
+        let broker = TestBroker::start().await;
+        let rooms = Arc::new(RecordingRooms::default());
+        let (_input, writer) = capture_writer();
+        let host = start_host_share(
+            HostShareConfig::loopback(&broker.endpoint).unwrap(),
+            small_terminal(b"run"),
+            writer,
+            Arc::new(SessionActivity::default()),
+            HostShareSessionInfo {
+                title: "Dropped room".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+            Some(Arc::clone(&rooms) as Arc<dyn HostRoomStore>),
+        )
+        .await
+        .unwrap();
+        let saved = rooms.saved.lock().unwrap().clone().unwrap();
+        host.stop();
+        wait_until("the stopped room is forgotten", || {
+            rooms.forgotten.load(Ordering::Relaxed)
+        })
+        .await;
+        rooms.forgotten.store(false, Ordering::Relaxed);
+
+        let (_input, writer) = capture_writer();
+        let resumed = resume_host_share(
+            BrokerUrlPolicy::LoopbackDevelopment,
+            saved,
+            small_terminal(b"again"),
+            writer,
+            Arc::new(SessionActivity::default()),
+            HostShareSessionInfo {
+                title: "Dropped room".to_owned(),
+                tool: "Claude Code".to_owned(),
+                metadata: test_session_metadata(),
+            },
+            test_attachment_target(),
+            Arc::clone(&rooms) as Arc<dyn HostRoomStore>,
+        )
+        .unwrap();
+        wait_until("the resumed share ends", || {
+            matches!(resumed.display().phase, HostSharePhase::Ended(_))
+        })
+        .await;
+        assert!(rooms.forgotten.load(Ordering::Relaxed));
+        assert!(!rooms.released.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn frames_from_a_viewer_of_an_earlier_run_are_refused() {
+        let room_key = RoomKey::generate().unwrap();
+        let sid = SessionId::from_bytes([3; 16]);
+        let earlier = ClientId::from_bytes([4; 16]);
+        let current = ClientId::from_bytes([5; 16]);
+        let (input, writer) = capture_writer();
+        let terminal = small_terminal(b"");
+        let (terminal_sender, _terminal_receiver) = mpsc::channel(4);
+        let generation = terminal.attach_host_share(terminal_sender.clone()).unwrap();
+        let rooms = Arc::new(RecordingRooms::default());
+        let context = HostRunContext {
+            sid,
+            resume_token: HostResumeToken::from_bytes([6; 32]),
+            room_key: room_key.clone(),
+            config: HostShareConfig::loopback("ws://127.0.0.1:9/ws").unwrap(),
+            label: None,
+            tool: "Claude Code".to_owned(),
+            metadata: Arc::new(Mutex::new(metadata_to_wire(test_session_metadata()))),
+            terminal,
+            terminal_sender,
+            generation,
+            writer,
+            activity: Arc::new(SessionActivity::default()),
+            attachment_target: test_attachment_target(),
+            attachment_credit_chunks: 8,
+            status: Arc::new(Mutex::new(HostShareStatus {
+                invite: None,
+                viewer_count: 0,
+                active_viewer_count: 0,
+                phase: HostSharePhase::Active,
+                attachment: None,
+                last_attachment_error: None,
+                attachment_settled_at: None,
+                file_fetch: None,
+            })),
+            transcript: Arc::new(Mutex::new(HostTranscriptState::default())),
+            rooms: Some(Arc::clone(&rooms) as Arc<dyn HostRoomStore>),
+            sequence_base: 1 << 40,
+            retired_viewers: HashSet::from([earlier]),
+            viewers: Mutex::new(vec![earlier]),
+            room_kept: AtomicBool::new(false),
+            room_saved: AtomicBool::new(true),
+        };
+        assert!(!context.note_viewer(earlier), "an old id is a replay");
+        assert!(context.note_viewer(current));
+
+        let frame = |sender: ClientId, bytes: &[u8]| {
+            let payload = SealedPayloadV1::ViewerInput {
+                bytes: bytes.to_vec(),
+            };
+            let envelope = sealed::seal(
+                &room_key,
+                sid,
+                SenderId::Joiner(sender),
+                1,
+                RouteMetadataV1::ViewerInput {
+                    plaintext_len: u32::try_from(bytes.len()).unwrap(),
+                },
+                &payload,
+            )
+            .unwrap();
+            sealed::encode(&envelope).unwrap()
+        };
+        let mut tracker = SequenceTracker::default();
+        let mut attachments = HashMap::new();
+        assert!(
+            handle_binary(
+                &frame(earlier, b"replayed"),
+                &mut tracker,
+                &mut attachments,
+                &context
+            )
+            .is_err()
+        );
+        assert!(input.lock().unwrap().is_empty());
+        handle_binary(
+            &frame(current, b"fresh"),
+            &mut tracker,
+            &mut attachments,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(input.lock().unwrap().as_slice(), b"fresh");
     }
 }

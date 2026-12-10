@@ -449,7 +449,19 @@ impl MuxDockApp {
                 else {
                     return Task::none();
                 };
-                self.resize_session(sidx, nudge_cols, nudge_rows);
+                // A shared-project tab in control sends the nudge without the
+                // settle wait a pane resize gets; the restore then queues
+                // behind it, so the Host sees both sizes (ADR-0295).
+                if let Some(project) = self
+                    .sessions
+                    .get(sidx)
+                    .and_then(Option::as_ref)
+                    .and_then(|session| session.project_share.as_ref())
+                {
+                    project.resize_now(nudge_cols, nudge_rows);
+                } else {
+                    self.resize_session(sidx, nudge_cols, nudge_rows);
+                }
                 Task::perform(
                     async move {
                         let _ = tokio::task::spawn_blocking(move || {

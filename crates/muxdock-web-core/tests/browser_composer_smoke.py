@@ -113,6 +113,33 @@ harness = r'''
   updateAttachmentControls();
   setStatus("Interactive session connected", "online");
 
+  if (location.hash.includes("wechat")) {
+    // ADR-0291: WeChat's long press shows this page's 粘贴 above the box.
+    expect(/MicroMessenger/.test(navigator.userAgent), "the case runs with a WeChat user agent");
+    navigator.clipboard.readText = async () => "长按粘贴的文字";
+    terminalInput.focus();
+    const box = terminalInput.getBoundingClientRect();
+    const at = { pointerType: "touch", isPrimary: true, bubbles: true, cancelable: true,
+      clientX: box.left + 40, clientY: box.top + box.height / 2 };
+    terminalInput.dispatchEvent(new PointerEvent("pointerdown", at));
+    await pause(500);
+    const bubble = document.querySelector("#paste-bubble");
+    const shown = bubble.getBoundingClientRect();
+    expect(visible(bubble), "a long press shows 粘贴");
+    expect(shown.bottom <= box.top && shown.bottom >= box.top - 12, "粘贴 sits just above the box");
+    expect(shown.left >= 0 && shown.right <= innerWidth && Math.abs((shown.left + shown.right) / 2 - at.clientX) < 2,
+      "粘贴 is centred on the finger and stays on screen");
+    terminalInput.dispatchEvent(new PointerEvent("pointerup", at));
+    const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    terminalInput.dispatchEvent(menu);
+    expect(menu.defaultPrevented && visible(bubble), "WeChat's own long-press menu is replaced");
+    bubble.dispatchEvent(new PointerEvent("pointerdown", { ...at, clientX: shown.left + 5, clientY: shown.top + 5 }));
+    bubble.click(); await pause(50);
+    expect(terminalInput.value === "长按粘贴的文字" && !visible(bubble), "tapping 粘贴 pastes and closes it");
+    expect(document.activeElement === terminalInput, "the box keeps focus, so the keyboard stays");
+    clearComposer(); finish(); return;
+  }
+
   if (location.hash.includes("telemetry")) {
     const metadata = { target_kind: "local", project_path: "D:\\git\\muxdock", model: "gpt-6.1-sol", effort: "xhigh",
       usage: { used_tokens: 481500, limit_tokens: 828400 },
@@ -230,6 +257,48 @@ harness = r'''
     terminalCommandFinish.click();
     expect(terminalInput.value === "中文草稿 “英国”", "permission confirmation restores the exact original draft");
     clearComposer(); edit("/");
+    finish();
+    return;
+  }
+
+  if (location.hash.includes("fill")) {
+    // ADR-0292: a large window shows the Host grid at the largest size at
+    // which every column and row fits, instead of 13px in one corner.
+    const state = { cols: 130, rows: 37, scrollBack: 0, scrollbackRows: 600, evictedRows: 0,
+      title: "Fill fixture", tool: "Claude Code" };
+    const text = index => ("Row " + index + " ").padEnd(state.cols, "-");
+    joiner.renderState = () => JSON.stringify({ ...state,
+      lines: Array.from({ length: state.rows }, (_, index) => text(index)),
+      cellRows: Array.from({ length: state.rows }, (_, index) =>
+        Array.from(text(index), (character, column) => [column, 1, character, 0, -1, -1])) });
+    joiner.scrollHistory = delta => {
+      const before = state.scrollBack;
+      state.scrollBack = Math.max(0, Math.min(state.scrollbackRows, before + delta));
+      return before !== state.scrollBack;
+    };
+    joiner.scrollHistoryToLive = () => { const changed = state.scrollBack !== 0; state.scrollBack = 0; return changed; };
+    renderTerminal(); await pause(50);
+    const style = getComputedStyle(terminalViewport);
+    const box = terminalViewport.getBoundingClientRect();
+    const inner = {
+      left: box.left + parseFloat(style.paddingLeft),
+      right: box.left + terminalViewport.clientWidth - parseFloat(style.paddingRight),
+      top: box.top + parseFloat(style.paddingTop),
+      bottom: box.top + terminalViewport.clientHeight - parseFloat(style.paddingBottom),
+    };
+    const first = terminal.firstElementChild.getBoundingClientRect();
+    const last = terminal.lastElementChild.getBoundingClientRect();
+    const lastCell = terminal.lastElementChild.lastElementChild.getBoundingClientRect();
+    const widthLeft = inner.right - lastCell.right;
+    const heightLeft = (inner.bottom - inner.top) - (last.bottom - first.top);
+    expect(parseFloat(terminal.style.fontSize) > 13, "a large window grows the text past 13px");
+    expect(widthLeft >= -0.5, "every Host column is visible");
+    expect(first.top >= inner.top - 0.5 && last.bottom <= inner.bottom + 0.5,
+      "every Host row is visible at the live tail");
+    expect(heightLeft < last.height || widthLeft < (inner.right - inner.left) * 0.12,
+      "the grid fills the viewport on one axis");
+    chromeMeasurements = { fontSize: terminal.style.fontSize, widthLeft, heightLeft,
+      inner: { width: inner.right - inner.left, height: inner.bottom - inner.top } };
     finish();
     return;
   }
@@ -448,6 +517,7 @@ cases = [
     ("commands-desktop", 1440, 900, "commands"),
     ("history-320", 320, 568, "history"),
     ("history-desktop", 1440, 900, "history"),
+    ("fill-wide", 2504, 1340, "fill"), ("fill-half", 1250, 1340, "fill"),
     ("commands-sparse-320", 320, 568, "sparse"),
     ("commands-sparse-desktop", 1440, 900, "sparse"),
     ("telemetry-desktop", 1664, 880, "telemetry"),
@@ -455,7 +525,10 @@ cases = [
     ("telemetry-320", 320, 568, "telemetry"),
     ("input-colors-desktop", 1664, 880, "input-colors"),
     ("input-colors-320", 320, 568, "input-colors"),
+    ("wechat-longpress-390", 390, 844, "wechat"),
 ]
+wechat_agent = ("Mozilla/5.0 (Linux; Android 14; Phone) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/132.0.0.0 Mobile Safari/537.36 XWEB/1320275 MicroMessenger/8.0.55")
 if os.environ.get("MUXDOCK_BROWSER_CASES"):
     selected = set(os.environ["MUXDOCK_BROWSER_CASES"].split(","))
     cases = [case for case in cases if case[0] in selected]
@@ -466,6 +539,8 @@ try:
             "--disable-background-networking", "--hide-scrollbars", "--force-device-scale-factor=1",
             "--virtual-time-budget=4000", "--dump-dom", f"--window-size={width},{height}",
             f"--user-data-dir={out / (name + '-profile')}", f"--screenshot={out / (name + '.png')}", url]
+        if fragment == "wechat":
+            command.insert(-1, "--user-agent=" + wechat_agent)
         completed = subprocess.run(command, capture_output=True, timeout=50,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         dom = completed.stdout.decode("utf-8", errors="replace")

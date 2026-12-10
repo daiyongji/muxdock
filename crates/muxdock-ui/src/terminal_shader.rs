@@ -92,9 +92,9 @@ pub(crate) struct TerminalFrameRequestKey {
     cell_h_bits: u32,
     cursor_overlay_mode: CursorOverlayMode,
     canonical_grid: bool,
-    /// Relay zoom steps and pan column; a change needs a new frame even
-    /// when nothing else did (ADR-0216).
-    relay_view: (i32, u16),
+    /// Relay zoom steps, pan column and whether the host follows the pane;
+    /// a change needs a new frame even when nothing else did (ADR-0216).
+    relay_view: (i32, u16, bool),
     codex_input_surface: bool,
     link_target: Option<muxdock_core::pathlink::LinkTarget>,
     atlas_structural_version: u64,
@@ -251,6 +251,18 @@ impl TerminalShader {
     #[must_use]
     pub fn with_cursor_overlay_mode(mut self, mode: CursorOverlayMode) -> Self {
         self.cursor_overlay_mode = mode;
+        self
+    }
+
+    /// Tell a canonical-grid pane that its host resizes to the pane's grid
+    /// (a shared-project tab in control). It then draws a host grid of
+    /// another size at its own cell size until the resize arrives, instead
+    /// of stretching it to fit (ADR-0290).
+    #[must_use]
+    pub fn with_relay_host_following_pane(self, follows: bool) -> Self {
+        self.state
+            .lock_or_recover()
+            .set_relay_host_follows_pane(follows);
         self
     }
 
@@ -1263,12 +1275,17 @@ impl GridView {
     }
 }
 
-/// Relay zoom steps and pan column as a frame-key component.
-const fn relay_view_key(state: &TerminalState, canonical_grid: bool) -> (i32, u16) {
+/// Relay zoom steps, pan column and host-follows-pane as a frame-key
+/// component.
+const fn relay_view_key(state: &TerminalState, canonical_grid: bool) -> (i32, u16, bool) {
     if canonical_grid {
-        (state.relay_zoom_steps(), state.relay_pan_col())
+        (
+            state.relay_zoom_steps(),
+            state.relay_pan_col(),
+            state.relay_host_follows_pane(),
+        )
     } else {
-        (0, 0)
+        (0, 0, false)
     }
 }
 
@@ -1286,18 +1303,59 @@ fn relay_content_rows(
     }
 }
 
+/// A relay pane's zoom and pan, and whether its host follows its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RelayView {
+    zoom: f32,
+    pan_col: u16,
+    /// The host resizes to this pane's grid (a shared-project tab in
+    /// control). A host grid of another size is a resize still on its way,
+    /// so the pane draws it at the pane's own cell size, cropped or with
+    /// room to spare, instead of stretching it to fit; stretching made the
+    /// text grow and shrink while the window was dragged (ADR-0290).
+    host_follows_pane: bool,
+}
+
+impl RelayView {
+    /// A pane that fits the host grid, as a joined Live Share tab does.
+    #[cfg(test)]
+    const fn fitted(zoom: f32, pan_col: u16) -> Self {
+        Self {
+            zoom,
+            pan_col,
+            host_follows_pane: false,
+        }
+    }
+
+    /// Whether a host grid wider than the pane is only a resize on its way:
+    /// the host follows the pane and the pane is not zoomed. Such a pane
+    /// crops for that moment instead of wrapping (ADR-0237, ADR-0290).
+    fn awaits_host_width(self) -> bool {
+        self.host_follows_pane && (self.zoom - 1.0).abs() <= f32::EPSILON
+    }
+}
+
 /// Relay zoom and pan for a pane; owned panes always use the identity.
-fn relay_view_params(state: &TerminalState, canonical_grid: bool) -> (f32, u16) {
+fn relay_view_params(state: &TerminalState, canonical_grid: bool) -> RelayView {
     if canonical_grid {
-        (state.relay_zoom(), state.relay_pan_col())
+        RelayView {
+            zoom: state.relay_zoom(),
+            pan_col: state.relay_pan_col(),
+            host_follows_pane: state.relay_host_follows_pane(),
+        }
     } else {
-        (1.0, 0)
+        RelayView {
+            zoom: 1.0,
+            pan_col: 0,
+            host_follows_pane: false,
+        }
     }
 }
 
 /// Lay out a pane's grid. Owned panes show their own grid at scale 1 from
 /// the top-left. A relay pane fits the host grid as `fit` asks (ADR-0243),
-/// multiplies that by its own zoom, keeps the lowest content row (and the
+/// unless the host follows the pane's size (ADR-0290), multiplies that by
+/// its own zoom, keeps the lowest content row (and the
 /// input line) in view, and starts at the panned column when the zoom makes
 /// the grid wider than the pane (ADR-0216, ADR-0219). `content_rows` is the
 /// host grid's
@@ -1314,10 +1372,15 @@ fn grid_view(
     viewport_height: f32,
     cell_w: f32,
     cell_h: f32,
-    (relay_zoom, relay_pan_col): (f32, u16),
+    relay_view: RelayView,
 ) -> GridView {
+    let RelayView {
+        zoom: relay_zoom,
+        pan_col: relay_pan_col,
+        host_follows_pane,
+    } = relay_view;
     let fit = canonical_grid_render_scale(
-        canonical_grid.then_some(relay_fit),
+        (canonical_grid && !host_follows_pane).then_some(relay_fit),
         screen_cols,
         screen_rows,
         viewport_width,
@@ -1438,16 +1501,23 @@ const fn viewport_origin_row(canonical_grid: bool, content_rows: u16, viewport_r
 /// primary screen (ADR-0237). `None` keeps the plain grid with its crop and
 /// pan: owned panes, a relay pane at or below its fit, and full-screen
 /// programs on the alternate screen, whose layout wrapping would break.
+#[allow(clippy::too_many_arguments)]
 fn relay_wrap_layout(
     canonical_grid: bool,
     screen: &muxdock_core::vt::ScreenBuffer,
     viewport: TerminalViewport,
     view: &GridView,
+    relay_view: RelayView,
     content_rows: u16,
     keep: Option<(u16, u16)>,
 ) -> Option<crate::relay_wrap::WrapLayout> {
     let size = screen.size();
-    if !canonical_grid || screen.on_alt_screen() || view.grid.0 >= size.cols || size.rows == 0 {
+    if !canonical_grid
+        || screen.on_alt_screen()
+        || view.grid.0 >= size.cols
+        || size.rows == 0
+        || relay_view.awaits_host_width()
+    {
         return None;
     }
     // At the live bottom the input line ends the pane; scrolled back, the
@@ -2512,6 +2582,7 @@ impl TerminalFrameSource {
             &screen,
             content_viewport,
             &view,
+            relay_view,
             content_rows,
             keep,
         )
@@ -4695,10 +4766,11 @@ mod bounds_tests {
     use super::{
         RelayFit, bounds_to_grid, canonical_grid_render_scale, canonical_visible_cell,
         fully_visible_surface_bounds, grid_view, relay_view_params, relay_wheel_pan_cols,
-        viewport_origin_row,
+        relay_wrap_layout, viewport_origin_row,
     };
     use crate::terminal_state::TerminalState;
     use iced::{Rectangle, mouse::ScrollDelta};
+    use muxdock_core::vt::{ScreenBuffer, ScreenSize};
 
     #[test]
     fn divides_evenly() {
@@ -5003,6 +5075,93 @@ mod bounds_tests {
         assert_eq!(relay_wheel_pan_cols(&swipe, false, 80, 10.0), 4);
     }
 
+    /// ADR-0290: dragging the window of a shared-project tab in control
+    /// made its text grow and shrink. The pane stretched the Host's old grid
+    /// to each new width until the Host's resize came back.
+    #[test]
+    fn a_pane_its_host_follows_keeps_its_cell_size_until_the_resize_arrives() {
+        let mut state = TerminalState::default();
+        let view = |state: &TerminalState, width: f32| {
+            grid_view(
+                true,
+                RelayFit::Width,
+                80,
+                20,
+                20,
+                width,
+                600.0,
+                10.0,
+                20.0,
+                relay_view_params(state, true),
+            )
+        };
+        // A joined tab still fits the host grid to the pane.
+        assert!((view(&state, 1_000.0).render_scale - 1.25).abs() < 0.001);
+        assert!((view(&state, 600.0).render_scale - 0.75).abs() < 0.001);
+
+        state.set_relay_host_follows_pane(true);
+        let wider = view(&state, 1_000.0);
+        assert!((wider.render_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(wider.grid, (100, 30));
+        let narrower = view(&state, 600.0);
+        assert!((narrower.render_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(narrower.grid, (60, 30));
+        assert_eq!(narrower.origin_col, 0);
+
+        // The pane's own zoom still scales it.
+        assert!(state.zoom_relay(1));
+        assert!((view(&state, 1_000.0).render_scale - state.relay_zoom()).abs() < 0.001);
+    }
+
+    /// ADR-0290: a tab that takes control reports its grid again, so the
+    /// Host resizes to it instead of keeping the last controller's size.
+    #[test]
+    fn taking_control_reports_the_pane_grid_again() {
+        let mut state = TerminalState::default();
+        assert!(state.report_grid_change((80, 20)));
+        assert!(!state.report_grid_change((80, 20)));
+        state.set_relay_host_follows_pane(true);
+        assert!(state.report_grid_change((80, 20)));
+        state.set_relay_host_follows_pane(true);
+        assert!(!state.report_grid_change((80, 20)));
+        state.set_relay_host_follows_pane(false);
+        assert!(!state.report_grid_change((80, 20)));
+    }
+
+    /// ADR-0290: while the Host catches up with a narrower pane, the pane
+    /// crops for that moment; rewrapping every row would jump just as much.
+    /// A zoomed pane still wraps (ADR-0237).
+    #[test]
+    fn a_pane_its_host_follows_crops_instead_of_wrapping_while_it_waits() {
+        let screen = ScreenBuffer::new(ScreenSize { cols: 80, rows: 20 });
+        let mut state = TerminalState::default();
+        state.set_relay_host_follows_pane(true);
+        let wrap = |state: &mut TerminalState| {
+            let viewport = state.sync_viewport(&screen);
+            let relay = relay_view_params(state, true);
+            let view = grid_view(
+                true,
+                RelayFit::Width,
+                80,
+                20,
+                20,
+                600.0,
+                600.0,
+                10.0,
+                20.0,
+                relay,
+            );
+            relay_wrap_layout(true, &screen, viewport, &view, relay, 20, None).is_some()
+        };
+        assert!(!wrap(&mut state));
+        assert!(state.zoom_relay(1));
+        assert!(wrap(&mut state));
+        state.reset_relay_view();
+        state.set_relay_host_follows_pane(false);
+        state.zoom_relay(1);
+        assert!(wrap(&mut state));
+    }
+
     #[test]
     fn canonical_grid_auto_fit_does_not_change_owned_terminals() {
         let owned = canonical_grid_render_scale(None, 120, 40, 600.0, 400.0, 10.0, 20.0);
@@ -5038,7 +5197,7 @@ mod bounds_tests {
                 600.0,
                 10.0,
                 20.0,
-                (zoom, 0),
+                super::RelayView::fitted(zoom, 0),
             )
         };
         let taller = view(true, RelayFit::Width, 1.0);

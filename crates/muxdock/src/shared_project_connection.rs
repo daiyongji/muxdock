@@ -121,6 +121,8 @@ pub struct Attachment {
     ready: AtomicBool,
     closed: AtomicBool,
     changed: Notify,
+    /// Sizes this tab asks the Host for, one at a time (ADR-0295).
+    resizes: Mutex<ResizeQueue>,
 }
 
 #[derive(Clone)]
@@ -274,32 +276,143 @@ impl ProjectTerminal {
             .remove(&attachment_key(self.session_id(), self.run_id()));
         self.connection.reclaim_lost_control();
     }
+    /// Ask the Host to resize this tab's terminal to the pane's grid. The
+    /// size goes out once the pane has held it for `RESIZE_SETTLE`, one
+    /// resize at a time, and only the latest one waiting (ADR-0295).
     pub fn resize(&self, cols: u16, rows: u16) {
-        let Some(generation) = self.connection.input_generation(&self.attachment) else {
-            return;
-        };
-        let cols = cols.clamp(1, muxdock_project_proto::api::TERMINAL_MAX_COLS);
-        let rows = rows.clamp(1, muxdock_project_proto::api::TERMINAL_MAX_ROWS);
-        let same = self
-            .attachment
-            .runtime
-            .lock_or_recover()
-            .as_ref()
-            .is_some_and(|runtime| {
-                let screen = runtime.screen();
-                let screen = screen.lock_or_recover();
-                screen.size().cols == cols && screen.size().rows == rows
-            });
-        if same {
+        self.queue_resize(cols, rows, true);
+    }
+    /// Like [`Self::resize`] without the settle wait: the first half of
+    /// 重新排版's nudge, which the Agent has to see before the size returns.
+    pub fn resize_now(&self, cols: u16, rows: u16) {
+        self.queue_resize(cols, rows, false);
+    }
+    fn queue_resize(&self, cols: u16, rows: u16, settle: bool) {
+        if self.connection.input_generation(&self.attachment).is_none() {
             return;
         }
-        let _ = self.connection.send_unqueued(Command::Resize {
-            session_id: self.session_id().into(),
-            run_id: self.run_id().into(),
-            control_generation: generation,
-            cols,
-            rows,
+        let size = (
+            cols.clamp(1, muxdock_project_proto::api::TERMINAL_MAX_COLS),
+            rows.clamp(1, muxdock_project_proto::api::TERMINAL_MAX_ROWS),
+        );
+        let start = self.attachment.resizes.lock_or_recover().want(size, settle);
+        if start {
+            self.connection.drive_resizes(Arc::clone(&self.attachment));
+        }
+    }
+}
+
+/// How long a pane holds a new size before its tab sends it (ADR-0295).
+/// A window drag crosses a cell boundary on almost every pointer move.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+/// How long a keystroke or resize waits for the Host's answer.
+const TERMINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One size a tab wants the Host's terminal to have (ADR-0295).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WantedResize {
+    size: (u16, u16),
+    /// Wait `RESIZE_SETTLE` before sending it.
+    settle: bool,
+    /// It repeats a resize the Host never answered.
+    retry: bool,
+}
+
+/// How the Host answered one resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeOutcome {
+    Confirmed,
+    Refused,
+    /// Not sent, no answer in time, or the connection closed first.
+    Unconfirmed,
+}
+
+/// The resizes of one shared-project tab (ADR-0295). Every resize makes the
+/// Host's Agent redraw its screen. A window drag sent one per cell boundary,
+/// so a slow link kept replaying dozens of redraws after the drag ended. A
+/// tab now has at most one resize on its way and sends only its latest size.
+#[derive(Debug, Default)]
+struct ResizeQueue {
+    /// The size to send next; a newer one replaces it.
+    wanted: Option<WantedResize>,
+    /// A sender task is running for the tab.
+    busy: bool,
+    /// The last size sent and not refused; `None` when the Host's size is
+    /// unknown.
+    sent: Option<(u16, u16)>,
+}
+
+impl ResizeQueue {
+    /// Ask for `size`. True when no sender is running, so the caller starts
+    /// one.
+    fn want(&mut self, size: (u16, u16), settle: bool) -> bool {
+        self.wanted = Some(WantedResize {
+            size,
+            settle,
+            retry: false,
         });
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// Whether the sender waits `RESIZE_SETTLE` before taking the next size.
+    fn settles(&self) -> bool {
+        self.wanted.is_some_and(|wanted| wanted.settle)
+    }
+
+    /// Take the next size to send, given the size of the tab's copy of the
+    /// Host screen. A size the screen already has is skipped unless another
+    /// was sent since, which may still be on its way: 重新排版's nudge sends
+    /// one column less and then the size the screen still shows. `None`
+    /// ends the sender.
+    fn next(&mut self, shown: Option<(u16, u16)>) -> Option<WantedResize> {
+        match self.wanted.take() {
+            Some(wanted)
+                if shown != Some(wanted.size)
+                    || self.sent.is_some_and(|sent| sent != wanted.size) =>
+            {
+                self.sent = Some(wanted.size);
+                Some(wanted)
+            }
+            _ => {
+                self.busy = false;
+                None
+            }
+        }
+    }
+
+    /// Record the Host's answer to `sent`. True when the tab's footer should
+    /// report the failure. A resize is safe to repeat, so one the Host never
+    /// answered is sent once more unless a newer size is already waiting.
+    fn finished(&mut self, sent: WantedResize, outcome: ResizeOutcome) -> bool {
+        match outcome {
+            ResizeOutcome::Confirmed => false,
+            ResizeOutcome::Refused => {
+                self.sent = None;
+                true
+            }
+            ResizeOutcome::Unconfirmed => {
+                self.sent = None;
+                if sent.retry {
+                    return true;
+                }
+                if self.wanted.is_none() {
+                    self.wanted = Some(WantedResize {
+                        size: sent.size,
+                        settle: false,
+                        retry: true,
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// Drop what is waiting and end the sender: the tab lost control, closed
+    /// or went offline.
+    fn stop(&mut self) {
+        self.wanted = None;
+        self.busy = false;
     }
 }
 
@@ -742,7 +855,7 @@ impl ProjectConnection {
         // This handle belongs to this precise connection; a reconnect cannot
         // pick up an offline keystroke or replay a stale run's input.
         self.executor.spawn(async move {
-            let reply = tokio::time::timeout(Duration::from_secs(30), response).await;
+            let reply = tokio::time::timeout(TERMINAL_REPLY_TIMEOUT, response).await;
             let Some((operation, key)) = tab else {
                 return;
             };
@@ -757,6 +870,113 @@ impl ProjectConnection {
             }
         });
         Ok(())
+    }
+    /// Send the sizes `attachment`'s tab wants, one at a time, until none is
+    /// waiting (ADR-0295). Runs while the queue is busy; only the tab's
+    /// [`ProjectTerminal::queue_resize`] starts it.
+    fn drive_resizes(self: &Arc<Self>, attachment: Arc<Attachment>) {
+        let connection = Arc::downgrade(self);
+        self.executor.spawn(async move {
+            let key = attachment_key(&attachment.session_id, &attachment.run_id);
+            loop {
+                if attachment.resizes.lock_or_recover().settles() {
+                    tokio::time::sleep(RESIZE_SETTLE).await;
+                }
+                let Some(live) = connection.upgrade() else {
+                    attachment.resizes.lock_or_recover().stop();
+                    return;
+                };
+                let Some(generation) = live.input_generation(&attachment) else {
+                    attachment.resizes.lock_or_recover().stop();
+                    return;
+                };
+                let shown = attachment
+                    .runtime
+                    .lock_or_recover()
+                    .as_ref()
+                    .map(|runtime| {
+                        let size = runtime.screen().lock_or_recover().size();
+                        (size.cols, size.rows)
+                    });
+                let Some(wanted) = attachment.resizes.lock_or_recover().next(shown) else {
+                    return;
+                };
+                let (cols, rows) = wanted.size;
+                let Some((sent, response)) = live.dispatch_resize(Command::Resize {
+                    session_id: attachment.session_id.clone(),
+                    run_id: attachment.run_id.clone(),
+                    control_generation: generation,
+                    cols,
+                    rows,
+                }) else {
+                    // Offline: the reconnect attaches the tab again.
+                    attachment.resizes.lock_or_recover().stop();
+                    return;
+                };
+                drop(live);
+                let (outcome, failure) = match response {
+                    Ok(response) => {
+                        match tokio::time::timeout(TERMINAL_REPLY_TIMEOUT, response).await {
+                            Ok(Ok(Ok(_))) => (ResizeOutcome::Confirmed, None),
+                            Ok(Ok(Err(error))) => (
+                                ResizeOutcome::Refused,
+                                Some(terminal_failure_text(
+                                    TerminalOperation::Resize,
+                                    &TerminalFailure::Refused(&error),
+                                )),
+                            ),
+                            Ok(Err(_)) | Err(_) => (
+                                ResizeOutcome::Unconfirmed,
+                                Some(terminal_failure_text(
+                                    TerminalOperation::Resize,
+                                    &TerminalFailure::Unconfirmed,
+                                )),
+                            ),
+                        }
+                    }
+                    Err(error) => (
+                        ResizeOutcome::Unconfirmed,
+                        Some(terminal_failure_text(
+                            TerminalOperation::Resize,
+                            &TerminalFailure::NotSent(&error),
+                        )),
+                    ),
+                };
+                let report = attachment
+                    .resizes
+                    .lock_or_recover()
+                    .finished(wanted, outcome);
+                let Some(live) = connection.upgrade() else {
+                    attachment.resizes.lock_or_recover().stop();
+                    return;
+                };
+                if outcome == ResizeOutcome::Confirmed {
+                    live.settle_terminal(&key, &sent, None);
+                } else if report {
+                    live.settle_terminal(&key, &sent, failure);
+                }
+            }
+        });
+    }
+    /// Queue one resize on the current connection without waiting for it.
+    /// `None` when offline; otherwise its place in the send order and the
+    /// Host's answer, or why the local queue refused it.
+    #[allow(clippy::type_complexity)]
+    fn dispatch_resize(
+        &self,
+        command: Command,
+    ) -> Option<(
+        SentOperation,
+        Result<tokio::sync::oneshot::Receiver<Result<ApiResult, ApiError>>, ApiError>,
+    )> {
+        // The handle stays here: holding a clone while the answer is on its
+        // way would keep a closed connection's worker alive.
+        let handle = self.handle.lock_or_recover().clone()?;
+        let sent = SentOperation {
+            connection_id: handle.connection_id().to_owned(),
+            sequence: self.sent_operations.fetch_add(1, Ordering::SeqCst),
+        };
+        Some((sent, handle.try_request(command)))
     }
     /// Apply one keystroke or resize outcome and redraw: at once when the
     /// footer changed, and again when a failure's footer line expires.
@@ -813,6 +1033,7 @@ impl ProjectConnection {
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             changed: Notify::new(),
+            resizes: Mutex::new(ResizeQueue::default()),
         });
         let key = attachment_key(&session.session_id, &session.run_id);
         self.attachments
@@ -1742,6 +1963,7 @@ mod tests {
                     ready: AtomicBool::new(true),
                     closed: AtomicBool::new(false),
                     changed: Notify::new(),
+                    resizes: Mutex::new(ResizeQueue::default()),
                 }),
                 runtime,
                 session: SessionDto {
@@ -1876,6 +2098,106 @@ mod tests {
             now
         ));
         assert!(state.terminal_errors.is_empty());
+    }
+
+    /// ADR-0295: a window drag sent a resize per cell boundary, and the
+    /// Host's redraws kept arriving after the drag ended.
+    #[test]
+    fn a_drag_sends_one_resize_at_a_time_and_only_the_latest() {
+        let mut queue = ResizeQueue::default();
+        assert!(
+            queue.want((100, 30), true),
+            "the first size starts a sender"
+        );
+        assert!(!queue.want((101, 30), true));
+        assert!(!queue.want((102, 30), true));
+        assert!(queue.settles());
+        let first = queue.next(Some((80, 24))).unwrap();
+        assert_eq!(first.size, (102, 30), "only the latest goes out");
+
+        // Sizes asked for while it is on its way wait, and only the last one
+        // goes next.
+        assert!(!queue.want((110, 30), true));
+        assert!(!queue.want((120, 30), true));
+        assert!(!queue.finished(first, ResizeOutcome::Confirmed));
+        let second = queue.next(Some((102, 30))).unwrap();
+        assert_eq!(second.size, (120, 30));
+        assert!(!queue.finished(second, ResizeOutcome::Confirmed));
+        assert_eq!(queue.next(Some((120, 30))), None, "nothing waits");
+
+        assert!(
+            queue.want((90, 30), true),
+            "an idle tab starts a new sender"
+        );
+    }
+
+    /// ADR-0295: the size the tab's screen already shows is skipped, unless
+    /// another size went out since. 重新排版's restore comes 50 ms after its
+    /// one-column nudge, before the Host's new screen arrives; it used to be
+    /// skipped, leaving the Host one column narrow.
+    #[test]
+    fn a_size_the_screen_shows_is_skipped_unless_another_was_sent_since() {
+        let mut queue = ResizeQueue::default();
+        assert!(queue.want((80, 24), true));
+        assert_eq!(queue.next(Some((80, 24))), None);
+
+        assert!(queue.want((79, 24), false));
+        assert!(!queue.settles(), "the nudge goes out without the wait");
+        let nudge = queue.next(Some((80, 24))).unwrap();
+        assert_eq!(nudge.size, (79, 24));
+        assert!(!queue.want((80, 24), true));
+        assert!(!queue.finished(nudge, ResizeOutcome::Confirmed));
+        assert_eq!(
+            queue.next(Some((80, 24))).map(|wanted| wanted.size),
+            Some((80, 24)),
+            "the restore goes out though the screen still shows 80 columns"
+        );
+    }
+
+    /// ADR-0295: a resize is safe to repeat, so one without an answer goes
+    /// out once more before the footer reports it; a refusal is reported at
+    /// once, and a newer size replaces the repeat.
+    #[test]
+    fn an_unanswered_resize_is_sent_once_more_before_it_is_reported() {
+        let mut queue = ResizeQueue::default();
+        queue.want((100, 30), true);
+        let sent = queue.next(None).unwrap();
+        assert!(!queue.finished(sent, ResizeOutcome::Unconfirmed));
+        assert!(!queue.settles(), "the repeat does not wait");
+        let repeat = queue.next(None).unwrap();
+        assert_eq!(repeat.size, (100, 30));
+        assert!(repeat.retry);
+        assert!(queue.finished(repeat, ResizeOutcome::Unconfirmed));
+        assert_eq!(queue.next(None), None);
+
+        queue.want((100, 30), true);
+        let sent = queue.next(None).unwrap();
+        assert!(!queue.want((110, 30), true));
+        assert!(!queue.finished(sent, ResizeOutcome::Unconfirmed));
+        assert_eq!(queue.next(None).map(|wanted| wanted.size), Some((110, 30)));
+
+        let mut queue = ResizeQueue::default();
+        queue.want((100, 30), true);
+        let sent = queue.next(None).unwrap();
+        assert!(queue.finished(sent, ResizeOutcome::Refused));
+        assert_eq!(queue.next(None), None);
+    }
+
+    #[tokio::test]
+    async fn a_tab_without_control_queues_no_resize() {
+        let connection = connection();
+        let attachment = attachment();
+        connection.state.lock_or_recover().sessions[0].controller_connection_id =
+            Some("connection-2".into());
+        let terminal = ProjectTerminal {
+            connection: Arc::clone(&connection),
+            attachment: Arc::clone(&attachment),
+        };
+        terminal.resize(120, 40);
+        assert!(!attachment.resizes.lock_or_recover().busy);
+        assert_eq!(attachment.resizes.lock_or_recover().wanted, None);
+        // Dropping the tab detaches it; keep the connection's map tidy.
+        drop(terminal);
     }
 
     #[test]
@@ -2081,6 +2403,7 @@ mod tests {
             ready: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             changed: Notify::new(),
+            resizes: Mutex::new(ResizeQueue::default()),
         })
     }
     fn connection() -> Arc<ProjectConnection> {

@@ -519,6 +519,21 @@ body.touch-composing .paste-input:not([hidden]) { display: block; }
 body.keyboard-open .paste-input:not([hidden]) + .voice-input,
 body.touch-composing .paste-input:not([hidden]) + .voice-input { display: none; }
 .paste-input:disabled { opacity: .45; cursor: default; }
+/* WeChat long-press 粘贴, just above the message box (ADR-0291). */
+.paste-bubble {
+  position: absolute;
+  z-index: 20;
+  padding: 9px 16px;
+  border: 1px solid #5a7398;
+  border-radius: 8px;
+  color: #eef4ff;
+  background: #2a3d5a;
+  box-shadow: 0 4px 14px #0009;
+  font: 15px/1 sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.paste-bubble[hidden] { display: none; }
 .voice-input.listening { border-color: #e5a17c; color: #fff0e6; background: #734532; }
 /* Composer buttons show icons, not words; each keeps an aria-label. */
 .composer-icon {

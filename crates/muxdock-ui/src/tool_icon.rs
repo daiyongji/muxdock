@@ -2,9 +2,13 @@
 //! render time via iced's svg color filter. See spec
 //! 2026-06-01-tool-icons-and-icon-tabs-design.
 
+use std::sync::{PoisonError, RwLock};
+
 use iced::widget::svg;
 use iced::{Color, Element, Length};
 use muxdock_core::tool::ToolKind;
+
+use crate::icon_art::IconArt;
 
 const APP_ICON: &[u8] = include_bytes!("../../../assets/app-icon.svg");
 const CLAUDE_CODE: &[u8] = include_bytes!("../../../assets/icons/claude-code.svg");
@@ -64,14 +68,63 @@ fn is_brand_coloured(tool: ToolKind) -> bool {
     matches!(tool, ToolKind::ClaudeCode | ToolKind::OpenCode)
 }
 
-/// A square `size`×`size` tool icon.
+/// The icons the user chose per tool in Settings (ADR-0294), drawn by
+/// [`tool_icon`] in place of the built-in marks. Process-wide, like the UI
+/// language (`i18n::set_language`), so every tab, card and picker that draws
+/// a tool icon follows the choice without threading it through each view.
+static OVERRIDES: RwLock<[Option<IconArt>; 4]> = RwLock::new([const { None }; 4]);
+
+const fn override_slot(tool: ToolKind) -> usize {
+    match tool {
+        ToolKind::ClaudeCode => 0,
+        ToolKind::Codex => 1,
+        ToolKind::OpenCode => 2,
+        ToolKind::Shell => 3,
+    }
+}
+
+/// Draw `art` for every `tool` icon from now on; `None` restores the
+/// built-in mark.
+pub fn set_tool_icon_override(tool: ToolKind, art: Option<IconArt>) {
+    let mut overrides = OVERRIDES.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(slot) = overrides.get_mut(override_slot(tool)) {
+        *slot = art;
+    }
+}
+
+/// The icon the user chose for `tool`, if any.
+#[must_use]
+pub fn tool_icon_override(tool: ToolKind) -> Option<IconArt> {
+    OVERRIDES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(override_slot(tool))
+        .cloned()
+        .flatten()
+}
+
+/// A square `size`×`size` tool icon: the icon chosen for the tool in
+/// Settings, else its built-in mark ([`default_tool_icon`]).
+#[must_use]
+pub fn tool_icon<'a, Message: 'a>(
+    tool: ToolKind,
+    tint: Option<Color>,
+    size: f32,
+) -> Element<'a, Message> {
+    tool_icon_override(tool).map_or_else(
+        || default_tool_icon(tool, tint, size),
+        |art| art.view(tint, size),
+    )
+}
+
+/// A square `size`×`size` built-in tool mark, ignoring any Settings choice.
 ///
 /// `tint` is the colour the *caller* would like applied (theme foreground,
 /// a status tone, etc.). It is honoured only for monochrome marks; official
 /// brand logos ([`is_brand_coloured`]) always render in their own colours,
 /// so `tint` is ignored for them — brand artwork must not be recoloured.
 #[must_use]
-pub fn tool_icon<'a, Message: 'a>(
+pub fn default_tool_icon<'a, Message: 'a>(
     tool: ToolKind,
     tint: Option<Color>,
     size: f32,
@@ -491,5 +544,17 @@ mod tests {
         assert!(is_brand_coloured(ToolKind::OpenCode));
         assert!(!is_brand_coloured(ToolKind::Codex));
         assert!(!is_brand_coloured(ToolKind::Shell));
+    }
+
+    #[test]
+    fn a_settings_icon_replaces_only_its_own_tool() {
+        // Shell only: other tests may draw tool icons in parallel, and none
+        // of them depends on the shell's artwork.
+        assert!(tool_icon_override(ToolKind::Shell).is_none());
+        set_tool_icon_override(ToolKind::Shell, IconArt::builtin("openai"));
+        assert!(tool_icon_override(ToolKind::Shell).is_some_and(|art| art.is_tinted()));
+        assert!(tool_icon_override(ToolKind::Codex).is_none());
+        set_tool_icon_override(ToolKind::Shell, None);
+        assert!(tool_icon_override(ToolKind::Shell).is_none());
     }
 }

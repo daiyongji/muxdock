@@ -1,5 +1,21 @@
 [
   {
+    "version": "0.1.41",
+    "date": "2026-12-11",
+    "en": [
+      "Live Share links survive quitting or restarting MuxDock. Closing the tab, quitting or rebooting now pauses the share for up to three days, and the same link works again as soon as you open that Agent session. Only 停止分享 (Stop sharing) ends a share.",
+      "Settings › Appearance › Session icons: choose the icon that each Agent's tabs and Agent Dock cards show (Claude Code, Codex, OpenCode, Shell), from 22 built-in marks or your own SVG, PNG, JPEG, GIF or WebP image.",
+      "Shared projects: in a tab you control, dragging the window or the sidebar no longer makes the text grow and shrink, or keep jumping after you let go. The tab keeps its text size and sends the Host one size at a time, once the pane settles.",
+      "Live Remote in a browser (already live): the terminal grows to fill a large window, and in WeChat a long press on the message box shows the page's own 粘贴 (Paste)."
+    ],
+    "zh": [
+      "Live Share 链接在退出或重启 MuxDock 后仍然有效。关闭标签页、退出或重启电脑后，分享会暂停最多三天；再次打开同一个 Agent 会话，原来的链接就能继续用。只有「停止分享」才会结束分享。",
+      "设置 › 外观 › 会话图标：为每个 Agent（Claude Code、Codex、OpenCode、Shell）选择标签页和 Agent Dock 卡片上显示的图标，可以用 22 个内置图标，也可以用自己的 SVG、PNG、JPEG、GIF 或 WebP 图片。",
+      "共享工程：在有控制权的标签页里拖动窗口或侧边栏，文字不再忽大忽小，松开鼠标后也不再跳动。标签页保持字号，等窗格稳定后才把尺寸发给主机，一次只发一个。",
+      "浏览器里的 Live Remote（已上线）：终端会放大填满大窗口；在微信里长按输入框，会显示页面自己的「粘贴」。"
+    ]
+  },
+  {
     "version": "0.1.40",
     "date": "2026-12-10",
     "en": [

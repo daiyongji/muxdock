@@ -737,3 +737,68 @@ test("粘贴 stays while focused in a browser that never resizes, and never show
   desktop.pageHeight(380);
   assert.equal(desktop.shown(), false);
 });
+
+test("in WeChat a long press on the message box shows 粘贴 just above the finger", () => {
+  const fn = source.match(/^function createLongPressPaste\([^]*?^}/m);
+  assert.ok(fn, "missing production createLongPressPaste");
+  const timers = [];
+  const context = vm.createContext({ LONG_PRESS_PASTE_MS: 350, LONG_PRESS_SLOP_PX: 10, Math });
+  vm.runInContext(fn[0], context);
+  const input = { readOnly: false, disabled: false,
+    getBoundingClientRect: () => ({ top: 700, bottom: 744, left: 60, width: 250 }) };
+  const bubble = { hidden: true, offsetWidth: 60, style: {} };
+  const row = { getBoundingClientRect: () => ({ top: 690, bottom: 754, left: 0, width: 390 }) };
+  const press = context.createLongPressPaste({
+    input, bubble, row,
+    setTimer: (run, ms) => { timers.push({ run, ms, live: true }); return timers.length - 1; },
+    clearTimer: (id) => { timers[id].live = false; },
+  });
+  const fire = () => timers.filter(t => t.live).forEach(t => { t.live = false; t.run(); });
+  const touch = (x, y) => ({ pointerType: "touch", clientX: x, clientY: y });
+
+  press.pointerdown(touch(200, 720));
+  assert.equal(timers.at(-1).ms, 350);
+  fire();
+  assert.equal(bubble.hidden, false);
+  assert.equal(bubble.style.left, "170px");
+  assert.equal(bubble.style.bottom, "60px", "6 px above the box, measured from the row's bottom");
+  press.pointerend();
+  assert.equal(bubble.hidden, false, "lifting the finger keeps the bubble");
+
+  // A drag is a scroll or a selection, not a long press.
+  press.pointerdown(touch(200, 720));
+  assert.equal(bubble.hidden, true, "a new press hides the old bubble");
+  press.pointermove(touch(230, 720));
+  fire();
+  assert.equal(bubble.hidden, true);
+
+  // A short tap shows nothing; WeChat's own long press shows ours instead.
+  press.pointerdown(touch(380, 720));
+  press.pointerend();
+  fire();
+  assert.equal(bubble.hidden, true);
+  let prevented = false;
+  press.contextmenu({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(bubble.hidden, false);
+  assert.equal(bubble.style.left, "326px", "kept inside the row");
+
+  // A mouse keeps the native menu; a box waiting on a submit shows nothing.
+  press.pointerdown({ pointerType: "mouse", clientX: 200, clientY: 720 });
+  prevented = false;
+  press.contextmenu({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(bubble.hidden, true);
+  input.readOnly = true;
+  press.pointerdown(touch(200, 720));
+  fire();
+  assert.equal(bubble.hidden, true);
+});
+
+test("the long-press 粘贴 is wired only in WeChat and pastes like the 粘贴 button", async () => {
+  assert.match(source, /if \(pasteBubble && \/MicroMessenger\/i\.test\(navigator\.userAgent\)\) \{/);
+  assert.match(source, /pasteBubble\.addEventListener\("pointerdown", \(event\) => event\.preventDefault\(\)\);/);
+  assert.match(source, /pasteBubble\.addEventListener\("click", \(\) => \{\s*longPress\.hide\(\);\s*pasteFromClipboard\(\);/);
+  const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
+  assert.match(html, /<div class="terminal-composer">[^]*<button id="paste-bubble"[^>]*hidden>粘贴<\/button>[^]*<label class="input-shell"/);
+});

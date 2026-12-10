@@ -5,6 +5,7 @@
 //! editors; Shortcuts/About are `Static`.
 
 use super::model::{FieldId, PRESENT_MODES};
+use crate::tool::ToolKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CategoryId {
@@ -54,6 +55,9 @@ pub enum FieldKind {
     },
     /// Ordered font-fallback chip list.
     FontList,
+    /// The icon a tool's sessions show: its current mark, 更换… (built-in
+    /// marks or an image file) and 恢复默认 (ADR-0294).
+    SessionIcon(ToolKind),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,11 +128,32 @@ fn language_choices() -> Vec<Choice> {
     ]
 }
 
+const fn session_icon_description(tool: ToolKind) -> &'static str {
+    match tool {
+        ToolKind::ClaudeCode => "Icon on Claude Code tabs and Agent Dock cards.",
+        ToolKind::Codex => "Icon on Codex tabs and Agent Dock cards.",
+        ToolKind::OpenCode => "Icon on OpenCode tabs and Agent Dock cards.",
+        ToolKind::Shell => "Icon on shell tabs and Agent Dock cards.",
+    }
+}
+
+/// `[ui.icons]` in `config.toml`: one key per tool (ADR-0294).
+const fn session_icon_toml_path(tool: ToolKind) -> &'static [&'static str] {
+    match tool {
+        ToolKind::ClaudeCode => &["ui", "icons", "claude_code"],
+        ToolKind::Codex => &["ui", "icons", "codex"],
+        ToolKind::OpenCode => &["ui", "icons", "opencode"],
+        ToolKind::Shell => &["ui", "icons", "shell"],
+    }
+}
+
 /// The full settings catalog.
 #[must_use]
 pub fn catalog() -> Vec<Category> {
     use Apply::{Live, Restart};
-    use FieldKind::{FontFamily, FontList, Number, OptText, Select, ThemeSelect, Toggle};
+    use FieldKind::{
+        FontFamily, FontList, Number, OptText, Select, SessionIcon, ThemeSelect, Toggle,
+    };
     vec![
         Category {
             id: CategoryId::Appearance,
@@ -155,6 +180,22 @@ pub fn catalog() -> Vec<Category> {
                         apply: Live,
                         toml_path: &["theme"],
                     }]),
+                },
+                Section {
+                    label: "Session icons",
+                    body: SectionBody::Fields(
+                        ToolKind::ALL
+                            .into_iter()
+                            .map(|tool| Field {
+                                id: FieldId::session_icon(tool),
+                                label: tool.display_name(),
+                                description: session_icon_description(tool),
+                                kind: SessionIcon(tool),
+                                apply: Live,
+                                toml_path: session_icon_toml_path(tool),
+                            })
+                            .collect(),
+                    ),
                 },
                 Section {
                     label: "Interface scale",
@@ -474,6 +515,10 @@ mod tests {
             vec![
                 FieldId::Language,
                 FieldId::Theme,
+                FieldId::ClaudeCodeIcon,
+                FieldId::CodexIcon,
+                FieldId::OpenCodeIcon,
+                FieldId::ShellIcon,
                 FieldId::ZoomLevel,
                 FieldId::FontSize,
                 FieldId::ScrollbackRows,
@@ -558,6 +603,12 @@ mod tests {
             Some(FieldKind::FontFamily { optional: true })
         );
         assert_eq!(kind(F::FontFallback), Some(FieldKind::FontList));
+        for tool in ToolKind::ALL {
+            assert_eq!(
+                kind(F::session_icon(tool)),
+                Some(FieldKind::SessionIcon(tool))
+            );
+        }
         assert_eq!(kind(F::LiveShareBrokerUrl), Some(FieldKind::OptText));
     }
 

@@ -1050,6 +1050,21 @@ fn zh_cn(source: &str) -> Option<&'static str> {
             "MuxDock 菜单、对话框和应用界面使用的语言。"
         }
         "Theme" => "主题",
+        "Session icons" => "会话图标",
+        "Icon on Claude Code tabs and Agent Dock cards." => {
+            "Claude Code 标签页和 Agent Dock 卡片上的图标。"
+        }
+        "Icon on Codex tabs and Agent Dock cards." => "Codex 标签页和 Agent Dock 卡片上的图标。",
+        "Icon on OpenCode tabs and Agent Dock cards." => {
+            "OpenCode 标签页和 Agent Dock 卡片上的图标。"
+        }
+        "Icon on shell tabs and Agent Dock cards." => "Shell 标签页和 Agent Dock 卡片上的图标。",
+        "Change…" => "更换…",
+        "Choose file…" => "选择文件…",
+        "Choose an SVG, PNG, JPEG, GIF or WebP image up to 1 MB." => {
+            "请选择 1 MB 以内的 SVG、PNG、JPEG、GIF 或 WebP 图片。"
+        }
+        "Could not save the icon" => "无法保存图标",
         "Color theme. Built-ins plus any themes/*.toml." => {
             "颜色主题。包含内置主题及 themes/*.toml 自定义主题。"
         }
@@ -1419,9 +1434,10 @@ mod tests {
     #[test]
     fn every_catalog_heading_field_and_shortcut_description_is_translated() {
         fn assert_catalog_text_is_translated(source: &'static str) {
-            // Product names remain unchanged in Simplified Chinese.
+            // Product and tool names remain unchanged in Simplified Chinese.
             assert!(
-                source == "Codex" || translate(UiLanguage::SimplifiedChinese, source) != source,
+                matches!(source, "Claude Code" | "Codex" | "OpenCode" | "Shell")
+                    || translate(UiLanguage::SimplifiedChinese, source) != source,
                 "catalog text is missing a Simplified Chinese translation: {source}"
             );
         }
