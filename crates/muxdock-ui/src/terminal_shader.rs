@@ -292,11 +292,11 @@ impl TerminalShader {
         self
     }
 
-    /// Distinguish recognized Codex input using the current theme's surface.
-    /// This changes only background quads, preserving native input geometry.
+    /// Enable Codex background styling. Local tabs use a themed surface,
+    /// controlled projects trim existing padding, and viewers keep the host image.
     #[must_use]
     pub fn with_codex_input_surface(mut self, enabled: bool) -> Self {
-        self.codex_input_surface = enabled && !self.canonical_grid;
+        self.codex_input_surface = enabled;
         self
     }
 
@@ -2631,8 +2631,18 @@ impl TerminalFrameSource {
             scroll_back,
             bottom_padding,
             top_rows: view.top_rows,
-            input_rows: if self.codex_input_surface {
+            input_rows: if self.codex_input_surface && !self.canonical_grid {
                 crate::terminal_viewport::codex_composer_rows(&screen)
+            } else {
+                None
+            },
+            project_padding: if self.codex_input_surface
+                && self.canonical_grid
+                && relay_view.host_follows_pane
+                && scroll_back == 0
+                && wrap.is_none()
+            {
+                crate::terminal_viewport::codex_project_padding(&screen)
             } else {
                 None
             },
@@ -3273,7 +3283,7 @@ impl<Message: 'static> TerminalWidget<Message> {
         {
             state.last_reported_mouse_point = Some(points.report);
             actions.push(MouseAction::Publish((self.on_event)(
-                TerminalEvent::WriteToPty(bytes),
+                TerminalEvent::MouseMotion(bytes),
             )));
         }
 
@@ -3619,6 +3629,57 @@ mod synchronized_frame_tests {
             physical_viewport: [u32::from(cols) * 8, u32::from(rows) * 16],
         };
         (source, geometry)
+    }
+
+    #[test]
+    fn controlled_codex_trims_only_blank_backgrounds_at_native_scale() {
+        let (mut source, geometry) = source(40, 10);
+        source.canonical_grid = true;
+        source.codex_input_surface = true;
+        let mut parser = VtParser::new(muxdock_core::vt::shared_screen::SharedScreen::new(
+            Arc::clone(&source.screen),
+        ));
+        parser.feed(
+            concat!(
+                "\x1b[?1049h\x1b[?1003h\x1b[7;1H\x1b[48;2;60;60;60m\x1b[2K",
+                "\x1b[8;1H\x1b[2K› 测试\x1b[9;1H\x1b[2K",
+                "\x1b[0m\x1b[10;1H  model · example · ready\x1b[8;7H"
+            )
+            .as_bytes(),
+        );
+        let viewer = source.build_with_atlas(geometry, |frame, _| frame);
+        source
+            .state
+            .lock_or_recover()
+            .set_relay_host_follows_pane(true);
+        let control = source.build_with_atlas(geometry, |frame, _| frame);
+        assert_eq!(control.uniforms.cell_size, [8.0, 16.0]);
+        assert!((control.uniforms.gamma_params[1] - 1.0).abs() < 0.001);
+        let bands = |frame: &BuiltTerminalFrame| {
+            frame
+                .instances
+                .iter()
+                .filter(|q| {
+                    q.flags_kind[1] == muxdock_render::ShadingType::Background as u32
+                        && q.size[0] == 320
+                })
+                .map(|q| (q.position[1], q.size[1]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bands(&viewer), [(96, 16), (112, 16), (128, 16)]);
+        assert_eq!(bands(&control), [(104, 8), (112, 16), (128, 8)]);
+        let ink = |frame: &BuiltTerminalFrame| {
+            frame
+                .instances
+                .iter()
+                .filter(|q| q.flags_kind[1] != muxdock_render::ShadingType::Background as u32)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ink(&viewer), ink(&control));
+        source.codex_input_surface = false;
+        let shell = source.build_with_atlas(geometry, |frame, _| frame);
+        assert_eq!(bands(&shell), bands(&viewer));
     }
 
     #[test]

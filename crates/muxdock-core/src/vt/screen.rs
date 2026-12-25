@@ -376,7 +376,13 @@ impl Screen {
         self.saved.row = self.saved.row.min(size.rows - 1);
         self.saved.col = self.saved.col.min(size.cols - 1);
 
-        for row in self.cells.chunks_mut(usize::from(size.cols)) {
+        Self::normalize_wide_cells(&mut self.cells, size.cols);
+    }
+
+    /// A partial repaint can split a pair just as a column shrink can.
+    /// Normalize each row independently so a pair never spans two rows.
+    fn normalize_wide_cells(cells: &mut [Cell], cols: u16) {
+        for row in cells.chunks_mut(usize::from(cols)) {
             let mut col = 0;
             while col < row.len() {
                 match row[col].width {
@@ -2127,22 +2133,28 @@ impl ScreenBuffer {
             cols: self.size.cols,
             rows: self.size.rows,
         };
+        size.validate()?;
         let capacity_limit =
             usize::try_from(wire::SNAPSHOT_SCROLLBACK_CAPACITY_MAX).unwrap_or(usize::MAX);
         let scrollback_capacity = u32::try_from(self.scrollback_capacity.min(capacity_limit))
             .unwrap_or(wire::SNAPSHOT_SCROLLBACK_CAPACITY_MAX);
         let snapshot = wire::ScreenBufferSnapshotV1 {
-            primary: export_screen(&self.primary),
-            alternate: export_screen(&self.alt),
+            primary: export_screen(&self.primary, size.cols),
+            alternate: export_screen(&self.alt, size.cols),
             active_screen: if self.on_alt {
                 wire::ActiveScreenV1::Alternate
             } else {
                 wire::ActiveScreenV1::Primary
             },
-            primary_scrollback: export_scrollback(&self.scrollback, &self.wrapped_scrollback),
+            primary_scrollback: export_scrollback(
+                &self.scrollback,
+                &self.wrapped_scrollback,
+                size.cols,
+            ),
             alternate_scrollback: export_scrollback(
                 &self.alt_scrollback,
                 &self.alt_wrapped_scrollback,
+                size.cols,
             ),
             scrollback_capacity,
             modes: export_modes(self.modes),
@@ -2233,9 +2245,12 @@ impl ScreenBuffer {
     }
 }
 
-fn export_screen(screen: &Screen) -> wire::ScreenStateV1 {
+fn export_screen(screen: &Screen, cols: u16) -> wire::ScreenStateV1 {
+    // Repair only the exported copy. A peer can attach mid-repaint (ADR-0302).
+    let mut cells = screen.cells.clone();
+    Screen::normalize_wide_cells(&mut cells, cols);
     wire::ScreenStateV1 {
-        cells: screen.cells.iter().copied().map(export_cell).collect(),
+        cells: cells.into_iter().map(export_cell).collect(),
         wrapped_rows: screen.wrapped.clone(),
         cursor_row: screen.cur_row,
         cursor_col: screen.cur_col,
@@ -2278,6 +2293,7 @@ fn import_screen(screen: wire::ScreenStateV1) -> Screen {
 fn export_scrollback(
     rows: &VecDeque<CompactRow>,
     wrapped_rows: &VecDeque<bool>,
+    cols: u16,
 ) -> wire::ScrollbackV1 {
     let skip = rows
         .len()
@@ -2286,7 +2302,14 @@ fn export_scrollback(
         rows: rows
             .iter()
             .skip(skip)
-            .map(|row| row.to_vec().into_iter().map(export_cell).collect())
+            .map(|row| {
+                // Alternate history keeps the width at which each row scrolled
+                // out. The snapshot format requires today's grid width.
+                let mut cells = row.to_vec();
+                cells.resize(usize::from(cols), Cell::default());
+                Screen::normalize_wide_cells(&mut cells, cols);
+                cells.into_iter().map(export_cell).collect()
+            })
             .collect(),
         wrapped_rows: wrapped_rows.iter().skip(skip).copied().collect(),
     }

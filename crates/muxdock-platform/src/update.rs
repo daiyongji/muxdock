@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,15 @@ use muxdock_core::update::{DownloadProgress, UpdateChannel, UpdateInfo};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// A verified artifact kept for a later run is `muxdock-<version>.update` in
+/// [`kept_dir`] (ADR-0296).
+const KEPT_PREFIX: &str = "muxdock-";
+const KEPT_SUFFIX: &str = ".update";
+/// Prefix of a kept artifact still being written; it lands by rename.
+const PARTIAL_PREFIX: &str = ".partial-";
+/// A partial write older than this was left by a run that ended mid-write.
+const STALE_PARTIAL_AGE: Duration = Duration::from_hours(1);
 
 #[derive(Clone, Copy)]
 struct CandidateIdentity<'a> {
@@ -86,8 +95,16 @@ pub fn is_microsoft_store_managed() -> bool {
 }
 
 /// Check the selected release channel for a newer signed-update candidate.
+///
+/// A kept artifact of any other version is deleted: once the channel names
+/// a different release, or none newer than this build, it will not be used.
 pub fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
-    check_latest(channel).map(|candidate| candidate.map(|update| update_info(&update)))
+    let candidate = check_latest(channel)?;
+    let keep = candidate
+        .as_ref()
+        .and_then(|update| kept_file_name(&update.version));
+    forget_kept_except(&kept_dir(), keep.as_deref());
+    Ok(candidate.map(|update| update_info(&update)))
 }
 
 /// Re-check, download, and signature-verify exactly the version the user
@@ -95,6 +112,10 @@ pub fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
 ///
 /// The returned artifact is ready for [`confirm`] and [`install`] without any
 /// further download after the user's sessions have been closed.
+///
+/// An artifact an earlier run downloaded for this version is used instead of
+/// a download when it still verifies against the candidate's signature and
+/// the embedded key; a fresh download is kept for later runs (ADR-0296).
 ///
 /// `on_progress` runs on the calling thread, at most once per
 /// [`DownloadProgress::report_step`] change plus once when the transfer
@@ -105,12 +126,46 @@ pub fn prepare(
     on_progress: impl Fn(DownloadProgress),
 ) -> Result<PreparedUpdate, String> {
     let mut candidate = reviewed_candidate(channel, expected_version)?;
-    // The manifest is tiny and gets a short timeout. Release bundles can be
-    // much larger, so give the verified download its own bounded window.
-    candidate.timeout = Some(DOWNLOAD_TIMEOUT);
+    let kept = kept_dir();
+    let bytes = if let Some(bytes) = load_kept(
+        &kept,
+        &candidate.version,
+        &candidate.signature,
+        &candidate.config.pubkey,
+    ) {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        on_progress(DownloadProgress {
+            received: len,
+            total: Some(len),
+        });
+        bytes
+    } else {
+        // The manifest is tiny and gets a short timeout. Release bundles can
+        // be much larger, so give the verified download its own bounded
+        // window.
+        candidate.timeout = Some(DOWNLOAD_TIMEOUT);
+        let bytes = download_verified(&candidate, expected_version, on_progress)?;
+        keep_verified(&kept, &candidate.version, &bytes);
+        bytes
+    };
+    let artifact = stage_verified_artifact(&bytes)?;
+    let info = update_info(&candidate);
+    Ok(PreparedUpdate {
+        candidate,
+        artifact,
+        info,
+    })
+}
+
+/// Download `candidate` and check its signature (inside the updater crate).
+fn download_verified(
+    candidate: &Update,
+    expected_version: &str,
+    on_progress: impl Fn(DownloadProgress),
+) -> Result<Vec<u8>, String> {
     let progress = Cell::new(DownloadProgress::default());
     let reported_step = Cell::new(None);
-    let bytes = candidate
+    candidate
         .download_extended(
             |chunk, total| {
                 let previous = progress.get();
@@ -135,26 +190,33 @@ pub fn prepare(
                 });
             },
         )
-        .map_err(|error| format!("Failed to download update {expected_version}: {error}"))?;
-    let artifact = stage_verified_artifact(&bytes)?;
-    let info = update_info(&candidate);
-    Ok(PreparedUpdate {
-        candidate,
-        artifact,
-        info,
-    })
+        .map_err(|error| format!("Failed to download update {expected_version}: {error}"))
+}
+
+/// Why [`confirm`] refused a prepared update.
+#[derive(Debug, Clone)]
+pub enum ConfirmError {
+    /// The channel now names another artifact: a newer release, or the same
+    /// version re-signed. Prepare this one instead (ADR-0297).
+    Superseded(UpdateInfo),
+    /// The release was withdrawn or the channel could not be read.
+    Failed(String),
 }
 
 /// Confirm that the promoted channel still names the exact signed artifact
 /// that was prepared. This check runs immediately before graceful shutdown, so
 /// a withdrawn or replaced candidate never closes the user's live sessions.
-pub fn confirm(channel: UpdateChannel, prepared: PreparedUpdate) -> Result<PreparedUpdate, String> {
-    let current = reviewed_candidate(channel, &prepared.info.version)?;
+pub fn confirm(
+    channel: UpdateChannel,
+    prepared: PreparedUpdate,
+) -> Result<PreparedUpdate, ConfirmError> {
+    let current = check_latest(channel)
+        .map_err(ConfirmError::Failed)?
+        .ok_or_else(|| {
+            ConfirmError::Failed("The selected update is no longer available.".to_owned())
+        })?;
     if !same_candidate_identity(&prepared.candidate, &current) {
-        return Err(format!(
-            "Update {} changed after it was downloaded; check again before installing.",
-            prepared.info.version
-        ));
+        return Err(ConfirmError::Superseded(update_info(&current)));
     }
     Ok(prepared)
 }
@@ -338,11 +400,154 @@ fn candidate_identity_matches(
         && std::mem::discriminant(&prepared.format) == std::mem::discriminant(&current.format)
 }
 
-fn stage_verified_artifact(bytes: &[u8]) -> Result<Arc<PreparedArtifact>, String> {
-    let root = super::paths::cache_dir()
+fn update_cache_root() -> PathBuf {
+    super::paths::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("updates");
-    stage_verified_artifact_in(&root, bytes)
+        .join("updates")
+}
+
+/// Where verified artifacts wait for a later run (ADR-0296).
+fn kept_dir() -> PathBuf {
+    update_cache_root().join("downloaded")
+}
+
+/// File name of the kept artifact for `version`, or `None` for a version
+/// that is not a plain release string (it is then never kept).
+fn kept_file_name(version: &str) -> Option<String> {
+    let plain = !version.is_empty()
+        && version.len() <= 64
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'));
+    plain.then(|| format!("{KEPT_PREFIX}{version}{KEPT_SUFFIX}"))
+}
+
+/// The artifact an earlier run kept for `version`, if it still carries
+/// `signature` under `pubkey`. One that does not (a re-signed release, a
+/// damaged or replaced file) is deleted.
+fn load_kept(dir: &Path, version: &str, signature: &str, pubkey: &str) -> Option<Vec<u8>> {
+    let path = dir.join(kept_file_name(version)?);
+    let bytes = fs::read(&path).ok()?;
+    if signature_verifies(&bytes, signature, pubkey) {
+        Some(bytes)
+    } else {
+        let _ = fs::remove_file(&path);
+        None
+    }
+}
+
+/// Keep verified bytes for later runs and delete every other version. Best
+/// effort: when it fails, the next run downloads again.
+fn keep_verified(dir: &Path, version: &str, bytes: &[u8]) {
+    let Some(name) = kept_file_name(version) else {
+        return;
+    };
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut partial = tempfile::Builder::new()
+            .prefix(PARTIAL_PREFIX)
+            .tempfile_in(dir)?;
+        partial.write_all(bytes)?;
+        partial.as_file().sync_all()?;
+        partial
+            .persist(dir.join(&name))
+            .map_err(|error| error.error)?;
+        Ok(())
+    };
+    let _ = write();
+    forget_kept_except(dir, Some(&name));
+}
+
+/// Delete kept artifacts other than the file named `keep`, and partial writes
+/// a run left when it ended mid-write.
+fn forget_kept_except(dir: &Path, keep: Option<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let other_version =
+            name.starts_with(KEPT_PREFIX) && name.ends_with(KEPT_SUFFIX) && Some(name) != keep;
+        let stale_partial = name.starts_with(PARTIAL_PREFIX)
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_PARTIAL_AGE);
+        if other_version || stale_partial {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `bytes` carry `signature` (the manifest's base64 of a minisign
+/// signature file) under `pubkey` (base64 of a minisign public key file): the
+/// check cargo-packager-updater makes after a download, legacy signatures
+/// included.
+fn signature_verifies(bytes: &[u8], signature: &str, pubkey: &str) -> bool {
+    let text = |base64: &str| base64_decode(base64).and_then(|bytes| String::from_utf8(bytes).ok());
+    let (Some(pubkey), Some(signature)) = (text(pubkey), text(signature)) else {
+        return false;
+    };
+    let (Ok(pubkey), Ok(signature)) = (
+        minisign_verify::PublicKey::decode(&pubkey),
+        minisign_verify::Signature::decode(&signature),
+    ) else {
+        return false;
+    };
+    pubkey.verify(bytes, &signature, true).is_ok()
+}
+
+/// Standard padded base64, rejecting anything else (as the updater's decoder
+/// does).
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn sextet(symbol: u8) -> Option<u32> {
+        let value = match symbol {
+            b'A'..=b'Z' => symbol - b'A',
+            b'a'..=b'z' => symbol - b'a' + 26,
+            b'0'..=b'9' => symbol - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        Some(u32::from(value))
+    }
+    let (quads, rest) = text.as_bytes().as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let last = quads.len().saturating_sub(1);
+    let mut decoded = Vec::with_capacity(quads.len() * 3);
+    for (index, quad) in quads.iter().enumerate() {
+        let padding = quad
+            .iter()
+            .rev()
+            .take_while(|&&symbol| symbol == b'=')
+            .count();
+        if padding > 2 || (padding > 0 && index != last) {
+            return None;
+        }
+        let mut triple = 0u32;
+        for (position, &symbol) in quad.iter().enumerate() {
+            let value = if position < 4 - padding {
+                sextet(symbol)?
+            } else {
+                0
+            };
+            triple = (triple << 6) | value;
+        }
+        let [_, first, second, third] = triple.to_be_bytes();
+        decoded.extend_from_slice(&[first, second, third][..3 - padding]);
+    }
+    Some(decoded)
+}
+
+fn stage_verified_artifact(bytes: &[u8]) -> Result<Arc<PreparedArtifact>, String> {
+    stage_verified_artifact_in(&update_cache_root(), bytes)
 }
 
 fn stage_verified_artifact_in(root: &Path, bytes: &[u8]) -> Result<Arc<PreparedArtifact>, String> {
@@ -575,5 +780,150 @@ mod tests {
         assert_eq!(read_prepared_artifact(&clone).unwrap(), b"signed update");
         drop(clone);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// minisign-verify's own test vector (a prehashed signature of `test`),
+    /// wrapped as the embedded key and the release manifest carry it.
+    const TEST_PUBKEY_FILE: &str = "untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+    const TEST_SIGNATURE_FILE: &str = "untrusted comment: signature from minisign secret key\n\
+        RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+        trusted comment: timestamp:1556193335\tfile:test\n\
+        y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
+
+    fn test_pubkey() -> String {
+        base64_standard(TEST_PUBKEY_FILE.as_bytes())
+    }
+
+    fn test_signature() -> String {
+        base64_standard(TEST_SIGNATURE_FILE.as_bytes())
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn kept_update_is_used_again_while_its_signature_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_verified(dir.path(), "0.1.41", b"test");
+        for _run in 0..2 {
+            assert_eq!(
+                load_kept(dir.path(), "0.1.41", &test_signature(), &test_pubkey()),
+                Some(b"test".to_vec())
+            );
+        }
+        assert_eq!(
+            load_kept(dir.path(), "0.1.42", &test_signature(), &test_pubkey()),
+            None
+        );
+        assert_eq!(file_names(dir.path()), ["muxdock-0.1.41.update"]);
+    }
+
+    #[test]
+    fn kept_update_that_no_longer_verifies_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_verified(dir.path(), "0.1.41", b"replaced");
+        assert_eq!(
+            load_kept(dir.path(), "0.1.41", &test_signature(), &test_pubkey()),
+            None
+        );
+        assert!(file_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn keeping_a_version_forgets_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_verified(dir.path(), "0.1.40", b"older");
+        keep_verified(dir.path(), "0.1.41", b"test");
+        assert_eq!(file_names(dir.path()), ["muxdock-0.1.41.update"]);
+        forget_kept_except(dir.path(), kept_file_name("0.1.41").as_deref());
+        assert_eq!(file_names(dir.path()), ["muxdock-0.1.41.update"]);
+        forget_kept_except(dir.path(), None);
+        assert!(file_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn only_stale_partial_writes_are_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".partial-old", ".partial-new", "notes.txt"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(".partial-old"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_hours(2))
+            .unwrap();
+        forget_kept_except(dir.path(), None);
+        assert_eq!(file_names(dir.path()), [".partial-new", "notes.txt"]);
+    }
+
+    #[test]
+    fn only_plain_release_versions_name_a_kept_file() {
+        assert_eq!(
+            kept_file_name("0.1.41").as_deref(),
+            Some("muxdock-0.1.41.update")
+        );
+        assert_eq!(
+            kept_file_name("1.0.0-beta.1+build.5").as_deref(),
+            Some("muxdock-1.0.0-beta.1+build.5.update")
+        );
+        let too_long = "9".repeat(65);
+        for version in [
+            "",
+            "../0.1.41",
+            "0.1.41/x",
+            "0.1.41\\x",
+            "0.1 41",
+            &too_long,
+        ] {
+            assert_eq!(kept_file_name(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn signature_check_accepts_only_the_signed_bytes_and_key() {
+        assert!(signature_verifies(
+            b"test",
+            &test_signature(),
+            &test_pubkey()
+        ));
+        assert!(!signature_verifies(
+            b"tesT",
+            &test_signature(),
+            &test_pubkey()
+        ));
+        assert!(!signature_verifies(b"test", "not base64", &test_pubkey()));
+        assert!(!signature_verifies(
+            b"test",
+            &test_signature(),
+            &base64_standard(b"untrusted comment: x\nRWQ=\n")
+        ));
+    }
+
+    #[test]
+    fn base64_decoding_is_strict_and_inverts_the_encoder() {
+        for input in [&b""[..], b"f", b"fo", b"foo", b"foobar", &[0, 255, 128, 7]] {
+            assert_eq!(
+                base64_decode(&base64_standard(input)).as_deref(),
+                Some(input)
+            );
+        }
+        for bad in [
+            "Zg=",
+            "Zg",
+            "Z===",
+            "Zg==Zg==",
+            "A=BC",
+            "Zm9\n",
+            "Zm9v YmFy",
+        ] {
+            assert_eq!(base64_decode(bad), None, "{bad:?}");
+        }
     }
 }

@@ -71,6 +71,7 @@ const keyBytes = {
   escape: [0x1b],
   "ctrl-c": [0x03],
   "ctrl-l": [0x0c],
+  "ctrl-/": [0x1f],
   tab: [0x09],
   "arrow-up": [0x1b, 0x5b, 0x41],
   "arrow-down": [0x1b, 0x5b, 0x42],
@@ -2000,7 +2001,11 @@ function specialKeyForEvent(event) {
     return null;
   }
   if (event.metaKey) return null;
-  if (event.ctrlKey && event.key.length === 1) {
+  if (event.ctrlKey && event.key === "/" && !event.altKey && !event.shiftKey) {
+    return { bytes: keyBytes["ctrl-/"], name: "ctrl-/", controlState: 8 };
+  }
+  // The ASCII control mask only works for letters here. '/' would send Ctrl+O.
+  if (event.ctrlKey && /^[a-zA-Z]$/.test(event.key)) {
     const name = `ctrl-${event.key.toLowerCase()}`;
     return { bytes: [event.key.toUpperCase().charCodeAt(0) & 0x1f], name,
       controlState: 8 | (event.altKey ? 2 : 0) | (event.shiftKey ? 16 : 0) };
@@ -2030,7 +2035,7 @@ terminalInput.addEventListener("keydown", (event) => {
     const special = specialKeyForEvent(event);
     if (special) {
       event.preventDefault();
-      if (event.key === "Enter" && event.repeat) return;
+      if (event.repeat && (special.name === "enter" || special.name === "ctrl-/")) return;
       sendTerminalKey(special.bytes, special.name, special.controlState);
       if (event.key === "Enter") {
         beforeInputHandledByKeydown = "enter";

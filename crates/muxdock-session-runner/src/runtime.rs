@@ -283,14 +283,15 @@ fn serve(directory: &Path, listener: &LocalListener, runtime: &Arc<Runtime>) -> 
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
+                listener.wait_for_request(Duration::from_millis(25))?;
             }
             Err(error) => return Err(error),
         }
     }
     runtime.persist_status()?;
-    if let Ok(snapshot) = runtime.compressed_snapshot() {
-        persist(&directory.join(COMPRESSED_SNAPSHOT_FILE), &snapshot)?;
+    match runtime.compressed_snapshot() {
+        Ok(snapshot) => persist(&directory.join(COMPRESSED_SNAPSHOT_FILE), &snapshot)?,
+        Err(reason) => eprintln!("could not export final terminal snapshot: {reason}"),
     }
     Ok(())
 }

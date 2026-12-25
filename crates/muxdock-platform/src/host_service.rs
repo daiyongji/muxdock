@@ -333,6 +333,24 @@ impl LocalListener {
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.inner.set_nonblocking(nonblocking)
     }
+
+    /// Wake for the next runner request or the periodic lifecycle check.
+    /// The loopback TCP fallback keeps its previous polling interval.
+    pub fn wait_for_request(&self, timeout: Duration) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            let mut fds = [PollFd::new(&self.inner, PollFlags::IN)];
+            let limit = Timespec::try_from(timeout).map_err(io::Error::other)?;
+            match poll(&mut fds, Some(&limit)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        thread::sleep(timeout);
+        Ok(())
+    }
 }
 
 impl Drop for LocalListener {
@@ -577,7 +595,9 @@ mod tests {
                     if error.kind() == io::ErrorKind::WouldBlock
                         && std::time::Instant::now() < deadline =>
                 {
-                    thread::sleep(Duration::from_millis(10));
+                    listener
+                        .wait_for_request(Duration::from_millis(10))
+                        .unwrap();
                 }
                 accepted => break accepted.unwrap(),
             }

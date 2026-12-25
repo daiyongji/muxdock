@@ -632,7 +632,7 @@ pub fn migration_checklist_panel<'a, Message: Clone + 'a>(
             .padding(Padding::from([scale.padding_xs(), scale.padding_md()]))
             .style(icon_button_style(theme, false, scale))
             .on_press(on_cancel.clone()),
-        button(text(tr("Insert")).size(label_size).color(fg))
+        button(text(tr("Insert prompt")).size(label_size).color(fg))
             .padding(Padding::from([scale.padding_xs(), scale.padding_md()]))
             .style(icon_button_style(theme, false, scale))
             .on_press(on_insert),
@@ -641,18 +641,26 @@ pub fn migration_checklist_panel<'a, Message: Clone + 'a>(
     .align_y(iced::Alignment::Center);
 
     let body = column![
-        text(tr("Codex migration checklist"))
+        text(tr("Incremental Claude migration"))
             .size(scale.text_size_md())
             .color(fg),
+        text(tr("Codex will compare sources and report changes."))
+            .size(label_size)
+            .color(muted),
         item(
             checklist.agents_rules,
-            "AGENTS.md rules",
+            "CLAUDE.md / AGENTS.md rules",
             MigrationChecklistItem::AgentsRules
         ),
         item(
             checklist.codex_memory_index,
             "docs/codex-memory/MEMORY.md",
             MigrationChecklistItem::CodexMemoryIndex
+        ),
+        item(
+            checklist.project_memory,
+            "Current Claude project memory",
+            MigrationChecklistItem::ProjectMemory
         ),
         item(
             checklist.imported_claude_memory,
@@ -1676,18 +1684,19 @@ fn agent_card<'a, Message: Clone + 'a>(
             entry.status,
             AgentStatus::Running | AgentStatus::WaitingForInput | AgentStatus::WaitingForShell
         );
-        let has_detailed_children = is_working && !act.child_agents.is_empty();
+        let children = running_children(&act.child_agents);
+        let running = children.clone().count();
+        let has_detailed_children = is_working && running > 0;
         if has_detailed_children {
             card_col = card_col.push(child_agents_summary(
-                &act.child_agents,
+                running,
                 children_expanded,
                 on_toggle_children,
                 theme,
                 layout_scale,
             ));
             if children_expanded {
-                card_col =
-                    card_col.push(child_agent_details(&act.child_agents, theme, layout_scale));
+                card_col = card_col.push(child_agent_details(children, theme, layout_scale));
             }
         }
         if is_working {
@@ -1715,6 +1724,22 @@ fn agent_card<'a, Message: Clone + 'a>(
         if is_working && let Some(ref w) = act.working {
             card_col = card_col.push(working_line(w, act.working_color, theme, layout_scale));
         }
+    }
+
+    if let Some(count) = entry.background_terminals {
+        let noun = if count == 1 { "terminal" } else { "terminals" };
+        let size = layout_scale.text_size_sm();
+        card_col = card_col
+            .push(
+                text(format!("{count} background {noun} running"))
+                    .size(size)
+                    .color(theme.accent.to_iced()),
+            )
+            .push(
+                text("/ps to view · /stop to close")
+                    .size(size)
+                    .color(theme.text_secondary.to_iced()),
+            );
     }
 
     // Selection drives the card's fill + border (matching the reference):
@@ -2125,37 +2150,22 @@ fn subagent_line<'a, Message: 'a>(
     segs.into()
 }
 
+// Codex reports children across the entire parent thread, including past turns.
+fn running_children(children: &[ChildAgentInfo]) -> impl Iterator<Item = &ChildAgentInfo> + Clone {
+    children
+        .iter()
+        .filter(|child| child.status == ChildAgentStatus::Running)
+}
+
 fn child_agents_summary<'a, Message: Clone + 'a>(
-    children: &[ChildAgentInfo],
+    running: usize,
     expanded: bool,
     on_toggle: Message,
     theme: &ThemeTokens,
     layout_scale: LayoutScale,
 ) -> Element<'a, Message> {
-    let running = children
-        .iter()
-        .filter(|child| child.status == ChildAgentStatus::Running)
-        .count();
-    let completed = children
-        .iter()
-        .filter(|child| child.status == ChildAgentStatus::Completed)
-        .count();
-    let interrupted = children.len().saturating_sub(running + completed);
-    let noun = if children.len() == 1 {
-        "agent"
-    } else {
-        "agents"
-    };
-    let mut label = format!("{} {noun}", children.len());
-    if running > 0 {
-        let _ = write!(label, " · {running} running");
-    }
-    if completed > 0 {
-        let _ = write!(label, " · {completed} done");
-    }
-    if interrupted > 0 {
-        let _ = write!(label, " · {interrupted} stopped");
-    }
+    let noun = if running == 1 { "agent" } else { "agents" };
+    let label = format!("{running} {noun} running");
     let size = layout_scale.text_size_sm();
     let accent = theme.accent.to_iced();
     let muted = theme.text_muted.to_iced();
@@ -2191,19 +2201,14 @@ fn child_agents_summary<'a, Message: Clone + 'a>(
         .into()
 }
 
-fn child_agent_details<'a, Message: 'a>(
-    children: &[ChildAgentInfo],
+fn child_agent_details<'a, 'b, Message: 'a>(
+    children: impl Iterator<Item = &'b ChildAgentInfo>,
     theme: &ThemeTokens,
     layout_scale: LayoutScale,
 ) -> Element<'a, Message> {
     let size = layout_scale.text_size_sm();
     let mut rows = column![].spacing(layout_scale.padding_xs());
     for child in children {
-        let (status, color) = match child.status {
-            ChildAgentStatus::Running => ("running", theme.accent.to_iced()),
-            ChildAgentStatus::Completed => ("done", theme.success.to_iced()),
-            ChildAgentStatus::Interrupted => ("stopped", theme.warning.to_iced()),
-        };
         let mut identity = row![
             Space::new().width(Length::Fixed(layout_scale.padding_md())),
             text(clip_card_text(&child.name, 18))
@@ -2221,7 +2226,7 @@ fn child_agent_details<'a, Message: 'a>(
         }
         identity = identity
             .push(Space::new().width(Length::Fill))
-            .push(text(tr(status)).size(size).color(color));
+            .push(text(tr("running")).size(size).color(theme.accent.to_iced()));
         rows = rows.push(identity);
         for detail in [
             child.task.as_deref(),
@@ -3018,6 +3023,7 @@ mod tests {
             git: None,
             usage: None,
             context_used_percent: None,
+            background_terminals: None,
             subscription: None,
             activity: None,
             model: None,
@@ -3107,6 +3113,7 @@ mod tests {
             git: None,
             usage: None,
             context_used_percent: None,
+            background_terminals: None,
             subscription: None,
             activity: Some(AgentActivity {
                 summary: None,
@@ -3187,6 +3194,7 @@ mod tests {
             git: None,
             usage: None,
             context_used_percent: None,
+            background_terminals: None,
             subscription: None,
             activity: Some(AgentActivity {
                 summary: None,
@@ -3225,6 +3233,11 @@ mod tests {
             live_share: None,
             connections: None,
         };
+        let mut history = entry.activity.as_ref().unwrap().child_agents.clone();
+        history.extend(vec![history[1].clone(); 6]);
+        assert!(running_children(&history).map(|c| c.id.as_str()).eq(["a"]));
+        history[0].status = ChildAgentStatus::Interrupted;
+        assert_eq!(running_children(&history).count(), 0);
         let _: iced::Element<'_, ()> = agent_card(
             &entry,
             (),
@@ -3309,6 +3322,7 @@ mod tests {
             git: None,
             usage: None,
             context_used_percent: None,
+            background_terminals: None,
             subscription: None,
             activity: None,
             model: None,

@@ -274,6 +274,8 @@ impl MuxDockApp {
             }
             Action::Refresh => {
                 if let Some(connection) = self.shared_projects.selected() {
+                    self.shared_projects.error = None;
+                    self.shared_projects.busy = true;
                     return Task::perform(
                         async move { connection.refresh().await.map(|()| ApiResult::Ok) },
                         |result| Message::SharedProject(Action::Completed(result)),
@@ -322,16 +324,13 @@ impl MuxDockApp {
                             .as_ref()
                             .and_then(|session| session.project_share.as_ref())
                         {
-                            if project.offline() {
-                                project.connection.retry_connection();
-                            } else {
-                                project.reclaim_now();
-                            }
+                            project.retry_now();
                         }
                         self.shared_projects.window = None;
                         return self.focus_session(index);
                     }
                     self.shared_projects.busy = true;
+                    self.shared_projects.error = None;
                     return Task::perform(
                         async move { connection.attach(session).await },
                         |result| Message::SharedProject(Action::Attached(result)),
@@ -391,7 +390,9 @@ impl MuxDockApp {
                 self.shared_projects.busy = false;
                 match result {
                     Ok(attached) => self.install_shared_project_terminal(&attached),
-                    Err(error) => self.shared_projects.error = Some(error),
+                    Err(error) => {
+                        self.shared_projects.error = Some(format!("打开会话失败：{error}"));
+                    }
                 }
             }
             Action::Revive(session_idx) => return self.revive_shared_project_tab(session_idx),
@@ -624,7 +625,15 @@ impl MuxDockApp {
             right: layout.padding_md(),
             ..Padding::ZERO
         };
-        let header = container(header).padding(scrollbar_inset);
+        // The session buttons can be well below the invite form. Keep the
+        // result visible even when the user scrolled down to click Open.
+        let mut heading = column![header].spacing(layout.padding_sm());
+        if let Some(error) = &state.error {
+            heading = heading.push(error_text(error.clone(), theme, layout));
+        } else if state.busy {
+            heading = heading.push(text("正在等待主机响应…").size(layout.text_size_sm()));
+        }
+        let header = container(heading).padding(scrollbar_inset);
         let body = container(sections)
             .width(Length::Fill)
             .padding(scrollbar_inset);
@@ -665,7 +674,7 @@ fn join_section<'a>(
     .padding([layout.padding_sm(), layout.padding_lg()])
     .style(primary_button_style(theme, layout))
     .on_press_maybe((!state.busy).then_some(Message::SharedProject(Action::Join)));
-    let mut section = column![
+    column![
         section_label("加入工程", theme, layout),
         row![
             styled_input(
@@ -684,11 +693,8 @@ fn join_section<'a>(
         .align_y(Alignment::Center)
         .spacing(layout.padding_sm()),
     ]
-    .spacing(layout.padding_sm());
-    if let Some(error) = &state.error {
-        section = section.push(error_text(error.clone(), theme, layout));
-    }
-    section.into()
+    .spacing(layout.padding_sm())
+    .into()
 }
 
 /// Creating a project is a server and browser task, so someone who opens this
@@ -893,7 +899,7 @@ fn connection_section<'a>(
             filter("全部会话", false),
             compact_button("刷新", layout)
                 .style(secondary_button_style(theme, layout))
-                .on_press(Message::SharedProject(Action::Refresh)),
+                .on_press_maybe((!state.busy).then_some(Message::SharedProject(Action::Refresh))),
         ]
         .align_y(Alignment::Center)
         .spacing(layout.padding_sm()),

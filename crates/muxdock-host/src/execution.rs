@@ -57,6 +57,14 @@ impl HostService {
         }
         let reply = ipc(&descriptor.endpoint, request).await?;
         if let RunnerReply::Error { code, message } = reply {
+            if code == "snapshot_error" {
+                // A failed export is different from a runner still starting.
+                // The runner returns a validation reason, never terminal data.
+                return Err(error(
+                    ErrorCode::Internal,
+                    format!("主机无法生成终端快照（{message}）"),
+                ));
+            }
             return Err(error(
                 if code.contains("stale") || code.contains("lease") {
                     ErrorCode::Conflict
@@ -413,16 +421,18 @@ impl HostService {
         run: &str,
         record: &SessionRecord,
     ) -> Result<(u64, SnapshotPayload), ApiError> {
-        if let Ok(RunnerReply::CompressedSnapshot { snapshot }) = self
+        match self
             .runner(session, RunnerCommand::CompressedSnapshot)
             .await
         {
-            return checked_bootstrap(snapshot);
+            Ok(RunnerReply::CompressedSnapshot { snapshot }) => return checked_bootstrap(snapshot),
+            Err(err) if err.code == ErrorCode::Internal => return Err(err),
+            _ => {}
         }
-        if let Ok(RunnerReply::Snapshot { snapshot }) =
-            self.runner(session, RunnerCommand::Snapshot).await
-        {
-            return compressed_bootstrap(&snapshot);
+        match self.runner(session, RunnerCommand::Snapshot).await {
+            Ok(RunnerReply::Snapshot { snapshot }) => return compressed_bootstrap(&snapshot),
+            Err(err) if err.code == ErrorCode::Internal => return Err(err),
+            _ => {}
         }
         if !matches!(
             record.dto.status,

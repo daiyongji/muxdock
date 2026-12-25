@@ -1477,15 +1477,14 @@ pub fn parse_usage_api_response(body: &str) -> SubscriptionUsage {
     }
 }
 
-/// Read a usage bucket's `resets_at` as UTC epoch seconds. Accepts an ISO-8601
-/// string (reusing [`parse_iso_timestamp`]) or a JSON number (epoch secs, or
-/// millis if it looks like ms). `None` when absent/null/unparseable.
+/// Read a usage bucket's `resets_at` as UTC epoch seconds. The usage API
+/// sends RFC 3339 offsets even when it omits fractional seconds. Numeric
+/// timestamps may be in seconds or milliseconds.
 #[cfg(feature = "balance")]
 fn bucket_resets_at(v: &serde_json::Value, key: &str) -> Option<i64> {
     let raw = v.get(key)?.get("resets_at")?;
     if let Some(s) = raw.as_str() {
-        let st = parse_iso_timestamp(s)?;
-        return i64::try_from(st.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok();
+        return Some(chrono::DateTime::parse_from_rfc3339(s).ok()?.timestamp());
     }
     if let Some(n) = raw.as_i64() {
         return Some(if n > 10_000_000_000 { n / 1000 } else { n });
@@ -2617,6 +2616,17 @@ mod tests {
         let u = parse_usage_api_response(body);
         assert_eq!(u.five_hour_pct, Some(68.0));
         assert_eq!(u.week_pct, Some(31.5));
+        assert_eq!(u.five_hour_resets_at, Some(1_782_298_800));
+        assert_eq!(u.week_resets_at, Some(1_782_777_600));
+    }
+
+    #[cfg(feature = "balance")]
+    #[test]
+    fn usage_api_reset_offsets_with_and_without_fractional_seconds() {
+        let body = r#"{"five_hour":{"utilization":68.0,"resets_at":"2026-06-24T11:00:00+00:00"},
+                       "seven_day":{"utilization":31.5,"resets_at":"2026-06-30T08:00:00.123456+08:00"}}"#;
+        let u = parse_usage_api_response(body);
+        assert_eq!(u.five_hour_pct, Some(68.0));
         assert_eq!(u.five_hour_resets_at, Some(1_782_298_800));
         assert_eq!(u.week_resets_at, Some(1_782_777_600));
     }

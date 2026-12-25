@@ -259,6 +259,118 @@ async fn setup() -> (TcpListener, String, KeyPair, String, KeyPair) {
 }
 
 #[tokio::test]
+async fn motion_leaves_space_for_ordered_paste_and_enter_until_host_replies() {
+    fn ordered_input(i: usize) -> Vec<u8> {
+        match i {
+            0 => b"\x1b[200~hello\x1b[201~".to_vec(),
+            1 => vec![b'\r'],
+            _ => vec![b'k'],
+        }
+    }
+
+    let (listener, endpoint, host, public, device) = setup().await;
+    let (release, wait) = oneshot::channel();
+    let (filled, ready) = oneshot::channel();
+    let motion_count = MAX_PENDING_REQUESTS - MOTION_HEADROOM;
+    let server = tokio::spawn(async move {
+        let (mut socket, mut channel) = server_handshake(listener, host).await;
+        let mut ids = Vec::new();
+        for _ in 0..motion_count {
+            ids.push(server_request(&mut socket, &mut channel).await.id);
+        }
+        filled.send(()).unwrap();
+        for i in 0..MOTION_HEADROOM {
+            let req = server_request(&mut socket, &mut channel).await;
+            let Command::Input { bytes, .. } = req.command else {
+                unreachable!()
+            };
+            assert_eq!(bytes, ordered_input(i));
+            ids.push(req.id);
+        }
+        wait.await.unwrap();
+        for id in ids {
+            server_reply(&mut socket, &mut channel, id, ApiResult::Ok).await;
+        }
+        let last = server_request(&mut socket, &mut channel).await;
+        assert!(matches!(last.command, Command::Input { bytes, .. } if bytes == b"after"));
+        // Disconnect before the reply. This is an unknown outcome.
+    });
+    let client = connect_endpoint(&endpoint, &public, &device, ClientOptions::default())
+        .await
+        .unwrap();
+    let submit = |bytes: Vec<u8>, traffic| {
+        client
+            .handle
+            .try_terminal(
+                Command::Input {
+                    session_id: "11".repeat(32),
+                    run_id: "22".repeat(32),
+                    control_generation: 1,
+                    bytes,
+                },
+                traffic,
+            )
+            .unwrap()
+    };
+    timeout(Duration::from_secs(10), async {
+        let mut replies: Vec<_> = (0..motion_count)
+            .map(|_| submit(b"\x1b[<35;1;1M".to_vec(), TerminalTraffic::Motion))
+            .collect();
+        ready.await.unwrap();
+        let motion = submit(vec![b'm'], TerminalTraffic::Motion);
+        assert!(matches!(motion.await, Ok(TerminalReply::Busy)));
+        for i in 0..MOTION_HEADROOM {
+            replies.push(submit(ordered_input(i), TerminalTraffic::Ordered));
+        }
+        let overflow = submit(vec![b'x'], TerminalTraffic::Ordered);
+        assert!(matches!(overflow.await, Ok(TerminalReply::Busy)));
+        release.send(()).unwrap();
+        for reply in replies {
+            assert!(matches!(reply.await, Ok(TerminalReply::Host(Ok(())))));
+        }
+        assert!(
+            submit(b"after".to_vec(), TerminalTraffic::Ordered)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn motion_cannot_fill_the_local_command_queue() {
+    let (sender, _receiver) = mpsc::channel(COMMAND_CAPACITY);
+    let handle = ClientHandle {
+        sender,
+        request_timeout: Duration::from_secs(1),
+        connection_id: "test-connection".into(),
+    };
+    let mut pending = Vec::new();
+    for _ in 0..COMMAND_CAPACITY - MOTION_HEADROOM {
+        pending.push(
+            handle
+                .try_terminal(Command::ListProjects, TerminalTraffic::Motion)
+                .unwrap(),
+        );
+    }
+    assert!(
+        handle
+            .try_terminal(Command::ListProjects, TerminalTraffic::Motion)
+            .is_err()
+    );
+    for _ in 0..MOTION_HEADROOM {
+        pending.push(
+            handle
+                .try_terminal(Command::ListProjects, TerminalTraffic::Ordered)
+                .unwrap(),
+        );
+    }
+    assert_eq!(pending.len(), COMMAND_CAPACITY);
+}
+
+#[tokio::test]
 async fn encrypted_requests_correlate_out_of_order_and_unknown_ids_do_not_take_replies() {
     let (listener, endpoint, host, public, device) = setup().await;
     let server = tokio::spawn(async move {

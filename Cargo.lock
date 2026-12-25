@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -3624,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-broker"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "axum",
  "bytes",
@@ -3643,8 +3643,9 @@ dependencies = [
 
 [[package]]
 name = "muxdock-core"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
+ "chrono",
  "dirs 7.0.0",
  "muxdock-share-proto",
  "reqwest 0.13.5",
@@ -3656,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-helper"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "dirs 7.0.0",
  "muxdock-core",
@@ -3668,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-helper-proto"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "serde",
  "serde_json",
@@ -3676,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-host"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "futures-util",
  "hex",
@@ -3702,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-platform"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "bytemuck",
  "cargo-packager-updater",
@@ -3714,6 +3715,7 @@ dependencies = [
  "getrandom 0.4.3",
  "keyring",
  "mimalloc",
+ "minisign-verify",
  "muxdock-core",
  "muxdock-helper-proto",
  "muxdock-render",
@@ -3743,11 +3745,11 @@ dependencies = [
 
 [[package]]
 name = "muxdock-preview"
-version = "0.1.41"
+version = "0.1.42"
 
 [[package]]
 name = "muxdock-project-client"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "futures-util",
  "muxdock-project-proto",
@@ -3760,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-project-proto"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3778,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-render"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "bytemuck",
  "core-foundation 0.9.4",
@@ -3796,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-session-runner"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.3",
@@ -3812,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-share-proto"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -3828,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-theme"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "dirs 7.0.0",
  "serde",
@@ -3837,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-ui"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "iced",
  "iced_wgpu",
@@ -3851,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "muxdock-web-core"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "axum",
  "futures-util",
@@ -8513,7 +8515,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "flate2",
  "muxdock-helper-proto",

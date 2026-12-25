@@ -1750,6 +1750,10 @@ mod tests {
                 "enter",
                 b"\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_".as_slice(),
             ),
+            (
+                "ctrl-/",
+                b"\x1b[191;53;47;1;8;1_\x1b[191;53;47;0;8;1_".as_slice(),
+            ),
         ] {
             let frame = joiner.send_named_key(name, 0).unwrap();
             let envelope = sealed::decode(&frame).unwrap();
@@ -1779,6 +1783,12 @@ mod tests {
             },
         );
         joiner.handle_binary(&output).unwrap();
+        let frame = joiner.send_named_key("ctrl-/", 8).unwrap();
+        let envelope = sealed::decode(&frame).unwrap();
+        assert!(matches!(
+            sealed::open(&room_key, sid, Recipient::Host, &mut host_tracker, &envelope).unwrap(),
+            SealedPayloadV1::ViewerInput { bytes } if bytes == b"\x1f"
+        ));
         let frame = joiner.send_named_key("arrow-down", 0).unwrap();
         let envelope = sealed::decode(&frame).unwrap();
         assert!(matches!(

@@ -394,9 +394,40 @@ fn looks_like_uuid(s: &[u8]) -> bool {
     true
 }
 
+/// How a UUID-shaped run ends in the scan buffer.
+enum UuidEnd {
+    /// Followed by a separator: a UUID standing on its own.
+    Free,
+    /// Followed by a name or path character: part of a longer token.
+    Joined,
+    /// At the end of the buffer: the next read decides.
+    Unknown,
+}
+
+fn uuid_end(bytes: &[u8], end: usize) -> UuidEnd {
+    let joins = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/' | b'\\');
+    match bytes.get(end) {
+        None => UuidEnd::Unknown,
+        Some(&c) if joins(c) => UuidEnd::Joined,
+        // `<uuid>.png` is a file name; `<uuid>.` ending a sentence is not.
+        Some(b'.') => match bytes.get(end + 1) {
+            None => UuidEnd::Unknown,
+            Some(c) if c.is_ascii_alphanumeric() => UuidEnd::Joined,
+            Some(_) => UuidEnd::Free,
+        },
+        Some(_) => UuidEnd::Free,
+    }
+}
+
 /// Find a 36-byte UUID in `buf`. Returns the first match; empty when
 /// nothing matches. Sliding-window scan — Claude's banner varies across
-/// versions, so the match is shape-only (no anchor / context required).
+/// versions, so the match is shape-only (no anchor / context required),
+/// except that a UUID inside a longer token is skipped (ADR-0298): a pasted
+/// `@.muxdock/upload/<uuid>-V6FPCOzb.png` was taken as the session id, and
+/// Enter-to-relaunch then resumed a conversation that never existed. A
+/// preceding letter or digit is allowed, because styled text follows an
+/// escape sequence whose final byte is a letter (`ESC[1m<uuid>`). A UUID at
+/// the end of the buffer waits for the next read.
 fn find_uuid(buf: &str) -> Option<String> {
     let bytes = buf.as_bytes();
     if bytes.len() < 36 {
@@ -404,15 +435,24 @@ fn find_uuid(buf: &str) -> Option<String> {
     }
     for i in 0..=bytes.len() - 36 {
         let win = &bytes[i..i + 36];
-        if looks_like_uuid(win) {
-            // Safe: looks_like_uuid passes only when every byte is ASCII.
-            #[allow(clippy::expect_used)]
-            return Some(
-                std::str::from_utf8(win)
-                    .expect("uuid window is ASCII by construction")
-                    .to_string(),
-            );
+        if !looks_like_uuid(win) {
+            continue;
         }
+        if i > 0 && matches!(bytes[i - 1], b'-' | b'_' | b'.' | b'/' | b'\\') {
+            continue;
+        }
+        match uuid_end(bytes, i + 36) {
+            UuidEnd::Joined => continue,
+            UuidEnd::Unknown => return None,
+            UuidEnd::Free => {}
+        }
+        // Safe: looks_like_uuid passes only when every byte is ASCII.
+        #[allow(clippy::expect_used)]
+        return Some(
+            std::str::from_utf8(win)
+                .expect("uuid window is ASCII by construction")
+                .to_string(),
+        );
     }
     None
 }
@@ -674,6 +714,56 @@ mod tests {
         // Now feed a *different* UUID; the adapter must ignore it.
         let later = "second deadbeef-cafe-feed-face-deadbeefcafe\n";
         assert!(a.parse_output(later.as_bytes()).is_none());
+        assert_eq!(
+            a.captured_session().id,
+            "12345678-1234-5678-9abc-1234567890ab"
+        );
+    }
+
+    #[test]
+    fn claude_code_skips_a_uuid_inside_a_file_name_or_path() {
+        // A pasted attachment named after a UUID is echoed in the input box.
+        let mut a = make_claude();
+        let echo = "> see @.muxdock/upload/0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0-V6FPCOzb.png\n";
+        assert!(a.parse_output(echo.as_bytes()).is_none());
+        for token in [
+            "/tmp/12345678-1234-5678-9abc-1234567890ab/out ",
+            "12345678-1234-5678-9abc-1234567890ab.jsonl ",
+            "req_12345678-1234-5678-9abc-1234567890ab ",
+            "12345678-1234-5678-9abc-1234567890ab_2 ",
+        ] {
+            assert!(a.parse_output(token.as_bytes()).is_none(), "{token}");
+        }
+        assert!(a.captured_session().id.is_empty());
+
+        // A UUID standing on its own is still taken, also when styled or
+        // ending a sentence.
+        let captured =
+            a.parse_output(b"session \x1b[1m12345678-1234-5678-9abc-1234567890ab\x1b[0m.\n");
+        assert_eq!(
+            captured.map(|m| m.id.as_str()),
+            Some("12345678-1234-5678-9abc-1234567890ab")
+        );
+    }
+
+    #[test]
+    fn claude_code_waits_for_the_byte_after_a_uuid() {
+        // The read ends right after the UUID; the next read shows it is the
+        // start of a file name.
+        let mut a = make_claude();
+        assert!(
+            a.parse_output(b"@.muxdock/upload/x 0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0")
+                .is_none()
+        );
+        assert!(a.parse_output(b"-V6FPCOzb.png\n").is_none());
+        assert!(a.captured_session().id.is_empty());
+
+        let mut a = make_claude();
+        assert!(
+            a.parse_output(b"id 12345678-1234-5678-9abc-1234567890ab")
+                .is_none()
+        );
+        assert!(a.parse_output(b"\r\n").is_some());
         assert_eq!(
             a.captured_session().id,
             "12345678-1234-5678-9abc-1234567890ab"

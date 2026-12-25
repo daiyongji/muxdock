@@ -3,7 +3,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use muxdock_core::MutexExt;
 use muxdock_platform::SecretStore;
-use muxdock_project_client::{ClientConnection, ClientHandle, ClientOptions, connect_endpoint};
+use muxdock_project_client::{
+    ClientConnection, ClientHandle, ClientOptions, TerminalReply, TerminalResponse,
+    TerminalTraffic, connect_endpoint,
+};
 use muxdock_project_proto::{
     api::{
         ApiError, ApiResult, Command, ErrorCode, Event, ParticipantDto, ParticipantRole,
@@ -118,11 +121,88 @@ pub struct Attachment {
     pub run_id: String,
     runtime: Mutex<Option<Arc<TerminalRuntime>>>,
     sequence: Mutex<u64>,
-    ready: AtomicBool,
+    sync: Mutex<ScreenSync>,
     closed: AtomicBool,
     changed: Notify,
     /// Sizes this tab asks the Host for, one at a time (ADR-0295).
     resizes: Mutex<ResizeQueue>,
+    motion: Mutex<MotionQueue>,
+}
+
+/// Mouse positions are replaceable only within one run, connection and
+/// control generation. The attachment itself identifies the run.
+#[derive(Clone, PartialEq, Eq)]
+struct InputLease {
+    connection: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct MotionQueue {
+    active: Option<InputLease>,
+    latest: Option<Vec<u8>>,
+}
+
+impl MotionQueue {
+    fn offer(&mut self, lease: &InputLease, bytes: &[u8]) -> bool {
+        if self.active.as_ref() == Some(lease) {
+            self.latest = Some(bytes.to_vec());
+            return false;
+        }
+        self.active = Some(lease.clone());
+        self.latest = None;
+        true
+    }
+
+    fn finish(&mut self, lease: &InputLease, confirmed: bool) -> Option<Vec<u8>> {
+        if self.active.as_ref() != Some(lease) {
+            return None;
+        }
+        let next = self.latest.take().filter(|_| confirmed);
+        if next.is_none() {
+            self.active = None;
+        }
+        next
+    }
+}
+
+/// The project socket can be online before a specific tab has a usable
+/// screen. Input is safe only after the exact run's bootstrap (ADR-0302).
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenSync {
+    Waiting,
+    Requesting(String),
+    Failed(String),
+    Ready,
+}
+
+impl Attachment {
+    fn ready(&self) -> bool {
+        *self.sync.lock_or_recover() == ScreenSync::Ready
+    }
+
+    fn begin_retry(&self, connection_id: &str) -> Option<Command> {
+        let mut sync = self.sync.lock_or_recover();
+        if self.closed.load(Ordering::SeqCst)
+            || !matches!(*sync, ScreenSync::Waiting | ScreenSync::Failed(_))
+        {
+            return None;
+        }
+        *sync = ScreenSync::Requesting(connection_id.to_owned());
+        drop(sync);
+        Some(Command::Attach {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+        })
+    }
+
+    fn fail_retry(&self, connection_id: &str, reason: String) {
+        let mut sync = self.sync.lock_or_recover();
+        // A late answer cannot invalidate a restored screen or a new connection.
+        if matches!(&*sync, ScreenSync::Requesting(id) if id == connection_id) {
+            *sync = ScreenSync::Failed(reason);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -162,15 +242,26 @@ impl ProjectTerminal {
     pub fn can_input(&self) -> bool {
         self.connection.input_generation(&self.attachment).is_some()
     }
+
+    pub fn mouse_motion(&self, bytes: &[u8]) {
+        let mut queue = self.attachment.motion.lock_or_recover();
+        let Some(lease) = self.connection.input_lease(&self.attachment) else {
+            return;
+        };
+        if queue.offer(&lease, bytes) {
+            self.connection
+                .send_motion(&self.attachment, &mut queue, lease, bytes.to_vec());
+        }
+    }
     /// Short status after the tab title, so the session name stays readable;
     /// the full state is in the footer notice and the tab's hover text.
     pub fn suffix(&self) -> &'static str {
         let snapshot = self.connection.snapshot();
-        if let Some(session) = snapshot
+        let current = snapshot
             .sessions
             .iter()
-            .find(|session| session.session_id == self.session_id())
-        {
+            .find(|session| session.session_id == self.session_id());
+        if let Some(session) = current {
             if session.run_id != self.run_id() {
                 return " [共享·旧运行]";
             }
@@ -185,8 +276,24 @@ impl ProjectTerminal {
             " [共享·断线]"
         } else if snapshot.error.is_some() {
             " [共享·出错]"
+        } else if !self.attachment.ready() {
+            if matches!(
+                *self.attachment.sync.lock_or_recover(),
+                ScreenSync::Failed(_)
+            ) {
+                " [共享·同步失败]"
+            } else {
+                " [共享·同步中]"
+            }
         } else if self.can_input() {
             " [共享·控制]"
+        } else if let (Some(session), Some(me), Some(id)) = (
+            current,
+            snapshot.participant.as_ref(),
+            snapshot.connection_id.as_deref(),
+        ) && reclaim_wanted(&me.participant_id, id, session, self.run_id())
+        {
+            " [共享·待取回控制]"
         } else {
             " [共享·旁观]"
         }
@@ -199,6 +306,21 @@ impl ProjectTerminal {
         }
         let snapshot = self.connection.snapshot();
         project_notice(&snapshot, self.session_id(), self.run_id())
+            .or_else(|| match &*self.attachment.sync.lock_or_recover() {
+                ScreenSync::Ready => None,
+                ScreenSync::Failed(reason) => Some((
+                    format!("未能恢复终端画面：{reason}。按 Enter 重试，不会重启会话。"),
+                    muxdock_ui::FooterTone::Error,
+                )),
+                ScreenSync::Waiting => Some((
+                    "终端画面尚未同步，按 Enter 重试。".into(),
+                    muxdock_ui::FooterTone::Warning,
+                )),
+                ScreenSync::Requesting(_) => Some((
+                    "正在同步终端画面，暂时无法输入。".into(),
+                    muxdock_ui::FooterTone::Quiet,
+                )),
+            })
             .or_else(|| {
                 self.watching()
                     .then(|| watching_notice(&snapshot, self.session_id()))
@@ -264,12 +386,19 @@ impl ProjectTerminal {
     }
     /// Online and showing the session, but this tab may not type. Keys
     /// typed here would be dropped, so the tab says why (ADR-0235).
-    pub fn watching(&self) -> bool {
-        !self.offline() && self.attachment.ready.load(Ordering::SeqCst) && !self.can_input()
+    fn watching(&self) -> bool {
+        !self.offline() && self.attachment.ready() && !self.can_input()
     }
-    /// Ask for this tab's control back now (Enter, or 打开 on this tab),
-    /// even if the same request was already sent for this generation.
-    pub fn reclaim_now(&self) {
+    /// Enter and 打开 both recover this tab without replacing its run.
+    pub fn retry_now(&self) {
+        if self.offline() {
+            self.connection.retry_connection();
+            return;
+        }
+        if !self.attachment.ready() {
+            self.connection.reattach(&self.attachment);
+            return;
+        }
         self.connection
             .reclaims
             .lock_or_recover()
@@ -588,6 +717,8 @@ enum TerminalOperation {
 
 /// How a keystroke or resize failed.
 enum TerminalFailure<'a> {
+    /// Locally rejected after enqueue, before writing to the socket.
+    Busy,
     /// The local send queue refused it; it never left this computer.
     NotSent(&'a ApiError),
     /// The Host answered with an error.
@@ -602,6 +733,7 @@ fn terminal_failure_text(operation: TerminalOperation, failure: &TerminalFailure
         TerminalOperation::Resize => "终端大小调整",
     };
     match failure {
+        TerminalFailure::Busy => format!("共享工程请求过多，这次{what}没有发出，请稍后重试"),
         TerminalFailure::NotSent(error) if error.code == ErrorCode::Unavailable => {
             format!("连接正忙，这次{what}没有发出")
         }
@@ -665,7 +797,7 @@ fn record_terminal_outcome(
 impl Drop for ProjectTerminal {
     fn drop(&mut self) {
         self.attachment.closed.store(true, Ordering::SeqCst);
-        self.attachment.ready.store(false, Ordering::SeqCst);
+        *self.attachment.sync.lock_or_recover() = ScreenSync::Waiting;
         let key = attachment_key(self.session_id(), self.run_id());
         self.connection.attachments.lock_or_recover().remove(&key);
         self.connection.reclaims.lock_or_recover().remove(&key);
@@ -674,10 +806,13 @@ impl Drop for ProjectTerminal {
             .lock_or_recover()
             .terminal_errors
             .remove(&key);
-        let _ = self.connection.send_unqueued(Command::Detach {
-            session_id: self.session_id().into(),
-            run_id: self.run_id().into(),
-        });
+        let _ = self.connection.send_unqueued(
+            Command::Detach {
+                session_id: self.session_id().into(),
+                run_id: self.run_id().into(),
+            },
+            None,
+        );
     }
 }
 
@@ -698,24 +833,31 @@ impl Write for ProjectWriter {
         let connection = self.connection.upgrade().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "shared project disconnected")
         })?;
-        let generation = connection
-            .input_generation(&self.attachment)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "shared project is read-only or disconnected",
-                )
-            })?;
+        let lease = connection.input_lease(&self.attachment).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared project is read-only or disconnected",
+            )
+        })?;
         let len = bytes.len().min(muxdock_project_proto::INPUT_MAX_BYTES);
         if len == 0 {
             return Ok(0);
         }
-        connection.send_unqueued(Command::Input {
-            session_id: self.attachment.session_id.clone(),
-            run_id: self.attachment.run_id.clone(),
-            control_generation: generation,
-            bytes: bytes[..len].to_vec(),
-        })?;
+        // Serialize submission with the motion worker. A deferred drag must
+        // never follow its button release, a paste, or the next key.
+        let mut motion = self.attachment.motion.lock_or_recover();
+        motion.latest = None;
+        let result = connection.send_unqueued(
+            Command::Input {
+                session_id: self.attachment.session_id.clone(),
+                run_id: self.attachment.run_id.clone(),
+                control_generation: lease.generation,
+                bytes: bytes[..len].to_vec(),
+            },
+            Some(&lease.connection),
+        );
+        drop(motion);
+        result?;
         Ok(len)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -781,7 +923,20 @@ impl ProjectConnection {
         self.state.lock_or_recover().clone()
     }
     fn input_generation(&self, attachment: &Attachment) -> Option<u64> {
-        if !attachment.ready.load(Ordering::SeqCst) || attachment.closed.load(Ordering::SeqCst) {
+        self.with_input_lease(attachment, |_, generation| generation)
+    }
+    fn input_lease(&self, attachment: &Attachment) -> Option<InputLease> {
+        self.with_input_lease(attachment, |connection, generation| InputLease {
+            connection: connection.to_owned(),
+            generation,
+        })
+    }
+    fn with_input_lease<T>(
+        &self,
+        attachment: &Attachment,
+        read: impl FnOnce(&str, u64) -> T,
+    ) -> Option<T> {
+        if !attachment.ready() || attachment.closed.load(Ordering::SeqCst) {
             return None;
         }
         let state = self.state.lock_or_recover();
@@ -790,14 +945,64 @@ impl ProjectConnection {
             .sessions
             .iter()
             .find(|s| s.session_id == attachment.session_id)?;
+        let connection = state.connection_id.as_deref()?;
         input_allowed(
             state.online,
             &actor.participant_id,
             session,
             &attachment.run_id,
-            state.connection_id.as_deref()?,
+            connection,
         )
-        .then_some(session.control_generation)
+        .then(|| read(connection, session.control_generation))
+    }
+
+    /// Caller holds the per-tab motion lock through nonblocking submission.
+    /// Motion never sets or clears the footer for a deliberate input.
+    fn send_motion(
+        self: &Arc<Self>,
+        attachment: &Arc<Attachment>,
+        queue: &mut MotionQueue,
+        lease: InputLease,
+        bytes: Vec<u8>,
+    ) {
+        let response = self
+            .handle
+            .lock_or_recover()
+            .as_ref()
+            .filter(|handle| handle.connection_id() == lease.connection)
+            .and_then(|handle| {
+                handle
+                    .try_terminal(
+                        Command::Input {
+                            session_id: attachment.session_id.clone(),
+                            run_id: attachment.run_id.clone(),
+                            control_generation: lease.generation,
+                            bytes,
+                        },
+                        TerminalTraffic::Motion,
+                    )
+                    .ok()
+            });
+        let Some(response) = response else {
+            queue.finish(&lease, false);
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let tab = Arc::downgrade(attachment);
+        self.executor.spawn(async move {
+            let confirmed = matches!(
+                tokio::time::timeout(TERMINAL_REPLY_TIMEOUT, response).await,
+                Ok(Ok(TerminalReply::Host(Ok(()))))
+            );
+            let (Some(connection), Some(attachment)) = (weak.upgrade(), tab.upgrade()) else {
+                return;
+            };
+            let mut queue = attachment.motion.lock_or_recover();
+            let current = confirmed && connection.input_lease(&attachment).as_ref() == Some(&lease);
+            if let Some(next) = queue.finish(&lease, current) {
+                connection.send_motion(&attachment, &mut queue, lease, next);
+            }
+        });
     }
     pub async fn request(&self, command: Command) -> Result<ApiResult, String> {
         self.request_api(command)
@@ -815,8 +1020,17 @@ impl ProjectConnection {
             })?;
         handle.request(command).await
     }
-    fn send_unqueued(self: &Arc<Self>, command: Command) -> io::Result<()> {
-        let Some(handle) = self.handle.lock_or_recover().clone() else {
+    fn send_unqueued(
+        self: &Arc<Self>,
+        command: Command,
+        expected_connection: Option<&str>,
+    ) -> io::Result<()> {
+        let Some(handle) = self
+            .handle
+            .lock_or_recover()
+            .clone()
+            .filter(|handle| expected_connection.is_none_or(|id| handle.connection_id() == id))
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "shared project disconnected",
@@ -841,7 +1055,7 @@ impl ProjectConnection {
             connection_id: handle.connection_id().to_owned(),
             sequence: self.sent_operations.fetch_add(1, Ordering::SeqCst),
         };
-        let response = match handle.try_request(command) {
+        let response = match handle.try_terminal(command, TerminalTraffic::Ordered) {
             Ok(response) => response,
             Err(error) => {
                 if let Some((operation, key)) = &tab {
@@ -860,8 +1074,9 @@ impl ProjectConnection {
                 return;
             };
             let failure = match &reply {
-                Ok(Ok(Ok(_))) => None,
-                Ok(Ok(Err(error))) => Some(TerminalFailure::Refused(error)),
+                Ok(Ok(TerminalReply::Host(Ok(())))) => None,
+                Ok(Ok(TerminalReply::Host(Err(error)))) => Some(TerminalFailure::Refused(error)),
+                Ok(Ok(TerminalReply::Busy)) => Some(TerminalFailure::Busy),
                 Ok(Err(_)) | Err(_) => Some(TerminalFailure::Unconfirmed),
             };
             if let Some(connection) = weak.upgrade() {
@@ -917,8 +1132,15 @@ impl ProjectConnection {
                 let (outcome, failure) = match response {
                     Ok(response) => {
                         match tokio::time::timeout(TERMINAL_REPLY_TIMEOUT, response).await {
-                            Ok(Ok(Ok(_))) => (ResizeOutcome::Confirmed, None),
-                            Ok(Ok(Err(error))) => (
+                            Ok(Ok(TerminalReply::Host(Ok(())))) => (ResizeOutcome::Confirmed, None),
+                            Ok(Ok(TerminalReply::Busy)) => (
+                                ResizeOutcome::Refused,
+                                Some(terminal_failure_text(
+                                    TerminalOperation::Resize,
+                                    &TerminalFailure::Busy,
+                                )),
+                            ),
+                            Ok(Ok(TerminalReply::Host(Err(error)))) => (
                                 ResizeOutcome::Refused,
                                 Some(terminal_failure_text(
                                     TerminalOperation::Resize,
@@ -961,14 +1183,10 @@ impl ProjectConnection {
     /// Queue one resize on the current connection without waiting for it.
     /// `None` when offline; otherwise its place in the send order and the
     /// Host's answer, or why the local queue refused it.
-    #[allow(clippy::type_complexity)]
     fn dispatch_resize(
         &self,
         command: Command,
-    ) -> Option<(
-        SentOperation,
-        Result<tokio::sync::oneshot::Receiver<Result<ApiResult, ApiError>>, ApiError>,
-    )> {
+    ) -> Option<(SentOperation, Result<TerminalResponse, ApiError>)> {
         // The handle stays here: holding a clone while the answer is on its
         // way would keep a closed connection's worker alive.
         let handle = self.handle.lock_or_recover().clone()?;
@@ -976,7 +1194,7 @@ impl ProjectConnection {
             connection_id: handle.connection_id().to_owned(),
             sequence: self.sent_operations.fetch_add(1, Ordering::SeqCst),
         };
-        Some((sent, handle.try_request(command)))
+        Some((sent, handle.try_terminal(command, TerminalTraffic::Ordered)))
     }
     /// Apply one keystroke or resize outcome and redraw: at once when the
     /// footer changed, and again when a failure's footer line expires.
@@ -1024,16 +1242,62 @@ impl ProjectConnection {
         crate::redraw_signal::notify();
         Ok(())
     }
+    /// Keep the existing runtime and tab. Queue once on the current socket
+    /// and leave the event loop free to deliver the bootstrap while we wait.
+    fn reattach(self: &Arc<Self>, attachment: &Arc<Attachment>) {
+        let Some(handle) = self.handle.lock_or_recover().clone() else {
+            return;
+        };
+        if !self.state.lock_or_recover().sessions.iter().any(|session| {
+            session.session_id == attachment.session_id
+                && session.run_id == attachment.run_id
+                && session.status == SessionStatus::Running
+        }) {
+            return;
+        }
+        let id = handle.connection_id().to_owned();
+        let Some(command) = attachment.begin_retry(&id) else {
+            return;
+        };
+        let response = handle.try_request(command);
+        let attachment = Arc::clone(attachment);
+        self.executor.spawn(async move {
+            let pending = async {
+                let reply = response
+                    .map_err(|e| e.message)?
+                    .await
+                    .map_err(|_| "共享工程连接已断开".to_owned())?
+                    .map_err(|e| e.message)?;
+                if !matches!(reply, ApiResult::Ok) {
+                    return Err("主机未确认打开请求".to_owned());
+                }
+                let notified = attachment.changed.notified();
+                if !attachment.ready() {
+                    notified.await;
+                }
+                Ok(())
+            };
+            if let Err(reason) = tokio::time::timeout(TERMINAL_REPLY_TIMEOUT, pending)
+                .await
+                .unwrap_or_else(|_| Err("等待主机画面超时".into()))
+            {
+                attachment.fail_retry(&id, reason);
+                crate::redraw_signal::notify();
+            }
+        });
+    }
+
     pub async fn attach(self: &Arc<Self>, session: SessionDto) -> Result<Attached, String> {
         let attachment = Arc::new(Attachment {
             session_id: session.session_id.clone(),
             run_id: session.run_id.clone(),
             runtime: Mutex::new(None),
             sequence: Mutex::new(0),
-            ready: AtomicBool::new(false),
+            sync: Mutex::new(ScreenSync::Waiting),
             closed: AtomicBool::new(false),
             changed: Notify::new(),
             resizes: Mutex::new(ResizeQueue::default()),
+            motion: Mutex::default(),
         });
         let key = attachment_key(&session.session_id, &session.run_id);
         self.attachments
@@ -1043,7 +1307,11 @@ impl ProjectConnection {
             attach_when_ready(
                 &session.session_id,
                 &session.run_id,
-                60,
+                if session.status == SessionStatus::Starting {
+                    60
+                } else {
+                    3
+                },
                 Duration::from_millis(500),
                 |command| async {
                     if self.snapshot().sessions.iter().any(|current| {
@@ -1061,7 +1329,9 @@ impl ProjectConnection {
             loop {
                 let notified = attachment.changed.notified();
                 let runtime = attachment.runtime.lock_or_recover().clone();
-                if let Some(runtime) = runtime {
+                if let Some(runtime) = runtime
+                    && attachment.ready()
+                {
                     return Ok::<Attached, String>(Attached {
                         connection: Arc::clone(self),
                         attachment: Arc::clone(&attachment),
@@ -1074,14 +1344,17 @@ impl ProjectConnection {
         };
         let result = tokio::time::timeout(Duration::from_secs(30), result)
             .await
-            .map_err(|_| "shared terminal bootstrap timed out".to_owned())
+            .map_err(|_| "等待终端画面超时，请刷新后重试。原会话未被停止。".to_owned())
             .and_then(std::convert::identity);
         if result.is_err() {
             self.attachments.lock_or_recover().remove(&key);
-            let _ = self.send_unqueued(Command::Detach {
-                session_id: attachment.session_id.clone(),
-                run_id: attachment.run_id.clone(),
-            });
+            let _ = self.send_unqueued(
+                Command::Detach {
+                    session_id: attachment.session_id.clone(),
+                    run_id: attachment.run_id.clone(),
+                },
+                None,
+            );
         }
         result
     }
@@ -1132,7 +1405,7 @@ impl ProjectConnection {
         let mut sent = self.reclaims.lock_or_recover();
         attachments
             .iter()
-            .filter(|attachment| !attachment.closed.load(Ordering::SeqCst))
+            .filter(|attachment| attachment.ready() && !attachment.closed.load(Ordering::SeqCst))
             .filter_map(|attachment| {
                 let session = sessions
                     .iter()
@@ -1202,7 +1475,9 @@ impl ProjectConnection {
                     .get(&attachment_key(&session_id, &run_id))
                     .and_then(Weak::upgrade);
                 if let Some(attachment) = attachment {
-                    attachment.ready.store(false, Ordering::SeqCst);
+                    if attachment.ready() {
+                        *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
+                    }
                     let snapshot = snapshot
                         .decode()
                         .map_err(|_| "invalid terminal bootstrap")?;
@@ -1221,7 +1496,7 @@ impl ProjectConnection {
                     drop(current);
                     *seen = base.get();
                     drop(seen);
-                    attachment.ready.store(true, Ordering::SeqCst);
+                    *attachment.sync.lock_or_recover() = ScreenSync::Ready;
                     attachment.changed.notify_waiters();
                 }
             }
@@ -1247,7 +1522,7 @@ impl ProjectConnection {
             } => {
                 for attachment in self.live_attachments() {
                     if attachment.session_id == session_id && attachment.run_id == run_id {
-                        attachment.ready.store(false, Ordering::SeqCst);
+                        *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
                     }
                 }
                 return Ok(true);
@@ -1272,12 +1547,12 @@ impl ProjectConnection {
         let Some(attachment) = attachment else {
             return Ok(());
         };
-        if !attachment.ready.load(Ordering::SeqCst) {
+        if !attachment.ready() {
             return Err("terminal output arrived before bootstrap".into());
         }
         let mut seen = attachment.sequence.lock_or_recover();
         if seen.checked_add(1) != Some(sequence) {
-            attachment.ready.store(false, Ordering::SeqCst);
+            *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
             return Err("terminal sequence gap; reattaching".into());
         }
         if let Some(runtime) = attachment.runtime.lock_or_recover().as_ref() {
@@ -1530,7 +1805,10 @@ async fn maintain(
 ) {
     loop {
         while let Some(event) = client.events.recv().await {
-            let control_may_have_changed = matches!(event, Event::SessionChanged { .. });
+            let control_may_have_changed = matches!(
+                event,
+                Event::SessionChanged { .. } | Event::TerminalBootstrap { .. }
+            );
             match connection.apply_event(event) {
                 Ok(true) => {
                     let clone = Arc::clone(&connection);
@@ -1559,7 +1837,7 @@ async fn maintain(
             state.reconnecting = true;
         }
         for attachment in connection.live_attachments() {
-            attachment.ready.store(false, Ordering::SeqCst);
+            *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
         }
         crate::redraw_signal::notify();
         // Keep trying for as long as the network may come back (a laptop
@@ -1645,25 +1923,12 @@ async fn maintain(
         client = next;
         let _ = connection.refresh().await;
         for attachment in connection.live_attachments() {
-            // Reattach only the exact run that this tab originally mounted.
-            if connection.snapshot().sessions.iter().any(|s| {
-                s.session_id == attachment.session_id
-                    && s.run_id == attachment.run_id
-                    && s.status == SessionStatus::Running
-            }) {
-                let _ = client
-                    .handle
-                    .request(Command::Attach {
-                        session_id: attachment.session_id.clone(),
-                        run_id: attachment.run_id.clone(),
-                    })
-                    .await;
+            // A first open has its own attach task. Restore already-mounted tabs.
+            if attachment.runtime.lock_or_recover().is_some() {
+                connection.reattach(&attachment);
             }
         }
-        // Attach answers after any control the Host granted, so read the
-        // catalog again before deciding what is still ours to take back.
-        let _ = connection.refresh().await;
-        connection.reclaim_lost_control();
+        // A successful bootstrap or control change triggers reclaim above.
         let _ = save_credentials(secrets.as_ref(), &connection.recent, &credentials);
         crate::redraw_signal::notify();
     }
@@ -1960,10 +2225,11 @@ mod tests {
                     run_id: run_id.into(),
                     runtime: Mutex::new(Some(Arc::clone(&runtime))),
                     sequence: Mutex::new(0),
-                    ready: AtomicBool::new(true),
+                    sync: Mutex::new(ScreenSync::Ready),
                     closed: AtomicBool::new(false),
                     changed: Notify::new(),
                     resizes: Mutex::new(ResizeQueue::default()),
+                    motion: Mutex::default(),
                 }),
                 runtime,
                 session: SessionDto {
@@ -2100,6 +2366,81 @@ mod tests {
         assert!(state.terminal_errors.is_empty());
     }
 
+    #[test]
+    fn a_motion_burst_sends_only_the_first_and_latest_position() {
+        let mut queue = MotionQueue::default();
+        let lease = InputLease {
+            connection: "one".into(),
+            generation: 7,
+        };
+        assert!(queue.offer(&lease, b"first"));
+        for col in 0..1000 {
+            assert!(!queue.offer(&lease, format!("\x1b[<35;{col};1M").as_bytes()));
+        }
+        assert_eq!(queue.finish(&lease, true).unwrap(), b"\x1b[<35;999;1M");
+        assert!(!queue.offer(&lease, b"not replayed"));
+        assert!(queue.finish(&lease, false).is_none());
+        assert!(queue.offer(&lease, b"fresh"));
+    }
+
+    #[test]
+    fn a_motion_reply_cannot_advance_a_new_connection_or_control_generation() {
+        let old = InputLease {
+            connection: "one".into(),
+            generation: 7,
+        };
+        for new in [
+            InputLease {
+                connection: "two".into(),
+                generation: 7,
+            },
+            InputLease {
+                connection: "one".into(),
+                generation: 8,
+            },
+        ] {
+            let mut queue = MotionQueue::default();
+            assert!(queue.offer(&old, b"old"));
+            assert!(!queue.offer(&old, b"stale"));
+            assert!(queue.offer(&new, b"new"));
+            assert!(!queue.offer(&new, b"latest"));
+            assert!(queue.finish(&old, true).is_none());
+            assert_eq!(queue.finish(&new, true).unwrap(), b"latest");
+            assert!(queue.finish(&new, true).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_input_discards_deferred_motion_even_when_submission_fails() {
+        let connection = connection();
+        let attachment = attachment();
+        let lease = connection.input_lease(&attachment).unwrap();
+        let mut writer = ProjectWriter {
+            connection: Arc::downgrade(&connection),
+            attachment: Arc::clone(&attachment),
+        };
+        for bytes in [b"\r".as_slice(), b"\x1b[<0;2;3m", b"\x1b[200~text\x1b[201~"] {
+            assert!(attachment.motion.lock_or_recover().offer(&lease, b"first"));
+            assert!(
+                !attachment
+                    .motion
+                    .lock_or_recover()
+                    .offer(&lease, b"deferred")
+            );
+            assert!(
+                writer.write_all(bytes).is_err(),
+                "no socket in this fixture"
+            );
+            assert!(
+                attachment
+                    .motion
+                    .lock_or_recover()
+                    .finish(&lease, true)
+                    .is_none()
+            );
+        }
+    }
+
     /// ADR-0295: a window drag sent a resize per cell boundary, and the
     /// Host's redraws kept arriving after the drag ended.
     #[test]
@@ -2202,6 +2543,10 @@ mod tests {
 
     #[test]
     fn terminal_failure_texts_say_what_did_not_happen() {
+        assert_eq!(
+            terminal_failure_text(TerminalOperation::Input, &TerminalFailure::Busy),
+            "共享工程请求过多，这次输入没有发出，请稍后重试"
+        );
         let busy = ApiError {
             code: ErrorCode::Unavailable,
             message: "project connection is closed or busy".into(),
@@ -2400,10 +2745,11 @@ mod tests {
             run_id: "run-1".into(),
             runtime: Mutex::new(None),
             sequence: Mutex::new(5),
-            ready: AtomicBool::new(true),
+            sync: Mutex::new(ScreenSync::Ready),
             closed: AtomicBool::new(false),
             changed: Notify::new(),
             resizes: Mutex::new(ResizeQueue::default()),
+            motion: Mutex::default(),
         })
     }
     fn connection() -> Arc<ProjectConnection> {
@@ -2576,6 +2922,49 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn missing_screen_retries_the_same_run_without_input_or_duplicate_requests() {
+        let connection = connection();
+        let attachment = attachment();
+        let tab = ProjectTerminal {
+            connection: Arc::clone(&connection),
+            attachment: Arc::clone(&attachment),
+        };
+        connection.attachments.lock_or_recover().insert(
+            attachment_key("session-1", "run-1"),
+            Arc::downgrade(&attachment),
+        );
+        *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
+        assert!(tab.suffix().contains("同步中"));
+        assert!(!tab.watching());
+        assert!(!tab.can_input());
+        connection.state.lock_or_recover().sessions[0].controller_connection_id = None;
+        assert!(connection.pending_reclaims().is_empty());
+        assert!(matches!(
+            attachment.begin_retry("connection-1"),
+            Some(Command::Attach { session_id, run_id }) if session_id == "session-1" && run_id == "run-1"
+        ));
+        assert!(attachment.begin_retry("connection-1").is_none());
+        attachment.fail_retry("connection-1", "快照不可用".into());
+        assert!(tab.suffix().contains("同步失败"));
+        let text = tab.notice().unwrap().0;
+        assert!(text.contains("快照不可用") && text.contains("Enter"));
+        assert!(attachment.begin_retry("connection-2").is_some());
+        attachment.fail_retry("connection-1", "late".into());
+        assert!(tab.suffix().contains("同步中"));
+        *attachment.sync.lock_or_recover() = ScreenSync::Ready;
+        attachment.fail_retry("connection-2", "late".into());
+        assert!(attachment.begin_retry("connection-2").is_none());
+        assert_eq!(connection.pending_reclaims().len(), 1);
+        assert!(tab.watching());
+        assert!(tab.suffix().contains("待取回控制"));
+        connection.state.lock_or_recover().sessions[0].controller_id = Some("other".into());
+        assert!(tab.suffix().contains("旁观"));
+        assert!(!tab.can_input());
+        drop(tab);
+        assert!(attachment.begin_retry("connection-2").is_none());
+    }
+
+    #[tokio::test]
     async fn sequence_gap_invalidates_attachment_and_closing_detaches_only_that_run() {
         let connection = connection();
         let attachment = attachment();
@@ -2589,7 +2978,7 @@ mod tests {
                 .apply_terminal("session-1", "run-1", 7, |_| {})
                 .is_err()
         );
-        assert!(!attachment.ready.load(Ordering::SeqCst));
+        assert!(!attachment.ready());
         assert_eq!(*attachment.sequence.lock_or_recover(), 5);
         let terminal = ProjectTerminal {
             connection: Arc::clone(&connection),
@@ -2668,6 +3057,7 @@ mod tests {
     async fn attach_retry_is_bounded_and_never_retries_wrong_run_or_forbidden_access() {
         for (code, expected) in [
             (ErrorCode::Unavailable, 3),
+            (ErrorCode::Internal, 1),
             (ErrorCode::Conflict, 1),
             (ErrorCode::Forbidden, 1),
         ] {
@@ -2833,7 +3223,7 @@ mod tests {
         let payload = SnapshotPayload::encode(&bootstrap).unwrap();
         let connection = connection();
         let attachment = attachment();
-        attachment.ready.store(false, Ordering::SeqCst);
+        *attachment.sync.lock_or_recover() = ScreenSync::Waiting;
         connection.attachments.lock_or_recover().insert(
             attachment_key("session-1", "run-1"),
             Arc::downgrade(&attachment),
@@ -2867,7 +3257,11 @@ mod tests {
             runtime.screen().lock_or_recover().size(),
             ScreenSize { cols: 14, rows: 5 }
         );
+        *attachment.sync.lock_or_recover() = ScreenSync::Failed("bootstrap unavailable".into());
+        assert!(attachment.begin_retry("connection-1").is_some());
+        assert_eq!(connection.input_generation(&attachment), None);
         connection.apply_event(event).unwrap();
+        assert_eq!(connection.input_generation(&attachment), Some(7));
         assert!(Arc::ptr_eq(
             &runtime,
             attachment.runtime.lock_or_recover().as_ref().unwrap()

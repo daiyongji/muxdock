@@ -61,6 +61,13 @@ impl Policy {
         !self.isolated && main_window && !disabled_by_env
     }
 
+    /// Resume the Agent tabs open at the end of the last run (ADR-0299).
+    /// The UI test scope does too: its storage is fresh unless a test reuses
+    /// it to check this restore.
+    pub const fn restore_sessions_on_open(self, disabled_by_env: bool) -> bool {
+        self.live_sessions() && !disabled_by_env
+    }
+
     /// A stale deferred restore cannot survive an isolated scale event.
     pub fn take_restore<T: Copy + PartialEq>(self, pending: &mut Option<T>, window: T) -> bool {
         if self.isolated {
@@ -118,6 +125,19 @@ mod tests {
         }
         assert!(!USER.ui_test());
         assert!(!ISOLATED.ui_test());
+    }
+
+    #[test]
+    fn open_agent_tabs_come_back_wherever_sessions_run() {
+        assert!(USER.restore_sessions_on_open(false));
+        assert!(UI_TEST_SCOPE.restore_sessions_on_open(false));
+        assert!(!ISOLATED.restore_sessions_on_open(false));
+        for policy in [USER, UI_TEST_SCOPE, ISOLATED] {
+            assert!(
+                !policy.restore_sessions_on_open(true),
+                "the env switch turns it off"
+            );
+        }
     }
 
     #[test]

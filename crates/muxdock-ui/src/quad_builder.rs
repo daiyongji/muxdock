@@ -52,6 +52,8 @@ pub struct FrameParams<'a> {
     pub top_rows: u16,
     /// Appearance-only live input rows; callers opt in only for recognized TUIs.
     pub input_rows: Option<(u16, u16)>,
+    /// Top and bottom blank rows of an existing shared-project Codex band.
+    pub project_padding: Option<(u16, u16)>,
     pub cell_w_phys: u32,
     pub cell_h_phys: u32,
     /// Canonical live-grid rows cropped from the top of this local viewport.
@@ -73,6 +75,7 @@ struct BackgroundRun {
     end_col: u16,
     color: [f32; 4],
     top_inset: u32,
+    bottom_inset: u32,
 }
 
 #[allow(clippy::similar_names)] // cell width/height are the renderer's established geometry pair
@@ -93,7 +96,7 @@ fn flush_background_run(
         position: [x, y],
         size: [
             u32::from(run.end_col - run.start_col) * cell_w_phys,
-            cell_h_phys.saturating_sub(run.top_inset),
+            cell_h_phys.saturating_sub(run.top_inset + run.bottom_inset),
         ],
         texcoord: [0, 0],
         color: run.color,
@@ -180,6 +183,9 @@ pub fn build_frame_quads(
         .wrap
         .map_or(size.cols, crate::relay_wrap::WrapLayout::cols);
     let input_start = p.input_rows.and_then(|(start, _)| viewport.live_row(start));
+    let padding = p
+        .project_padding
+        .map(|(top, bottom)| (viewport.live_row(top), viewport.live_row(bottom)));
     if let Some(row) = input_start.filter(|&row| row < visible_rows)
         && let Some((divider_row, _)) = place(row, 0)
     {
@@ -204,6 +210,13 @@ pub fn build_frame_quads(
             continue;
         }
         let mut pending_bg = None;
+        // Leave half a cell of colour on each side of the text. Keep the
+        // original row positions for all input, selection and glyph geometry.
+        let padding_insets = match padding {
+            Some((Some(top), _)) if r == top => (cell_h_phys / 2, 0),
+            Some((_, Some(bottom))) if r == bottom => (0, cell_h_phys / 2),
+            _ => (0, 0),
+        };
         for c in 0..size.cols {
             let cell = viewport.cell(p.screen, r, c);
             if cell.width == 0 {
@@ -243,8 +256,10 @@ pub fn build_frame_quads(
                 bg,
             );
             apply_cell_render_effects(cell.attr.flags, &mut fg, bg);
+            let mut insets = padding_insets;
             if buffer_point_of(r, c).is_some_and(&in_selection) {
                 input_cell = false;
+                insets = (0, 0);
                 let sb = &p.theme.selection;
                 bg = [sb.r, sb.g, sb.b, sb.a];
                 let sf = &p.theme.selection_fg;
@@ -265,6 +280,7 @@ pub fn build_frame_quads(
                 }
                 if is_match {
                     input_cell = false;
+                    insets = (0, 0);
                     let mb = if is_current {
                         &p.theme.find_current_bg
                     } else {
@@ -286,11 +302,10 @@ pub fn build_frame_quads(
             // never continues across a wrapped row.
             let on_divider = input_start == Some(r)
                 && place(r, 0).is_some_and(|(divider_row, _)| divider_row == pane_row);
-            let top_inset = if input_cell && on_divider {
-                divider_height
-            } else {
-                0
-            };
+            if input_cell && on_divider {
+                insets.0 = divider_height;
+            }
+            let (top_inset, bottom_inset) = insets;
             let masks_divider = on_divider && !input_cell;
             if bg == pane_underlay && !masks_divider {
                 flush_background_run(&mut bg_quads, &mut pending_bg, cell_w_phys, cell_h_phys);
@@ -301,6 +316,7 @@ pub fn build_frame_quads(
                         && run.end_col == pane_col
                         && run.color == bg
                         && run.top_inset == top_inset
+                        && run.bottom_inset == bottom_inset
                     {
                         run.end_col = end_col;
                         true
@@ -316,6 +332,7 @@ pub fn build_frame_quads(
                         end_col,
                         color: bg,
                         top_inset,
+                        bottom_inset,
                     });
                 }
             }
@@ -1156,6 +1173,7 @@ mod tests {
                 bottom_padding: 0,
                 top_rows: 0,
                 input_rows: None,
+                project_padding: None,
                 cell_w_phys: 8,
                 cell_h_phys: 16,
                 viewport_row_offset: 0,

@@ -22,9 +22,9 @@ pub struct RelaunchInfo {
     /// Target wrapping (local cwd / WSL distro / SSH host+path). `None` is the
     /// no-project local fallback.
     pub project: Option<Project>,
-    /// Set when the session was *launched as a resume* (sidebar): always resume
-    /// this id. `None` for a fresh launch (then the captured id, if any, is
-    /// used at relaunch).
+    /// Set when the session was *launched as a resume* (sidebar, or an earlier
+    /// relaunch): the conversation to resume when the dock has not confirmed a
+    /// newer one. `None` for a fresh launch.
     pub resume_id: Option<String>,
     /// Pre-launch preset argv/env for a fresh launch (N19). Ignored once a
     /// resume id is in play (a resume takes no preset argv).
@@ -32,26 +32,32 @@ pub struct RelaunchInfo {
 }
 
 impl RelaunchInfo {
-    /// Build the command to relaunch. `captured_id` is the id the agent wrote
-    /// to its transcript while running (read from the adapter at relaunch).
-    ///
-    /// Resume precedence: an explicit `resume_id` (the session was a resume),
-    /// else a non-empty `captured_id` (a fresh session that has since
-    /// identified itself), else a fresh launch.
+    /// The conversation a relaunch resumes (ADR-0298): a non-empty
+    /// `confirmed_id`, which the caller passes only when it knows the session
+    /// ran that conversation and its transcript exists (it follows `/clear`
+    /// and `/resume`), else the `resume_id` the tab was launched with, else
+    /// `None` for a fresh launch. Never an unverified id: resuming one that
+    /// has no transcript fails, and fails again on every retry.
+    #[must_use]
+    pub fn resume_target(&self, confirmed_id: Option<&str>) -> Option<String> {
+        confirmed_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.resume_id.clone())
+    }
+
+    /// Build the command to relaunch: a resume of
+    /// the conversation [`Self::resume_target`] picks, else a fresh launch.
     #[must_use]
     pub fn build_command(
         &self,
-        captured_id: Option<&str>,
+        confirmed_id: Option<&str>,
         claude_classic_renderer: bool,
         codex_inline_renderer: bool,
         terminal_appearance: TerminalAppearance,
     ) -> SpawnConfig {
-        let id = self
-            .resume_id
-            .clone()
-            .or_else(|| captured_id.filter(|s| !s.is_empty()).map(str::to_string));
         #[allow(clippy::option_if_let_else)]
-        match id {
+        match self.resume_target(confirmed_id) {
             Some(id) => {
                 let entry = SessionEntry {
                     id,
@@ -107,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_session_with_captured_id_resumes_it() {
+    fn fresh_session_with_confirmed_id_resumes_it() {
         let info = RelaunchInfo {
             tool: AgentTool::ClaudeCode,
             project: Some(local_project()),
@@ -119,20 +125,37 @@ mod tests {
     }
 
     #[test]
-    fn explicit_resume_id_wins_over_captured() {
+    fn confirmed_id_wins_over_the_launch_resume_id() {
+        // The tab was opened on `original`, then `/clear` or `/resume` moved it
+        // to `current`: the relaunch resumes what the tab was showing.
         let info = RelaunchInfo {
             tool: AgentTool::ClaudeCode,
             project: Some(local_project()),
             resume_id: Some("original".to_string()),
             additions: None,
         };
-        let cmd = info.build_command(Some("captured"), false, true, TerminalAppearance::Dark);
-        assert!(cmd.args.windows(2).any(|w| w == ["--resume", "original"]));
-        assert!(!cmd.args.iter().any(|a| a == "captured"));
+        let cmd = info.build_command(Some("current"), false, true, TerminalAppearance::Dark);
+        assert!(cmd.args.windows(2).any(|w| w == ["--resume", "current"]));
+        assert!(!cmd.args.iter().any(|a| a == "original"));
     }
 
     #[test]
-    fn ssh_fresh_with_captured_id_resumes_in_remote_command() {
+    fn launch_resume_id_is_used_without_a_confirmed_id() {
+        let info = RelaunchInfo {
+            tool: AgentTool::ClaudeCode,
+            project: Some(local_project()),
+            resume_id: Some("original".to_string()),
+            additions: None,
+        };
+        for confirmed in [None, Some("")] {
+            let cmd = info.build_command(confirmed, false, true, TerminalAppearance::Dark);
+            assert!(cmd.args.windows(2).any(|w| w == ["--resume", "original"]));
+            assert_eq!(info.resume_target(confirmed).as_deref(), Some("original"));
+        }
+    }
+
+    #[test]
+    fn ssh_fresh_with_confirmed_id_resumes_in_remote_command() {
         let info = RelaunchInfo {
             tool: AgentTool::ClaudeCode,
             project: Some(Project {

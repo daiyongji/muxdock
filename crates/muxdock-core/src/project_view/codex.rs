@@ -1163,13 +1163,43 @@ fn thread_locks_created_since(codex_dir: &Path, since: SystemTime) -> Vec<String
 /// scraped from the rendered grid separately (see [`parse_codex_working_line`]).
 #[must_use]
 pub fn read_codex_session_activity(jsonl_path: &Path) -> Option<crate::agent_dock::AgentActivity> {
+    session_activity(jsonl_path, read_codex_last_task(jsonl_path))
+}
+
+/// Settings usually precede the prompt. Find both in one bounded reverse scan
+/// so a large tool result cannot push just the settings out of the dock's view.
+#[must_use]
+pub fn read_codex_activity_and_config(
+    path: &Path,
+) -> (
+    Option<crate::agent_dock::AgentActivity>,
+    Option<CodexSessionConfig>,
+) {
+    let mut task = None;
+    let mut config = None;
+    scan_rollout(path, LAST_TASK_SCAN_CAP, LAST_TASK_SCAN_CHUNK, |line| {
+        if task.is_none() {
+            task = task_from_line(line);
+        }
+        if config.is_none() {
+            config = config_from_line(line);
+        }
+        (task.is_some() && config.is_some()).then_some(())
+    });
+    (session_activity(path, task), config)
+}
+
+fn session_activity(
+    jsonl_path: &Path,
+    task: Option<String>,
+) -> Option<crate::agent_dock::AgentActivity> {
     let tail = read_tail(jsonl_path, 65_536)?;
     let action = parse_codex_last_action(&tail);
     // The task is the latest user prompt, scanned back past the action tail: a
     // long turn writes megabytes of tool output after its prompt. Beyond the
     // scan cap, fall back to the session's first prompt in the head, mirroring
     // Claude's last-or-first scan (`read_session_activity`).
-    let task = read_codex_last_task(jsonl_path).or_else(|| {
+    let task = task.or_else(|| {
         let head = read_head(jsonl_path, 65_536)?;
         parse_codex_first_task(&head)
     });
@@ -1330,6 +1360,15 @@ pub fn read_codex_last_task(path: &Path) -> Option<String> {
 }
 
 fn scan_last_task(path: &Path, cap: u64, chunk_len: u64) -> Option<String> {
+    scan_rollout(path, cap, chunk_len, task_from_line)
+}
+
+fn scan_rollout<T>(
+    path: &Path,
+    cap: u64,
+    chunk_len: u64,
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let floor = len.saturating_sub(cap);
@@ -1353,12 +1392,12 @@ fn scan_last_task(path: &Path, cap: u64, chunk_len: u64) -> Option<String> {
                 .position(|&byte| byte == b'\n')
                 .map_or(chunk.len(), |newline| newline + 1)
         };
-        if let Some(task) = String::from_utf8_lossy(&chunk[split..])
+        if let Some(result) = String::from_utf8_lossy(&chunk[split..])
             .lines()
             .rev()
-            .find_map(task_from_line)
+            .find_map(&mut parse)
         {
-            return Some(task);
+            return Some(result);
         }
         chunk.truncate(split);
         carry = chunk;
@@ -1823,15 +1862,39 @@ pub fn parse_codex_working_line(rows: &[String]) -> Option<String> {
     parse_codex_working_line_indexed(rows).map(|(_, body)| body)
 }
 
-/// Read Codex's context percentage from its live composer footer.
-///
-/// In-TUI `/resume` can switch to a historical rollout without exposing its identity
-/// to the terminal, so the displayed percentage can be newer than dock stats.
-/// This is display-only evidence, never a session id or an exact token count.
+/// Codex can keep terminals alive between turns. Match its controls near the
+/// composer, excluding the prompt itself and older transcript rows.
+#[must_use]
+pub fn parse_codex_background_terminals(rows: &[String], cursor: usize) -> Option<u32> {
+    let prompt = rows.iter().rposition(|row| {
+        let row = row.trim_start();
+        row == "›" || row.starts_with("› ")
+    })?;
+    if !(prompt..rows.len()).contains(&cursor) {
+        return None;
+    }
+    rows[cursor + 1..]
+        .iter()
+        .take(4)
+        .rev()
+        .chain(rows[..prompt].iter().rev().take(4))
+        .find_map(|row| {
+            let (status, _) = row.split_once(" · /ps to view")?;
+            let segment = status
+                .rsplit('·')
+                .next()?
+                .trim()
+                .trim_start_matches(['•', '⎿', ' ']);
+            let count = segment
+                .strip_suffix(" background terminals running")
+                .or_else(|| segment.strip_suffix(" background terminal running"))?;
+            count.parse::<u32>().ok().filter(|n| *n > 0)
+        })
+}
+
 /// Only inspect rows below the last composer prompt on the active grid; quoted
 /// status text in the transcript or the user's input must not become telemetry.
-#[must_use]
-pub fn parse_codex_context_percent(rows: &[String], cursor_row: usize) -> Option<u8> {
+fn composer_footer(rows: &[String], cursor_row: usize) -> Option<(usize, &[String])> {
     let prompt = rows.iter().rposition(|row| {
         let row = row.trim_start();
         row == "›" || row.starts_with("› ")
@@ -1842,12 +1905,75 @@ pub fn parse_codex_context_percent(rows: &[String], cursor_row: usize) -> Option
     let footer = &rows[cursor_row + 1..];
     // Codex's footer occupies at most a few rows below its composer. A prompt
     // high up in transcript history is not evidence of a currently live footer.
-    let nonempty: Vec<_> = footer.iter().filter(|row| !row.trim().is_empty()).collect();
-    if nonempty.len() > 3 {
+    (footer.iter().filter(|row| !row.trim().is_empty()).count() <= 3).then_some((prompt, footer))
+}
+
+/// The live model/effort pair can change before Codex writes another turn.
+///
+/// Match complete footer items only. A narrow or customized footer may omit
+/// the pair, in which case accept only the confirmation adjacent to the prompt.
+#[must_use]
+pub fn parse_codex_model_effort(rows: &[String], cursor_row: usize) -> Option<(String, String)> {
+    let (prompt, footer) = composer_footer(rows, cursor_row)?;
+    for row in footer {
+        for item in row.split('·') {
+            if let Some(pair) = model_effort_item(item.trim()) {
+                return Some(pair);
+            }
+        }
+    }
+    let last = rows[..prompt]
+        .iter()
+        .rev()
+        .take(4)
+        .map(|row| row.trim())
+        .find(|row| !row.is_empty())?;
+    let confirmation = last.strip_prefix("• Model changed to ")?;
+    model_effort_item(
+        confirmation
+            .strip_suffix(" for this session only")
+            .unwrap_or(confirmation),
+    )
+}
+
+fn model_effort_item(item: &str) -> Option<(String, String)> {
+    let item = item.trim_start_matches('⚡').trim_start();
+    let (model, effort) = item
+        .strip_suffix(" fast")
+        .unwrap_or(item)
+        .rsplit_once(' ')?;
+    if !matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+    ) {
         return None;
     }
+    // Codex has displayed the same slug as both "GPT-6-Astra" and "GPT-6 Astra".
+    let model = model.to_ascii_lowercase().replace(' ', "-");
+    if !(model.starts_with("gpt-")
+        || model.starts_with("codex-")
+        || matches!(model.as_str(), "o3" | "o4-mini"))
+        || model.ends_with('-')
+        || model.contains("--")
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((model, effort.to_owned()))
+}
+
+/// Read Codex's context percentage from its live composer footer.
+///
+/// In-TUI `/resume` can switch to a historical rollout without exposing its identity
+/// to the terminal, so the displayed percentage can be newer than dock stats.
+/// This is display-only evidence, never a session id or an exact token count.
+#[must_use]
+pub fn parse_codex_context_percent(rows: &[String], cursor_row: usize) -> Option<u8> {
+    let (_, footer) = composer_footer(rows, cursor_row)?;
     let mut percent = None;
-    for row in nonempty {
+    for row in footer {
         for item in row.split('·').map(str::trim) {
             let parsed = item.strip_prefix("Context ").map_or_else(
                 || {
@@ -2012,47 +2138,45 @@ fn parse_effective_context_window(
 /// Read the latest model + effort from a Codex rollout tail.
 #[must_use]
 pub fn read_codex_session_config(jsonl_path: &Path) -> Option<CodexSessionConfig> {
-    for window in [8192u64, 65536u64] {
-        let mut file = fs::File::open(jsonl_path).ok()?;
-        let file_len = file.metadata().ok()?.len();
-        file.seek(SeekFrom::Start(file_len.saturating_sub(window)))
-            .ok()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
-        if let Some(config) = parse_codex_session_config_from_tail(&String::from_utf8_lossy(&bytes))
-        {
-            return Some(config);
-        }
-    }
-    None
+    scan_rollout(
+        jsonl_path,
+        LAST_TASK_SCAN_CAP,
+        LAST_TASK_SCAN_CHUNK,
+        config_from_line,
+    )
 }
 
 /// Parse the newest `thread_settings_applied` or `turn_context` event.
 #[must_use]
 pub fn parse_codex_session_config_from_tail(tail: &str) -> Option<CodexSessionConfig> {
-    tail.lines().rev().find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
-        let event_type = value.get("type")?.as_str()?;
-        let payload = value.get("payload")?;
-        let settings = if event_type == "turn_context" {
-            payload
-        } else if event_type == "event_msg"
-            && payload.get("type").and_then(serde_json::Value::as_str)
-                == Some("thread_settings_applied")
-        {
-            payload.get("thread_settings")?
-        } else {
-            return None;
-        };
-        let model = settings.get("model").and_then(serde_json::Value::as_str);
-        let effort = settings
-            .get("effort")
-            .or_else(|| settings.get("reasoning_effort"))
-            .and_then(serde_json::Value::as_str);
-        (model.is_some() || effort.is_some()).then(|| CodexSessionConfig {
-            model: model.map(str::to_owned),
-            effort: effort.map(str::to_owned),
-        })
+    tail.lines().rev().find_map(config_from_line)
+}
+
+fn config_from_line(line: &str) -> Option<CodexSessionConfig> {
+    if !line.contains("thread_settings_applied") && !line.contains("turn_context") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let event_type = value.get("type")?.as_str()?;
+    let payload = value.get("payload")?;
+    let settings = if event_type == "turn_context" {
+        payload
+    } else if event_type == "event_msg"
+        && payload.get("type").and_then(serde_json::Value::as_str)
+            == Some("thread_settings_applied")
+    {
+        payload.get("thread_settings")?
+    } else {
+        return None;
+    };
+    let model = settings.get("model").and_then(serde_json::Value::as_str);
+    let effort = settings
+        .get("effort")
+        .or_else(|| settings.get("reasoning_effort"))
+        .and_then(serde_json::Value::as_str);
+    (model.is_some() || effort.is_some()).then(|| CodexSessionConfig {
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
     })
 }
 
@@ -2703,6 +2827,63 @@ mod tests {
         .unwrap();
         assert!(read_codex_session_usage(&path).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_model_effort_tracks_the_composer_not_the_picker_or_history() {
+        let parse = |rows: &[&str], cursor| {
+            parse_codex_model_effort(
+                &rows.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                cursor,
+            )
+        };
+        let old = "• Model changed to gpt-6-astra high";
+        for footer in [
+            "  GPT-6.2 Sol medium · ~/sample",
+            "GPT-6.2-Sol medium · Context 55% used",
+            "Context 55% used · gpt-6.2-sol medium",
+        ] {
+            assert_eq!(
+                parse(&[old, "› ", "", footer], 1),
+                Some(("gpt-6.2-sol".into(), "medium".into()))
+            );
+        }
+        assert_eq!(
+            parse(&[old, "", "", "› ", "? for shortcuts"], 3),
+            Some(("gpt-6-astra".into(), "high".into()))
+        );
+        assert_eq!(
+            parse(
+                &[
+                    "• Model changed to gpt-6-sol xhigh for this session only",
+                    "",
+                    "› "
+                ],
+                2
+            ),
+            Some(("gpt-6-sol".into(), "xhigh".into()))
+        );
+        assert_eq!(
+            parse(&[old, "later output", "› ", "? for shortcuts"], 2),
+            None
+        );
+        assert_eq!(
+            parse(
+                &[
+                    "› 1. GPT-6 Astra (current)",
+                    "  2. GPT-6 Sol",
+                    "enter select · esc back"
+                ],
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            parse(&["› GPT-6 Sol high", "GPT-6 Sol low", "? for shortcuts"], 1),
+            None
+        );
+        assert_eq!(parse(&["› ", "GPT-6 Sol default · ~/sample"], 0), None);
+        assert_eq!(parse(&["GPT-6 Sol low"], 0), None);
     }
 
     #[test]
@@ -3743,7 +3924,9 @@ mod tests {
         let mut lines = vec![
             r#"{"type":"session_meta","payload":{"id":"s","cwd":"/tmp"}}"#.to_string(),
             user_message_text("第一个任务"),
+            r#"{"type":"turn_context","payload":{"model":"gpt-6-astra","effort":"high"}}"#.to_string(),
             user_message_text("长任务：继续检查"),
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6-sol","reasoning_effort":"medium"}}}"#.to_string(),
         ];
         // ~300 KB of tool output after the prompt: a 64 KB tail cannot see it.
         lines.extend((0..300).map(|_| tool_output_line(1000)));
@@ -3761,7 +3944,12 @@ mod tests {
             read_codex_last_task(&path).as_deref(),
             Some("长任务：继续检查")
         );
-        let activity = read_codex_session_activity(&path).unwrap();
+        let (activity, config) = read_codex_activity_and_config(&path);
+        assert_eq!(config, read_codex_session_config(&path));
+        let config = config.unwrap();
+        assert_eq!(config.model.as_deref(), Some("gpt-6-sol"));
+        assert_eq!(config.effort.as_deref(), Some("medium"));
+        let activity = activity.unwrap();
         assert_eq!(activity.task.as_deref(), Some("长任务：继续检查"));
         assert_eq!(activity.action.as_deref(), Some("Run · cargo test"));
         fs::remove_dir_all(dir).unwrap();
@@ -4076,6 +4264,20 @@ text(await tools.apply_patch(patch));"#,
         );
         let rows = ["› old prompt", "one", "two", "three", "Context 38% used"].map(str::to_owned);
         assert_eq!(parse_codex_context_percent(&rows, 0), None);
+    }
+
+    #[test]
+    fn codex_background_terminals_follow_composer() {
+        let hint = "2 background terminals running · /ps to view · /stop to close";
+        let rows = [hint.into(), "› ".into(), "Context 30% used".into()];
+        assert_eq!(parse_codex_background_terminals(&rows, 1), Some(2));
+        let rows = [
+            format!("› {hint}"),
+            "1 background terminal running · /ps to view".into(),
+        ];
+        assert_eq!(parse_codex_background_terminals(&rows, 0), Some(1));
+        assert_eq!(parse_codex_background_terminals(&rows[..1], 0), None);
+        assert_eq!(parse_codex_background_terminals(&[hint.into()], 0), None);
     }
 
     #[test]

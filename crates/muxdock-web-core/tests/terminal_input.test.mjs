@@ -39,7 +39,6 @@ function inputHarness(options = {}) {
     terminalCommandControls: { hidden: true }, terminalCommandStart: { disabled: true },
     attachmentActive: false, attachmentReading: false, attachmentQueue: [], pendingAttachmentReferences: [],
     uploadStatus: { classList: { contains: () => false } },
-    keyBytes: { escape: [27], enter: [13], backspace: [127], "arrow-left": [27,91,68], "arrow-right": [27,91,67], "arrow-down": [27,91,66], "ctrl-c": [3], delete: [27,91,51,126] },
     WebSocket: { OPEN: 1 },
     socket: { readyState: 1, send: frame => sent.push(frame) },
     joiner: {
@@ -64,6 +63,7 @@ function inputHarness(options = {}) {
     } } },
     terminalInput: input,
   });
+  vm.runInContext(source.match(/^const keyBytes = \{[^]*?^\};/m)[0], context);
   vm.runInContext(handlers, context, { filename: String(appPath) });
   vm.runInContext('draftStore = createDraftStore(storage, "room-a"); terminalInput.addEventListener("input", checkpointComposer);', context);
   for (const type of ["keydown", "beforeinput", "compositionstart", "compositionend"]) {
@@ -198,10 +198,29 @@ test("terminal edit keys move and delete in the remote input and leave the stash
   assert.equal(h.input.value, "手机上的草稿");
 });
 
-test("the terminal edit bar offers ← → ⌫ and keeps the textarea focused", async () => {
+test("Ctrl+/ reaches the terminal once per press and leaves local drafts alone", () => {
+  const h = commandHarness();
+  h.edit("draft");
+  const ctrl = { ctrlKey: true, code: "Slash" };
+  assert.equal(h.key("/", ctrl), false);
+  assert.equal(h.context.startTerminalCommands(), true);
+  assert.equal(h.key("/", { ...ctrl, isComposing: true }), false);
+  assert.equal(h.key("/", { ...ctrl, altKey: true }), false);
+  assert.equal(h.key("/", ctrl), true);
+  assert.equal(h.key("/", { ...ctrl, repeat: true }), true);
+  h.context.sendKey("ctrl-/");
+  assert.deepEqual(h.calls, [["named", "ctrl-/", 8], ["named", "ctrl-/", 0]]);
+  delete h.context.joiner.sendNamedKey;
+  h.key("/", ctrl);
+  assert.deepEqual(h.calls.at(-1), ["raw", [0x1f]]);
+  h.context.finishTerminalCommands();
+  assert.equal(h.input.value, "draft");
+});
+
+test("the terminal edit bar offers ← → ⌫ and Ctrl+/ and keeps the textarea focused", async () => {
   const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
   const bar = html.match(/<div id="terminal-command-controls"[^]*?<\/div>/)[0];
-  for (const key of ["arrow-left", "arrow-right", "backspace"]) {
+  for (const key of ["arrow-left", "arrow-right", "backspace", "ctrl-/"]) {
     assert.match(bar, new RegExp(`data-key="${key}"`), `missing ${key} button`);
   }
   assert.match(html, /id="terminal-command-start"[^>]*>在终端里编辑/);

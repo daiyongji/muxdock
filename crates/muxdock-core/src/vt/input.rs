@@ -73,6 +73,15 @@ pub fn named_key_bytes(
                 b"\x1b[C"
             },
         ),
+        // Ctrl+/ shares the legacy Ctrl+7 (US) byte. In console mode keep
+        // the actual slash (VK_OEM_2, scan 0x35) and the Ctrl modifier.
+        "ctrl-/" if matches!(control_state, 0 | 8) => {
+            return Some(if win32 {
+                win32_key_pair(0xbf, 0x35, u16::from(b'/'), 8)
+            } else {
+                vec![0x1f]
+            });
+        }
         _ if name.starts_with("ctrl-") && name.len() == 6 => {
             let character = *name.as_bytes().last()?;
             if !character.is_ascii_lowercase() {
@@ -186,6 +195,23 @@ fn win32_key_pair(vk: u16, scan: u16, character: u16, controls: u8) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn ctrl_slash_is_a_single_control_or_a_console_slash_with_ctrl() {
+        // The edit bar sends the key name alone, the keyboard includes Ctrl.
+        for state in [0, 8] {
+            assert_eq!(
+                named_key_bytes("ctrl-/", false, true, state).unwrap(),
+                b"\x1f"
+            );
+            assert_eq!(
+                named_key_bytes("ctrl-/", true, false, state).unwrap(),
+                b"\x1b[191;53;47;1;8;1_\x1b[191;53;47;0;8;1_"
+            );
+        }
+        assert!(named_key_bytes("ctrl-/", false, false, 10).is_none());
+        assert!(named_key_bytes("ctrl-?", false, false, 8).is_none());
+    }
 
     #[test]
     fn named_keys_follow_application_cursor_and_console_modes() {

@@ -188,7 +188,6 @@ fn row_is_erasable_blank(screen: &ScreenBuffer, row: u16) -> bool {
 /// Recognize the current Codex input and footer for appearance only. Cursor
 /// hiding does not remove the surface; no terminal coordinate is changed.
 pub(crate) fn codex_composer_rows(screen: &ScreenBuffer) -> Option<(u16, u16)> {
-    let size = screen.size();
     let modes = screen.modes();
     if screen.on_alt_screen()
         || modes.synchronized_output
@@ -197,7 +196,41 @@ pub(crate) fn codex_composer_rows(screen: &ScreenBuffer) -> Option<(u16, u16)> {
         || modes.mouse_normal
         || modes.mouse_button_event
         || modes.mouse_any_event
-        || screen.scroll_top() != 0
+    {
+        return None;
+    }
+    live_codex_prompt(screen)
+}
+
+/// Shared Codex also uses the alternate screen and mouse reporting. Only
+/// trim two solid, empty padding rows around the active, footer-backed prompt.
+pub(crate) fn codex_project_padding(screen: &ScreenBuffer) -> Option<(u16, u16)> {
+    let (prompt, footer) = live_codex_prompt(screen)?;
+    let top = prompt.checked_sub(1)?;
+    let bottom = footer.checked_sub(1)?;
+    if bottom <= screen.cursor_row() {
+        return None;
+    }
+    let bg = screen.cell(prompt, 0).attr.bg;
+    let blank_band = |row| {
+        (0..screen.size().cols).all(|col| {
+            let cell = screen.cell(row, col);
+            cell.attr.bg == bg
+                && matches!(cell.ch, ' ' | '\0')
+                && cell.attr.flags == 0
+                && cell.link_id == 0
+        })
+    };
+    (bg != Color::Default
+        && blank_band(top)
+        && blank_band(bottom)
+        && (prompt..bottom).all(|row| screen.cell(row, 0).attr.bg == bg))
+    .then_some((top, bottom))
+}
+
+fn live_codex_prompt(screen: &ScreenBuffer) -> Option<(u16, u16)> {
+    let size = screen.size();
+    if screen.scroll_top() != 0
         || screen.scroll_bottom() != size.rows.saturating_sub(1)
         || size.cols < 3
         || screen.cursor_col() < 2
@@ -251,6 +284,25 @@ mod tests {
 
     fn composer() -> ScreenBuffer {
         screen("history\x1b[5;1H› Ask Codex to do anything\x1b[7;1H  model · cwd · title\x1b[5;3H")
+    }
+
+    #[test]
+    fn project_padding_requires_empty_edges_and_an_active_prompt() {
+        let mut parser = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 40, rows: 8 }));
+        parser.feed(
+            concat!(
+                "\x1b[4;1H\x1b[48;5;237m\x1b[2K\x1b[5;1H\x1b[2K› draft",
+                "\x1b[6;1H\x1b[2K  second line\x1b[7;1H\x1b[2K",
+                "\x1b[0m\x1b[8;1H  ? for shortcuts\x1b[6;5H"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(codex_project_padding(parser.sink()), Some((3, 6)));
+        parser.feed(b"\x1b[2;3H");
+        assert_eq!(codex_project_padding(parser.sink()), None);
+        parser.feed(b"\x1b[7;9Hx\x1b[6;5H");
+        assert_eq!(codex_project_padding(parser.sink()), None);
+        assert_eq!(codex_project_padding(&composer()), None);
     }
 
     #[test]

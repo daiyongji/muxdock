@@ -166,14 +166,14 @@ fn context_menu_dismissal(event: &muxdock_ui::TerminalEvent) -> ContextMenuDismi
         TE::OpenContextMenu { .. }
         | TE::WriteText(_)
         | TE::WriteToPty(_)
+        | TE::MouseMotion(_)
         | TE::BoundsChanged { .. } => ContextMenuDismissal::None,
         _ => ContextMenuDismissal::PendingAndVisible,
     }
 }
 
 impl MuxDockApp {
-    /// Apply a `(cols, rows)` grid to a session's screen (reflow) and PTY
-    /// (SIGWINCH). Shared by `BoundsChanged` and the Reformat nudge.
+    /// Apply the same pane grid to local and controlled project terminals.
     pub(crate) fn resize_session(&mut self, sidx: usize, cols: u16, rows: u16) {
         if let Some(project) = self
             .sessions
@@ -181,6 +181,7 @@ impl MuxDockApp {
             .and_then(Option::as_ref)
             .and_then(|session| session.project_share.as_ref())
         {
+            // ProjectTerminal ignores resizes without input control.
             project.resize(cols, rows);
             return;
         }
@@ -226,7 +227,7 @@ impl MuxDockApp {
         use muxdock_ui::TerminalEvent as TE;
         // Dismiss the open context menu on deliberate terminal interaction,
         // but NOT on auto-forwarded/passive events. A TUI in motion-reporting
-        // mode (?1003) emits `WriteToPty` on every pointer move — including the
+        // mode (?1003) emits `MouseMotion` on every pointer move — including the
         // move from the right-click point toward the menu — and `BoundsChanged`
         // fires on resize; letting those close the menu made it vanish the
         // instant the mouse moved. Menu-item activations (Copy/Paste/…) and
@@ -380,6 +381,19 @@ impl MuxDockApp {
                             eprintln!("[muxdock] clipboard get_text error: {e}");
                         }
                     }
+                }
+                Task::none()
+            }
+            TE::MouseMotion(bytes) => {
+                if let Some(project) = self
+                    .sessions
+                    .get(sidx)
+                    .and_then(Option::as_ref)
+                    .and_then(|session| session.project_share.as_ref())
+                {
+                    project.mouse_motion(bytes);
+                } else {
+                    self.write_to_session_pty(sidx, bytes);
                 }
                 Task::none()
             }

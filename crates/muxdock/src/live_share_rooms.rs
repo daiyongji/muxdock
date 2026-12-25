@@ -132,6 +132,20 @@ impl HostRooms {
     }
 
     /// A saved room of `owner` that no share is using, now marked in use.
+    /// Owners of the saved rooms no live share is using: the sessions whose
+    /// viewers wait for them (ADR-0299 starts those tabs first).
+    pub fn waiting_owners(&self) -> HashSet<String> {
+        let Ok(state) = self.state.lock() else {
+            return HashSet::new();
+        };
+        state
+            .rooms
+            .iter()
+            .filter(|room| !state.in_use.contains(&room.room_id))
+            .filter_map(|room| room.owner.clone())
+            .collect()
+    }
+
     pub fn claim(&self, owner: &str) -> Option<SessionId> {
         let mut state = self.state.lock().ok()?;
         let mut candidates: Vec<_> = state

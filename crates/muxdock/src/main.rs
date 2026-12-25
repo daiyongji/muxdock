@@ -117,6 +117,7 @@ mod session;
 mod session_cache;
 mod session_connect;
 mod session_icons;
+mod session_restore;
 mod shared_project;
 mod shared_project_connection;
 mod shared_project_upload;
@@ -2177,6 +2178,7 @@ fn native_overlay_terminal_event_writes_pty(event: &muxdock_ui::TerminalEvent) -
         muxdock_ui::TerminalEvent::PasteFromClipboard
             | muxdock_ui::TerminalEvent::WriteText(_)
             | muxdock_ui::TerminalEvent::WriteToPty(_)
+            | muxdock_ui::TerminalEvent::MouseMotion(_)
             | muxdock_ui::TerminalEvent::InjectText(_)
     )
 }
@@ -3147,7 +3149,6 @@ fn agent_dock_display_fields(
     dock_target: &session::DockTarget,
     local_cwd: &str,
     stats: &DockStats,
-    local_effort: Option<String>,
     relay: Option<&live_share::LiveShareSessionMetadata>,
 ) -> AgentDockDisplayFields {
     relay.map_or_else(
@@ -3179,7 +3180,7 @@ fn agent_dock_display_fields(
                 usage: stats.usage,
                 subscription: stats.subscription,
                 model: stats.model.clone(),
-                effort: local_effort,
+                effort: stats.effort.clone(),
             }
         },
         |metadata| AgentDockDisplayFields {
@@ -3855,6 +3856,8 @@ struct MuxDockApp {
     /// the just-launched agent (SIGWINCH), making Claude's classic renderer
     /// reprint its welcome screen into scrollback. Cleared once restored.
     pending_workbench_restore: Option<window::Id>,
+    /// The open Agent tabs that come back at the next start (ADR-0299).
+    session_record: session_restore::SessionRecord,
     /// Active drag, if any (tab or pane head). `None` between drags.
     drag: Option<DragState>,
     /// Last known window-local cursor position per window. The interaction
@@ -4567,6 +4570,10 @@ enum Message {
     /// a session's new id and take a room back when its session opens
     /// (ADR-0293).
     LiveShareRoomsTick,
+    /// Write the open-tab record if the tabs changed (ADR-0299).
+    SessionRecordSync,
+    /// Start the next recorded tab of the startup restore (ADR-0299).
+    RestoreNextSession,
     /// A saved room was read back and its share started reconnecting.
     LiveShareResumed {
         session_idx: usize,
@@ -5105,8 +5112,12 @@ enum Message {
         reviewed: UpdateInfo,
         result: Result<muxdock_platform::update::PreparedUpdate, String>,
     },
+    /// Hourly check made while an update waits in `Ready` (ADR-0297).
+    UpdateRecheckFinished(Result<Option<UpdateInfo>, String>),
     /// Final promoted-channel confirmation completed before graceful shutdown.
-    UpdateConfirmFinished(Result<muxdock_platform::update::PreparedUpdate, String>),
+    UpdateConfirmFinished(
+        Result<muxdock_platform::update::PreparedUpdate, muxdock_platform::update::ConfirmError>,
+    ),
     /// Download an available update, or restart for an already prepared one.
     UpdateInstall,
     /// Signed download/platform installation completed or failed.
@@ -5695,6 +5706,12 @@ fn live_share_dock_status(
             live_share::HostSharePhase::Ended(_) => LiveShareStatus::SharingEnded,
         }
     })
+}
+
+fn codex_background_terminals(session: &TerminalSession) -> Option<u32> {
+    (session.tool == muxdock_core::tool::ToolKind::Codex && session.exit_state.is_none())
+        .then(|| session.terminal_runtime.codex_background_terminals())
+        .flatten()
 }
 
 fn local_codex_context_percent(session: &TerminalSession) -> Option<u8> {
@@ -6797,15 +6814,16 @@ fn read_local_dock_stats(
                 | muxdock_core::tool::ToolKind::OpenCode
                 | muxdock_core::tool::ToolKind::Shell => None,
             };
-            let activity = jsonl.as_ref().and_then(|path| match input.tool {
-                muxdock_core::tool::ToolKind::Codex => {
-                    muxdock_core::project_view::codex::read_codex_session_activity(path)
+            let (activity, codex_config) = match (input.tool, jsonl) {
+                (muxdock_core::tool::ToolKind::Codex, Some(path)) => {
+                    muxdock_core::project_view::codex::read_codex_activity_and_config(path)
                 }
-                muxdock_core::tool::ToolKind::ClaudeCode => {
-                    muxdock_core::project_view::claude_code::read_session_activity(path)
-                }
-                _ => None,
-            });
+                (muxdock_core::tool::ToolKind::ClaudeCode, Some(path)) => (
+                    muxdock_core::project_view::claude_code::read_session_activity(path),
+                    None,
+                ),
+                _ => (None, None),
+            };
             let session_title = jsonl
                 .filter(|_| input.tool == muxdock_core::tool::ToolKind::ClaudeCode)
                 .map(|path| SessionTitleRead {
@@ -6819,9 +6837,6 @@ fn read_local_dock_stats(
                     None
                 }
             };
-            let codex_config = codex_candidate.as_ref().and_then(|candidate| {
-                muxdock_core::project_view::codex::read_codex_session_config(&candidate.path)
-            });
             if usage.is_none() && input.tool == muxdock_core::tool::ToolKind::Codex {
                 usage = codex_defaults.as_ref().and_then(|config| {
                     config.effective_context_window.map(|limit_tokens| {
@@ -7415,6 +7430,43 @@ fn terminal_context_menu_items(
         }
     }
     items
+}
+
+/// Pure core of `App::relaunch_confirmed_id`. SSH: only the remote probe's
+/// id, which it reports once the transcript exists. Local (and allowed to
+/// read local files): the first candidate (manifest id, last shown id,
+/// scraped id) whose transcript exists. Anything else: `None`.
+fn confirmed_claude_relaunch_id(
+    dock_target: &session::DockTarget,
+    local: bool,
+    remote_confirmed: Option<&str>,
+    local_candidates: [Option<String>; 3],
+    has_local_transcript: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match dock_target {
+        session::DockTarget::Ssh { .. } => remote_confirmed
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        session::DockTarget::Local if local => local_candidates
+            .into_iter()
+            .flatten()
+            .find(|id| !id.is_empty() && has_local_transcript(id)),
+        _ => None,
+    }
+}
+
+/// `~/.claude/projects/<encoded cwd>/<id>.jsonl` when that transcript exists.
+fn local_claude_transcript_path(cwd: &str, id: &str) -> Option<std::path::PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let encoded = muxdock_core::project_view::encode_project_path(cwd);
+    let path = dirs::home_dir()?
+        .join(".claude")
+        .join("projects")
+        .join(encoded)
+        .join(format!("{id}.jsonl"));
+    path.exists().then_some(path)
 }
 
 /// Returns the session id to record for a `pending_recent` entry.
@@ -8184,6 +8236,17 @@ impl MuxDockApp {
             focused_window: None,
             window_occlusion_generation: 0,
             pending_workbench_restore: None,
+            session_record: session_restore::SessionRecord::new(
+                if cfg!(test) {
+                    muxdock_platform::open_sessions::FileOpenSessions::disabled()
+                } else {
+                    muxdock_platform::open_sessions::FileOpenSessions::new()
+                },
+                !cfg!(test)
+                    && policy.restore_sessions_on_open(
+                        std::env::var_os("MUXDOCK_NO_WORKBENCH_RESTORE").is_some(),
+                    ),
+            ),
             drag: None,
             cursor_cache: cursor_events::CursorCache::default(),
             status_flash: None,
@@ -10872,6 +10935,8 @@ impl MuxDockApp {
         self.cancel_pending_native_overlay(|_| true);
         self.clear_native_overlay_input_routes();
         self.save_workbench();
+        // Keep the open Agent tabs for the next start before they close.
+        self.freeze_session_record();
         for session in self.sessions.iter().flatten() {
             if let Some(controller) = &session.join_share {
                 let _disconnect_result = controller.disconnect();
@@ -12012,33 +12077,31 @@ impl MuxDockApp {
             .and_then(|s| {
                 s.exit_state.as_ref()?;
                 let relaunch = s.relaunch.clone()?;
-                let captured_id = s
-                    .adapter
-                    .lock()
-                    .ok()
-                    .map(|a| a.captured_session().id.clone())
-                    .filter(|id| !id.is_empty());
+                let confirmed_id = self.relaunch_confirmed_id(idx, s);
                 Some((
                     relaunch,
-                    captured_id,
+                    confirmed_id,
                     s.dock_target.clone(),
                     Arc::clone(&s.terminal_runtime),
                     Arc::clone(&s.writer),
                     Arc::clone(&s.activity),
                 ))
             });
-        let Some((relaunch, captured_id, dock_target, terminal_runtime, writer_arc, activity)) =
+        let Some((mut relaunch, confirmed_id, dock_target, terminal_runtime, writer_arc, activity)) =
             prep
         else {
             return Task::none();
         };
 
         let cmd = relaunch.build_command(
-            captured_id.as_deref(),
+            confirmed_id.as_deref(),
             !self.claude_fullscreen,
             !self.codex_fullscreen,
             terminal_appearance(&self.theme),
         );
+        // The new process resumes this conversation, so a later relaunch must
+        // too, even before the dock confirms it again (ADR-0298).
+        relaunch.resume_id = relaunch.resume_target(confirmed_id.as_deref());
         let tool_kind = muxdock_core::tool::ToolKind::from(relaunch.tool.clone());
         let label = format!("{} session", tool_kind.display_name());
         // The pane keeps its screen, so start the PTY at that grid: a later
@@ -12311,6 +12374,17 @@ impl MuxDockApp {
     }
 
     fn launch_session(&mut self, entry: &SessionEntry, project: Option<&Project>) -> Option<usize> {
+        self.launch_session_at(entry, project, config::epoch_ms())
+    }
+
+    /// [`Self::launch_session`], with the time its Recent row records: a tab
+    /// restored at startup keeps its last use (ADR-0299).
+    fn launch_session_at(
+        &mut self,
+        entry: &SessionEntry,
+        project: Option<&Project>,
+        recent_ms: i64,
+    ) -> Option<usize> {
         let window_id = self.active_window_id()?;
         let focused = self.windows.get(&window_id)?.tree.focused()?;
         let cmd = command_for_project_session_with_terminal_appearance(
@@ -12403,12 +12477,9 @@ impl MuxDockApp {
         // launcher Recent) reaches this function. Record here so opening a
         // known session updates Recent immediately; previously most paths only
         // appeared after the pane was closed.
-        if let Some(launch) = recent_launch_for_resumed_session(
-            &self.resolved_projects,
-            entry,
-            project,
-            config::epoch_ms(),
-        ) {
+        if let Some(launch) =
+            recent_launch_for_resumed_session(&self.resolved_projects, entry, project, recent_ms)
+        {
             self.last_agent
                 .insert(launch.project_name.clone(), entry.tool.clone());
             self.recent_store.record(&launch);
@@ -13034,27 +13105,48 @@ impl MuxDockApp {
         self.start_live_share(session_idx, request_id, config)
     }
 
-    fn dock_effort_for_session(
+    /// A confirmed /model selection belongs to this PTY, even when Codex
+    /// has not started another turn or changed the on-disk default.
+    fn codex_dock_model_effort(
         &self,
-        session_idx: usize,
+        idx: usize,
         session: &TerminalSession,
-        stats: &DockStats,
-    ) -> Option<String> {
-        if matches!(
-            session.tool,
-            muxdock_core::tool::ToolKind::Codex | muxdock_core::tool::ToolKind::OpenCode
-        ) {
-            stats
-                .effort
-                .clone()
-                .or_else(|| self.dock_polling.remote_effort.get(&session_idx).cloned())
-        } else if matches!(session.dock_target, session::DockTarget::Ssh { .. }) {
-            self.dock_polling.remote_effort.get(&session_idx).cloned()
-        } else {
-            (session.tool == muxdock_core::tool::ToolKind::ClaudeCode)
-                .then(|| self.dock_polling.claude_effort.clone())
-                .flatten()
+    ) -> (Option<String>, Option<String>) {
+        if session.exit_state.is_none()
+            && let Some((model, effort)) = session.terminal_runtime.codex_model_effort()
+        {
+            return (Some(model), Some(effort));
         }
+        let stats = self.dock_polling.stats.get(&idx);
+        (
+            stats.and_then(|s| s.model.clone()),
+            stats
+                .and_then(|s| s.effort.clone())
+                .or_else(|| self.dock_polling.remote_effort.get(&idx).cloned()),
+        )
+    }
+
+    fn dock_display_stats(&self, session_idx: usize, session: &TerminalSession) -> DockStats {
+        use muxdock_core::tool::ToolKind;
+        let mut stats = self
+            .dock_polling
+            .stats
+            .get(&session_idx)
+            .cloned()
+            .unwrap_or_default();
+        let remote = || self.dock_polling.remote_effort.get(&session_idx).cloned();
+        match session.tool {
+            ToolKind::Codex => {
+                (stats.model, stats.effort) = self.codex_dock_model_effort(session_idx, session);
+            }
+            ToolKind::OpenCode => stats.effort = stats.effort.or_else(remote),
+            _ if matches!(session.dock_target, session::DockTarget::Ssh { .. }) => {
+                stats.effort = remote();
+            }
+            ToolKind::ClaudeCode => stats.effort.clone_from(&self.dock_polling.claude_effort),
+            ToolKind::Shell => stats.effort = None,
+        }
+        stats
     }
 
     fn live_share_metadata_for_session(
@@ -13062,12 +13154,7 @@ impl MuxDockApp {
         session_idx: usize,
         session: &TerminalSession,
     ) -> live_share::LiveShareSessionMetadata {
-        let stats = self
-            .dock_polling
-            .stats
-            .get(&session_idx)
-            .cloned()
-            .unwrap_or_default();
+        let stats = self.dock_display_stats(session_idx, session);
         let (mut project_path, host_label, target_kind) = match &session.dock_target {
             session::DockTarget::Ssh {
                 host_arg,
@@ -13096,8 +13183,8 @@ impl MuxDockApp {
             project_path,
             host_label,
             target_kind,
-            model: stats.model.clone(),
-            effort: self.dock_effort_for_session(session_idx, session, &stats),
+            model: stats.model,
+            effort: stats.effort,
             git: stats.git,
             usage: stats.usage,
             subscription: stats.subscription.map(Box::new),
@@ -13393,6 +13480,21 @@ impl MuxDockApp {
     /// the id the Recent list resumes, so reopening the session finds its
     /// room. `None` for shells and for sessions without an id yet.
     fn live_share_room_owner(&self, session_idx: usize) -> Option<String> {
+        let tool = &self
+            .sessions
+            .get(session_idx)?
+            .as_ref()?
+            .relaunch
+            .as_ref()?
+            .tool;
+        let id = self.agent_session_id(session_idx)?;
+        Some(format!("{}:{id}", agent_tool_to_wire(tool)))
+    }
+
+    /// The Agent conversation a tab shows: the live id (Claude's process
+    /// manifest, the dock's remote or Codex binding), else the one it was
+    /// opened on. `None` for shells and for sessions without an id yet.
+    fn agent_session_id(&self, session_idx: usize) -> Option<String> {
         let session = self.sessions.get(session_idx)?.as_ref()?;
         let relaunch = session.relaunch.as_ref()?;
         let codex_locked_id = self
@@ -13400,7 +13502,7 @@ impl MuxDockApp {
             .codex_bindings
             .get(&session_idx)
             .and_then(CodexBinding::locked_id);
-        let id = resolve_pending_session_id(
+        resolve_pending_session_id(
             self.live_session_id(session),
             &self.dock_polling.remote_session_ids,
             codex_locked_id,
@@ -13408,8 +13510,7 @@ impl MuxDockApp {
         )
         .or_else(|| session.session_entry_id.clone())
         .or_else(|| relaunch.resume_id.clone())
-        .filter(|id| !id.is_empty())?;
-        Some(format!("{}:{id}", agent_tool_to_wire(&relaunch.tool)))
+        .filter(|id| !id.is_empty())
     }
 
     /// Keep each shared room named after its session's current id, which
@@ -15807,9 +15908,7 @@ impl MuxDockApp {
     }
 
     fn insert_migration_prompt(&mut self) -> Task<Message> {
-        use muxdock_core::agent_dock::session_actions::{
-            MigrationPromptInput, build_migration_prompt,
-        };
+        use muxdock_core::agent_dock::session_actions::{MigrationTarget, build_migration_prompt};
 
         let Some(state) = self.migration_transfer.take() else {
             return Task::none();
@@ -15827,16 +15926,14 @@ impl MuxDockApp {
             return Task::none();
         }
 
-        let (project_path, target_is_ssh) = match &session.dock_target {
-            crate::session::DockTarget::Ssh { project_path, .. } => (project_path.clone(), true),
-            _ => (session.cwd.clone(), false),
+        let target = match &session.dock_target {
+            session::DockTarget::Local => MigrationTarget::Local(&session.cwd),
+            session::DockTarget::Ssh { project_path, .. } => MigrationTarget::Ssh(project_path),
+            // The launcher cwd may be on Windows. Resolve the repo inside WSL.
+            session::DockTarget::Wsl { .. } => MigrationTarget::Wsl,
+            session::DockTarget::Unsupported => MigrationTarget::CurrentSession,
         };
-        let prompt = build_migration_prompt(&MigrationPromptInput {
-            checklist: state.checklist,
-            project_path,
-            target_is_ssh,
-            imported_memory_root: imported_claude_memory_root(),
-        });
+        let prompt = build_migration_prompt(state.checklist, target);
 
         Task::batch([
             self.focus_session(state.session_idx),
@@ -16419,13 +16516,61 @@ impl MuxDockApp {
         // back to the pinned id (sidebar entry / banner scrape). See
         // [`Self::live_session_id`].
         let uuid = self.live_session_id(session)?;
-        let encoded = muxdock_core::project_view::encode_project_path(&session.cwd);
-        let path = dirs::home_dir()?
-            .join(".claude")
-            .join("projects")
-            .join(encoded)
-            .join(format!("{uuid}.jsonl"));
-        path.exists().then_some(path)
+        local_claude_transcript_path(&session.cwd, &uuid)
+    }
+
+    /// The Claude conversation a held tab resumes on relaunch (ADR-0298): one
+    /// the dock saw this tab run and whose transcript exists. SSH: the id the
+    /// remote probe resolved from this tab's own process manifest
+    /// (`remote_session_ids`, reported only once the transcript exists).
+    /// Local: the process manifest's id, the last one it showed, or the
+    /// scraped id, the first whose transcript is on this machine. The scraped
+    /// id alone is never trusted where it cannot be checked: it is the first
+    /// UUID-shaped text the tab printed, and Claude Code no longer prints its
+    /// own id, so a pasted file named after a UUID became the "session" and
+    /// every Enter failed with "No conversation found". `None` for other
+    /// tools and targets: the relaunch then uses the launch's own resume id.
+    fn relaunch_confirmed_id(
+        &self,
+        idx: usize,
+        session: &session::TerminalSession,
+    ) -> Option<String> {
+        if session.tool != muxdock_core::tool::ToolKind::ClaudeCode {
+            return None;
+        }
+        let local = matches!(session.dock_target, session::DockTarget::Local)
+            && session.client_file_operations_allowed();
+        let local_candidates = if local {
+            let manifest_id = session
+                .pty
+                .as_ref()
+                .and_then(|pty| pty.process_id())
+                .and_then(muxdock_core::project_view::claude_code::read_session_manifest)
+                .map(|manifest| manifest.session_id);
+            let last_shown = self
+                .dock_polling
+                .live_summary_track
+                .get(&idx)
+                .map(|track| track.session_id.clone());
+            let scraped = session
+                .adapter
+                .lock()
+                .ok()
+                .map(|adapter| adapter.captured_session().id.clone());
+            [manifest_id, last_shown, scraped]
+        } else {
+            [None, None, None]
+        };
+        confirmed_claude_relaunch_id(
+            &session.dock_target,
+            local,
+            self.dock_polling
+                .remote_session_ids
+                .get(&idx)
+                .map(String::as_str),
+            local_candidates,
+            |id| local_claude_transcript_path(&session.cwd, id).is_some(),
+        )
     }
 
     /// The threads each open Codex tab currently shows, by session slot: its
@@ -17080,7 +17225,7 @@ impl MuxDockApp {
     }
 
     /// Whether a cached dock card no longer shows what its session reports:
-    /// the Codex context read from the screen, or a Live Share line whose
+    /// the Codex footer read from the screen, or a Live Share line whose
     /// viewers or phase changed on the relay task (ADR-0280).
     fn agent_dock_entries_stale(&self) -> bool {
         self.agent_dock_entries.iter().any(|entry| {
@@ -17089,6 +17234,14 @@ impl MuxDockApp {
                 .and_then(Option::as_ref)
                 .is_some_and(|session| {
                     entry.context_used_percent != local_codex_context_percent(session)
+                        || (session.tool == muxdock_core::tool::ToolKind::Codex
+                            && session.join_share.is_none()
+                            && {
+                                let (model, effort) =
+                                    self.codex_dock_model_effort(entry.session_idx, session);
+                                entry.model != model || entry.effort != effort
+                            })
+                        || entry.background_terminals != codex_background_terminals(session)
                         || entry.live_share != live_share_dock_status(session)
                 })
         })
@@ -17136,12 +17289,7 @@ impl MuxDockApp {
                     .and_then(|e| e.balance.clone())
             });
 
-            let stats = self
-                .dock_polling
-                .stats
-                .get(&idx)
-                .cloned()
-                .unwrap_or_default();
+            let stats = self.dock_display_stats(idx, session);
 
             // Status is the panel-independent value computed by
             // `recompute_live_statuses` (called before every rebuild site).
@@ -17281,7 +17429,6 @@ impl MuxDockApp {
 
             let live_share = live_share_dock_status(session);
 
-            let local_effort = self.dock_effort_for_session(idx, session, &stats);
             // A relayed session deliberately retains DockTarget::Unsupported;
             // authenticated project/server/stat metadata is display-only and
             // must not make this client poll or execute against the host target.
@@ -17289,7 +17436,6 @@ impl MuxDockApp {
                 &session.dock_target,
                 &session.cwd,
                 &stats,
-                local_effort,
                 join_display.as_ref().map(|display| &display.metadata),
             );
 
@@ -17307,6 +17453,7 @@ impl MuxDockApp {
                 git: display_fields.git,
                 usage: display_fields.usage,
                 context_used_percent: local_codex_context_percent(session),
+                background_terminals: codex_background_terminals(session),
                 subscription: display_fields.subscription,
                 activity,
                 model: display_fields.model,
@@ -17380,6 +17527,7 @@ impl MuxDockApp {
         // their exact sequence-tagged path.
         self.prune_invisible_applied_native_overlay_input_routes();
         record_render_stats_message(&msg);
+        self.session_record.note_message(&msg);
         if muxdock_platform::app_scope::is_isolated() {
             match &msg {
                 Message::ToggleSidePanel(kind) => isolated_gui_event_trace::record_action(
@@ -17772,11 +17920,8 @@ impl MuxDockApp {
                         RemoteSubagentMerge::Keep => {}
                     }
                     if let Some(children) = st.child_agents {
-                        if children.is_empty() {
-                            self.dock_polling.remote_child_agents.remove(&idx);
-                        } else {
-                            self.dock_polling.remote_child_agents.insert(idx, children);
-                        }
+                        // An empty live result also supersedes the slower helper snapshot.
+                        self.dock_polling.remote_child_agents.insert(idx, children);
                     }
                     // Git rode this fast round-trip: merge it into the session's
                     // DockStats so the git line tracks remote commits within
@@ -18248,6 +18393,11 @@ impl MuxDockApp {
                 Task::none()
             }
             Message::LiveShareRoomsTick => self.match_saved_live_share_rooms(),
+            Message::SessionRecordSync => {
+                self.sync_session_record();
+                Task::none()
+            }
+            Message::RestoreNextSession => self.restore_next_session(),
             Message::LiveShareResumed {
                 session_idx,
                 room,
@@ -18671,7 +18821,8 @@ impl MuxDockApp {
                 // makes this fire exactly once, even though Fix A re-queries
                 // the scale on every later move/resize.
                 self.restore_workbench_after_scale(id);
-                Task::none()
+                // Then the open Agent tabs of the last run (ADR-0299).
+                self.restore_sessions_after_scale(id)
             }
             Message::WindowScaleDetected { id, scale } => {
                 if !scale.is_finite() || scale <= 0.0 {
@@ -21101,6 +21252,26 @@ impl MuxDockApp {
                 if !app_isolation_policy::current().external_work() {
                     return Task::none();
                 }
+                if kind == UpdateCheckKind::Automatic
+                    && matches!(self.update_state, UpdateState::Ready(_))
+                {
+                    // The prepared release stays ready while the channel is
+                    // read; only a different release replaces it (ADR-0297).
+                    if !self.automatic_updates {
+                        return Task::none();
+                    }
+                    let channel = self.update_channel;
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                muxdock_platform::update::check(channel)
+                            })
+                            .await
+                            .map_err(|error| format!("Update check task failed: {error}"))?
+                        },
+                        Message::UpdateRecheckFinished,
+                    );
+                }
                 if !self.update_state.can_check() {
                     return Task::none();
                 }
@@ -21158,6 +21329,43 @@ impl MuxDockApp {
                         self.update_state = UpdateState::Failed(error);
                         Task::none()
                     }
+                }
+            }
+            Message::UpdateRecheckFinished(result) => {
+                if !app_isolation_policy::current().external_work() {
+                    return Task::none();
+                }
+                let UpdateState::Ready(ready) = &self.update_state else {
+                    return Task::none();
+                };
+                match result {
+                    // The channel moved past the prepared release: confirming
+                    // it would fail, so prepare the one the channel names now.
+                    Ok(Some(latest)) if latest.version != ready.version => {
+                        self.prepared_update = None;
+                        if self.automatic_updates {
+                            self.update_state = UpdateState::Downloading(
+                                latest.clone(),
+                                DownloadProgress::default(),
+                            );
+                            update_prepare_task(
+                                UpdateCheckKind::Automatic,
+                                self.update_channel,
+                                latest,
+                            )
+                        } else {
+                            self.update_state = UpdateState::Available(latest);
+                            Task::none()
+                        }
+                    }
+                    // Withdrawn: nothing newer than this build is offered.
+                    Ok(None) => {
+                        self.prepared_update = None;
+                        self.update_state = UpdateState::UpToDate;
+                        Task::none()
+                    }
+                    // Same release, or offline: stay ready, quietly.
+                    Ok(Some(_)) | Err(_) => Task::none(),
                 }
             }
             Message::UpdateDownloadProgress { version, progress } => {
@@ -21247,7 +21455,9 @@ impl MuxDockApp {
                                 })
                                 .await
                                 .map_err(|error| {
-                                    format!("Update confirmation task failed: {error}")
+                                    muxdock_platform::update::ConfirmError::Failed(format!(
+                                        "Update confirmation task failed: {error}"
+                                    ))
                                 })?
                             },
                             Message::UpdateConfirmFinished,
@@ -21276,7 +21486,16 @@ impl MuxDockApp {
                         );
                         Task::none()
                     }
-                    Err(error) => {
+                    Err(muxdock_platform::update::ConfirmError::Superseded(latest)) => {
+                        // A newer release (or a re-signed one) replaced the
+                        // prepared update. Nothing was closed yet: prepare it
+                        // and let the user restart again once it is ready,
+                        // instead of reporting a failure (ADR-0297).
+                        self.update_state =
+                            UpdateState::Downloading(latest.clone(), DownloadProgress::default());
+                        update_prepare_task(UpdateCheckKind::Manual, self.update_channel, latest)
+                    }
+                    Err(muxdock_platform::update::ConfirmError::Failed(error)) => {
                         self.update_state = UpdateState::Failed(error);
                         Task::none()
                     }
@@ -21921,6 +22140,9 @@ impl MuxDockApp {
                     };
                     self.update_open_session_location(session_idx, id, root);
                 } else if let Some((probe_renderer, probe_window, probe_profile)) = probe_profile {
+                    if role == WindowRole::Main {
+                        self.schedule_session_restore(id, true);
+                    }
                     // Phase 0 display automation must not depend on the user's
                     // shortcut overrides or persisted workbench. This hook is
                     // reachable only behind the exact native-probe opt-in. The
@@ -21997,6 +22219,9 @@ impl MuxDockApp {
                     // `WindowScaleChanged` (even when unchanged), so the restore
                     // is guaranteed to run exactly once.
                     self.pending_workbench_restore = Some(id);
+                }
+                if role == WindowRole::Main {
+                    self.schedule_session_restore(id, false);
                 }
                 // Prime the scale factor for the new window and also read its initial geometry.
                 let scale_task = self.request_window_scale(id);
@@ -23094,9 +23319,7 @@ impl MuxDockApp {
                     .with_codex_frame_retention(
                         session.tool == muxdock_core::tool::ToolKind::Codex && !session.is_relay(),
                     )
-                    .with_codex_input_surface(
-                        session.tool == muxdock_core::tool::ToolKind::Codex && !session.is_relay(),
-                    )
+                    .with_codex_input_surface(session.tool == muxdock_core::tool::ToolKind::Codex)
                     .with_cursor_overlay_mode(cursor_overlay_mode_for_tool(session.tool))
                     .view::<Message>(
                         focused,
@@ -25121,6 +25344,19 @@ impl MuxDockApp {
             Subscription::none()
         };
 
+        // Open-tab record (ADR-0299): one deadline after activity, so an idle
+        // app never wakes for it; the restore starts one tab a second.
+        let session_record_sub = if self.session_record.wants_sync() {
+            iced::time::every(session_restore::SYNC_DELAY).map(|_| Message::SessionRecordSync)
+        } else {
+            Subscription::none()
+        };
+        let session_restore_sub = if self.session_record.restoring() {
+            iced::time::every(session_restore::RESTORE_SPACING).map(|_| Message::RestoreNextSession)
+        } else {
+            Subscription::none()
+        };
+
         let live_share_rooms_sub =
             if app_isolation_policy::current().external_work() && self.host_rooms.has_rooms() {
                 iced::time::every(LIVE_SHARE_ROOMS_TICK).map(|_| Message::LiveShareRoomsTick)
@@ -25140,9 +25376,10 @@ impl MuxDockApp {
 
         // Official builds follow Zed's quiet hourly cadence. The subscription
         // is absent when automatic updates are disabled, the updater is not
-        // configured, or another update phase is active.
+        // configured, or another update phase is active. It keeps running
+        // while an update is ready, so a newer release replaces it (ADR-0297).
         let update_check_sub = if policy.automatic_updates(self.automatic_updates)
-            && self.update_state.can_check()
+            && self.update_state.checks_hourly()
             && muxdock_platform::update::is_configured()
         {
             iced::time::every(UPDATE_CHECK_INTERVAL)
@@ -25198,6 +25435,8 @@ impl MuxDockApp {
             session_connect_sub,
             live_share_start_watchdog_sub,
             live_share_rooms_sub,
+            session_record_sub,
+            session_restore_sub,
             live_share_join_watchdog_sub,
             update_check_sub,
             native_overlay_cancel_sub,
@@ -25866,22 +26105,6 @@ fn session_actions_prompt_history_timeout(target: &session::DockTarget) -> Optio
         | session::DockTarget::Wsl { .. }
         | session::DockTarget::Unsupported => None,
     }
-}
-
-/// The local folder the migration prompt points Codex at for the Claude memory
-/// it imported: `<CODEX_HOME or ~/.codex>/imported-claude-memory/projects/`.
-/// The prompt only names the path; MuxDock never reads it.
-fn imported_claude_memory_root() -> String {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")));
-    imported_claude_memory_root_in(codex_home)
-}
-
-fn imported_claude_memory_root_in(codex_home: Option<std::path::PathBuf>) -> String {
-    let codex_home = codex_home.unwrap_or_else(|| std::path::Path::new("~").join(".codex"));
-    let root = codex_home.join("imported-claude-memory").join("projects");
-    format!("{}{}", root.display(), std::path::MAIN_SEPARATOR)
 }
 
 #[cfg(test)]
@@ -28342,6 +28565,10 @@ mod tests {
             session_idx,
             &muxdock_ui::TerminalEvent::WriteToPty(vec![0x1b, b'[', b'M']),
         ));
+        drop(app.handle_terminal_event(
+            session_idx,
+            &muxdock_ui::TerminalEvent::MouseMotion(b"\x1b[<35;3;2M".to_vec()),
+        ));
         drop(
             app.handle_terminal_event(session_idx, &muxdock_ui::TerminalEvent::PasteFromClipboard),
         );
@@ -28902,6 +29129,89 @@ mod tests {
         assert_eq!(installing.tooltip, "Update installation in progress");
     }
 
+    fn release(version: &str) -> UpdateInfo {
+        UpdateInfo {
+            version: version.to_owned(),
+            notes: None,
+            published_at: None,
+        }
+    }
+
+    fn app_with_ready_update(automatic_updates: bool) -> MuxDockApp {
+        let mut app = MuxDockApp::new_inner();
+        app.automatic_updates = automatic_updates;
+        app.update_state = UpdateState::Ready(release("0.1.41"));
+        app
+    }
+
+    /// ADR-0297: the hourly check reads the channel while an update is ready
+    /// and leaves it ready.
+    #[test]
+    fn automatic_check_while_ready_keeps_the_update_ready() {
+        let mut app = app_with_ready_update(true);
+        drop(app.update(Message::UpdateCheck(UpdateCheckKind::Automatic)));
+        assert_eq!(app.update_state, UpdateState::Ready(release("0.1.41")));
+    }
+
+    #[test]
+    fn ready_update_moves_to_a_newer_release_without_failing() {
+        let mut app = app_with_ready_update(true);
+        drop(app.update(Message::UpdateRecheckFinished(Ok(Some(release("0.1.41"))))));
+        assert_eq!(app.update_state, UpdateState::Ready(release("0.1.41")));
+        drop(app.update(Message::UpdateRecheckFinished(Err("offline".to_owned()))));
+        assert_eq!(app.update_state, UpdateState::Ready(release("0.1.41")));
+
+        drop(app.update(Message::UpdateRecheckFinished(Ok(Some(release("0.1.43"))))));
+        assert_eq!(
+            app.update_state,
+            UpdateState::Downloading(release("0.1.43"), DownloadProgress::default())
+        );
+        assert!(app.prepared_update.is_none());
+    }
+
+    #[test]
+    fn ready_update_offers_a_newer_release_when_automatic_updates_are_off() {
+        let mut app = app_with_ready_update(false);
+        drop(app.update(Message::UpdateRecheckFinished(Ok(Some(release("0.1.43"))))));
+        assert_eq!(app.update_state, UpdateState::Available(release("0.1.43")));
+    }
+
+    #[test]
+    fn ready_update_withdrawn_from_the_channel_is_dropped() {
+        let mut app = app_with_ready_update(true);
+        drop(app.update(Message::UpdateRecheckFinished(Ok(None))));
+        assert_eq!(app.update_state, UpdateState::UpToDate);
+    }
+
+    /// ADR-0297: restarting for an update the channel has since replaced
+    /// prepares the replacement instead of reporting a failure.
+    #[test]
+    fn superseded_confirmation_prepares_the_newer_release() {
+        use muxdock_platform::update::ConfirmError;
+
+        let mut app = MuxDockApp::new_inner();
+        app.update_state = UpdateState::Verifying(release("0.1.41"));
+        drop(app.update(Message::UpdateConfirmFinished(Err(
+            ConfirmError::Superseded(release("0.1.43")),
+        ))));
+        assert_eq!(
+            app.update_state,
+            UpdateState::Downloading(release("0.1.43"), DownloadProgress::default())
+        );
+        assert!(app.shutdown.is_none());
+
+        app.update_state = UpdateState::Verifying(release("0.1.41"));
+        drop(
+            app.update(Message::UpdateConfirmFinished(Err(ConfirmError::Failed(
+                "The selected update is no longer available.".to_owned(),
+            )))),
+        );
+        assert_eq!(
+            app.update_state,
+            UpdateState::Failed("The selected update is no longer available.".to_owned())
+        );
+    }
+
     #[test]
     fn local_claude_manifest_poll_is_narrowly_gated() {
         use muxdock_core::tool::ToolKind;
@@ -29217,7 +29527,7 @@ mod tests {
             })),
         };
 
-        let display = agent_dock_display_fields(&target, "", &stats, None, Some(&metadata));
+        let display = agent_dock_display_fields(&target, "", &stats, Some(&metadata));
 
         assert_eq!(target, session::DockTarget::Unsupported);
         assert_eq!(display.cwd, "/git/muxdock");
@@ -30147,6 +30457,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codex_dock_follows_model_and_effort_before_the_next_turn_per_tab() {
+        let mut app = MuxDockApp::new_inner();
+        app.scheduled_inputs.clear();
+        for idx in 0..2 {
+            let mut session =
+                relay_dock_session(live_share::JoinShareController::detached_for_test());
+            session.join_share = None;
+            session.dock_target = session::DockTarget::Local;
+            session.tool = muxdock_core::tool::ToolKind::Codex;
+            session
+                .terminal_runtime
+                .set_screen_semantic_tool(session.tool);
+            app.sessions.push(Some(session));
+            app.dock_polling.stats.insert(
+                idx,
+                DockStats {
+                    model: Some("gpt-6-astra".into()),
+                    effort: Some("high".into()),
+                    ..DockStats::default()
+                },
+            );
+        }
+        app.rebuild_agent_dock_entries();
+        let runtime = app.sessions[0].as_ref().unwrap().terminal_runtime.clone();
+        for effort in ["medium", "xhigh"] {
+            runtime.feed_output(
+                format!("\x1b[2J\x1b[H› \r\n\r\nGPT-6 Sol {effort} · ~/sample\x1b[1;3H").as_bytes(),
+            );
+            assert!(app.agent_dock_entries_stale());
+            app.rebuild_agent_dock_entries();
+            assert!(!app.agent_dock_entries_stale());
+            let card = &app.agent_dock_entries[0];
+            assert_eq!(card.model.as_deref(), Some("gpt-6-sol"));
+            assert_eq!(card.effort.as_deref(), Some(effort));
+            assert_eq!(
+                app.agent_dock_entries[1].model.as_deref(),
+                Some("gpt-6-astra")
+            );
+            assert_eq!(app.agent_dock_entries[1].effort.as_deref(), Some("high"));
+            assert_eq!(
+                app.live_share_metadata(0).unwrap().effort.as_deref(),
+                Some(effort)
+            );
+        }
+    }
+
     /// Viewer presence and the share's phase change on the relay task, which
     /// only wakes the UI. The repaint must see that the cached card is out of
     /// date: before ADR-0280 a host card read "waiting for viewers" with two
@@ -30378,31 +30735,6 @@ mod tests {
             }),
             Some(std::time::Duration::from_secs(5))
         );
-    }
-
-    #[test]
-    fn imported_claude_memory_root_lives_under_codex_home() {
-        let codex_home = std::path::PathBuf::from("codex-home");
-        let expected = format!(
-            "{}{}",
-            codex_home
-                .join("imported-claude-memory")
-                .join("projects")
-                .display(),
-            std::path::MAIN_SEPARATOR
-        );
-        assert_eq!(imported_claude_memory_root_in(Some(codex_home)), expected);
-    }
-
-    #[test]
-    fn imported_claude_memory_root_falls_back_to_tilde_codex() {
-        let root = imported_claude_memory_root_in(None);
-        assert!(root.starts_with('~'), "{root}");
-        assert!(
-            root.ends_with(std::path::MAIN_SEPARATOR),
-            "the prompt names a folder: {root}"
-        );
-        assert!(root.contains("imported-claude-memory"), "{root}");
     }
 
     #[test]
@@ -31298,6 +31630,71 @@ mod tests {
         );
         // No owning project (e.g. a profile-less ad-hoc session) → local.
         assert_eq!(dock_target_from_project(None), session::DockTarget::Local);
+    }
+
+    /// ADR-0298: an SSH tab whose remote probe has not confirmed a conversation
+    /// relaunches from the launch's own resume id or fresh, never from the
+    /// scraped id (a pasted `<uuid>-name.png` was resumed and failed with "No
+    /// conversation found" on every Enter). Local tabs take the first
+    /// candidate whose transcript exists.
+    #[test]
+    fn relaunch_resumes_only_a_confirmed_claude_conversation() {
+        let ssh = session::DockTarget::Ssh {
+            host_arg: "carol@nova".into(),
+            port: None,
+            project_path: "/git/orchard".into(),
+        };
+        let scraped = || [None, None, Some("scraped".to_string())];
+        let any_transcript = |_: &str| true;
+        assert_eq!(
+            confirmed_claude_relaunch_id(&ssh, false, None, scraped(), any_transcript),
+            None
+        );
+        assert_eq!(
+            confirmed_claude_relaunch_id(&ssh, false, Some("remote"), scraped(), any_transcript)
+                .as_deref(),
+            Some("remote")
+        );
+
+        let local = session::DockTarget::Local;
+        let candidates = || {
+            [
+                Some("manifest".to_string()),
+                Some("shown".to_string()),
+                Some("scraped".to_string()),
+            ]
+        };
+        assert_eq!(
+            confirmed_claude_relaunch_id(&local, true, None, candidates(), any_transcript)
+                .as_deref(),
+            Some("manifest")
+        );
+        assert_eq!(
+            confirmed_claude_relaunch_id(&local, true, None, candidates(), |id| id == "shown")
+                .as_deref(),
+            Some("shown")
+        );
+        assert_eq!(
+            confirmed_claude_relaunch_id(&local, true, None, candidates(), |_| false),
+            None
+        );
+        // A Live Share project tab may not read local files.
+        assert_eq!(
+            confirmed_claude_relaunch_id(&local, false, None, candidates(), any_transcript),
+            None
+        );
+        assert_eq!(
+            confirmed_claude_relaunch_id(
+                &session::DockTarget::Wsl {
+                    distro: "Ubuntu".into()
+                },
+                false,
+                Some("remote"),
+                scraped(),
+                any_transcript
+            ),
+            None
+        );
     }
 
     /// SSH sessions: `live_session_id` returns None (manifest is on the remote

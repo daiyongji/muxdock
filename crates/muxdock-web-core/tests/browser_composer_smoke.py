@@ -250,6 +250,16 @@ harness = r'''
     terminalCommandStart.click();
     expect(frames.length === count, "permission controls never inject a slash or clear a remote draft");
     expect(draftStore.draft === "中文草稿 “英国”", "permission controls persist the stashed message draft");
+    const slash = new KeyboardEvent("keydown", {
+      key: "/", code: "Slash", ctrlKey: true, bubbles: true, cancelable: true,
+    });
+    terminalInput.dispatchEvent(slash);
+    const shortcut = terminalCommandControls.querySelector('[data-key="ctrl-/"]');
+    expect(visible(shortcut), "Ctrl+/ is available without a physical keyboard");
+    shortcut.click();
+    expect(slash.defaultPrevented && frames.length === count + 2
+      && frames.at(-2).name === "ctrl-/" && frames.at(-2).state === 8 && frames.at(-1).name === "ctrl-/",
+      "keyboard and edit bar each forward Ctrl+/ once");
     key("ArrowDown");
     document.querySelector('[data-terminal-text="2"]').click();
     enterButton.click();

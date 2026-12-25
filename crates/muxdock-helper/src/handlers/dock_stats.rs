@@ -15,9 +15,8 @@ use muxdock_core::project_view::claude_code::{
     read_project_model, read_session_model, read_session_usage, resolve_context_model,
 };
 use muxdock_core::project_view::codex::{
-    codex_usage_for_resolved_rollout, fetch_codex_usage_resolved, read_codex_default_config,
-    read_codex_session_activity, read_codex_session_config, read_codex_session_usage,
-    resolve_session_rollout,
+    codex_usage_for_resolved_rollout, fetch_codex_usage_resolved, read_codex_activity_and_config,
+    read_codex_default_config, read_codex_session_usage, resolve_session_rollout,
 };
 use muxdock_core::project_view::encode_project_path;
 use muxdock_helper_proto::{
@@ -226,9 +225,9 @@ fn resolve_codex_context(
     );
     let mut extra = BTreeMap::new();
     let defaults = read_codex_default_config(codex_dir);
-    let session_config = candidate
+    let (activity, session_config) = candidate
         .as_ref()
-        .and_then(|candidate| read_codex_session_config(&candidate.path));
+        .map_or_default(|candidate| read_codex_activity_and_config(&candidate.path));
     if let Some(model) = session_config
         .as_ref()
         .and_then(|config| config.model.clone())
@@ -273,7 +272,7 @@ fn resolve_codex_context(
     // SSH Codex has no other path to these — the fast live-status tick reads
     // ~/.claude only — so they ride this helper response's open-ended `extra`
     // bag (ADR-0013, no protocol bump).
-    if let Some(activity) = read_codex_session_activity(&candidate.path) {
+    if let Some(activity) = activity {
         if let Some(summary) = activity.summary {
             extra.insert(DOCK_EXTRA_CODEX_THREAD_NAME.to_string(), summary);
         }

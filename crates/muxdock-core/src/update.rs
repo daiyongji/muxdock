@@ -96,6 +96,14 @@ impl UpdateState {
         )
     }
 
+    /// Whether the quiet hourly check runs in this state: every state a check
+    /// may start from, plus `Ready`, whose prepared release the channel may
+    /// since have replaced (ADR-0297).
+    #[must_use]
+    pub const fn checks_hourly(&self) -> bool {
+        self.can_check() || matches!(self, Self::Ready(_))
+    }
+
     #[must_use]
     pub const fn can_download(&self) -> bool {
         matches!(self, Self::Available(_))
@@ -159,6 +167,20 @@ mod tests {
         assert!(!UpdateState::Ready(update()).can_check());
         assert!(!UpdateState::Verifying(update()).can_check());
         assert!(!UpdateState::Installing(update()).can_check());
+    }
+
+    #[test]
+    fn hourly_check_also_runs_while_an_update_is_ready() {
+        assert!(UpdateState::Idle.checks_hourly());
+        assert!(UpdateState::Available(update()).checks_hourly());
+        assert!(UpdateState::Failed("offline".to_owned()).checks_hourly());
+        assert!(UpdateState::Ready(update()).checks_hourly());
+        assert!(!UpdateState::Unavailable.checks_hourly());
+        assert!(!UpdateState::MicrosoftStoreManaged.checks_hourly());
+        assert!(!UpdateState::Checking.checks_hourly());
+        assert!(!UpdateState::Downloading(update(), DownloadProgress::default()).checks_hourly());
+        assert!(!UpdateState::Verifying(update()).checks_hourly());
+        assert!(!UpdateState::Installing(update()).checks_hourly());
     }
 
     #[test]

@@ -555,6 +555,8 @@ pub struct AgentDockEntry {
     /// Codex's live footer percentage, independent of rollout binding. Display
     /// only: it must not be converted into fabricated token counts or identity.
     pub context_used_percent: Option<u8>,
+    /// Live Codex terminal count, independent of the current turn.
+    pub background_terminals: Option<u32>,
     pub subscription: Option<SubscriptionUsage>,
     /// Task subject + last tool call. `Some` only for local Claude Code
     /// sessions; `None` for every other tool/host (deliberate follow-up).

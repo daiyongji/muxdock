@@ -1224,6 +1224,8 @@ pub enum TerminalEvent {
     WriteText(String),
     /// Already-encoded control, key, or mouse input.
     WriteToPty(Vec<u8>),
+    /// Only pointer movement. Button edges and wheel steps stay ordered.
+    MouseMotion(Vec<u8>),
     OpenContextMenu {
         x: f32,
         y: f32,

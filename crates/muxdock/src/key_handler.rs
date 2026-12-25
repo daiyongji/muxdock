@@ -280,28 +280,31 @@ fn codex_mentions_at_caret(screen: &muxdock_core::vt::screen::ScreenBuffer) -> b
         })
 }
 
-/// Claude Code's interactive Ctrl+Z action is Unix job-control suspend. A
-/// MuxDock agent tab owns Claude directly in its PTY; there is no parent shell
-/// waiting behind it to accept the documented `fg` command. Forwarding the
-/// byte therefore leaves the tab with a live but stopped child and no usable
-/// input path. Claude Code deliberately keeps Ctrl+_ (0x1f) as its input-undo
-/// action, so use that compatible meaning for the direct Claude sessions that
-/// MuxDock owns. Shell tabs continue through `terminal_key_bytes` unchanged.
-fn claude_direct_ctrl_z_bytes(
+/// Direct agents have no parent shell to resume them. Claude uses Ctrl+_
+/// for undo (ADR-0170). Shared-project Codex runs on the Host, where Ctrl+Z
+/// can leave and re-enter the alternate screen. Its undo key is F7 (ADR-0305).
+fn agent_ctrl_z_bytes(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
     tool: muxdock_core::tool::ToolKind,
+    shared_project: bool,
 ) -> Option<Vec<u8>> {
-    if tool == muxdock_core::tool::ToolKind::ClaudeCode
-        && modifiers.control()
-        && !modifiers.shift()
-        && !modifiers.alt()
-        && !modifiers.logo()
-        && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("z"))
+    use muxdock_core::tool::ToolKind;
+    if modifiers != keyboard::Modifiers::CTRL
+        || !matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("z"))
     {
-        Some(vec![0x1f])
-    } else {
-        None
+        return None;
+    }
+    match tool {
+        ToolKind::ClaudeCode => Some(vec![0x1f]),
+        ToolKind::Codex if shared_project => input::key_to_bytes(
+            &keyboard::Key::Named(keyboard::key::Named::F7),
+            keyboard::Modifiers::empty(),
+            None,
+            false,
+            keyboard::Location::Standard,
+        ),
+        _ => None,
     }
 }
 
@@ -798,19 +801,14 @@ impl MuxDockApp {
         // A shared-project tab whose connection is down: Enter retries now
         // with the saved credential instead of waiting for the next attempt
         // (ADR-0230). A connected tab that may not type: Enter asks for its
-        // control back (ADR-0235). Nothing typed in either could reach the
-        // Host anyway.
+        // screen back before requesting control (ADR-0235, ADR-0302).
         if let Some(sidx) = self.focused_session_idx()
             && let Some(Some(session)) = self.sessions.get(sidx)
             && let Some(project) = session.project_share.as_ref()
-            && (project.offline() || project.watching())
+            && !project.can_input()
         {
             if matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) {
-                if project.offline() {
-                    project.connection.retry_connection();
-                } else {
-                    project.reclaim_now();
-                }
+                project.retry_now();
             }
             return Task::none();
         }
@@ -855,11 +853,13 @@ impl MuxDockApp {
         // DEC mode 9001 needs Escape as a serialized Win32 key record: a bare
         // `0x1b` is ignored once that mode becomes active.
         let (decckm, win32_input_mode) = self.focused_key_modes();
-        let tool = self
+        let (tool, shared_project) = self
             .focused_session_idx()
             .and_then(|idx| self.sessions.get(idx))
             .and_then(Option::as_ref)
-            .map_or(muxdock_core::tool::ToolKind::Shell, |session| session.tool);
+            .map_or((muxdock_core::tool::ToolKind::Shell, false), |session| {
+                (session.tool, session.project_share.is_some())
+            });
         let mention_cursor_bytes = self.focused_session_idx().and_then(|idx| {
             if !matches!(
                 key,
@@ -882,7 +882,7 @@ impl MuxDockApp {
             codex_mentions_cursor_bytes(key, modifiers, text, tool, &screen, &state)
         });
         let bytes = mention_cursor_bytes
-            .or_else(|| claude_direct_ctrl_z_bytes(key, modifiers, tool))
+            .or_else(|| agent_ctrl_z_bytes(key, modifiers, tool, shared_project))
             .or_else(|| {
                 terminal_key_bytes(key, modifiers, text, decckm, win32_input_mode, location)
             });
@@ -1055,7 +1055,7 @@ mod tests {
     use iced::keyboard::{self, key::Named};
 
     use super::{
-        ClipboardChord, SelectionEditIntent, TabFocus, claude_direct_ctrl_z_bytes, clipboard_chord,
+        ClipboardChord, SelectionEditIntent, TabFocus, agent_ctrl_z_bytes, clipboard_chord,
         codex_mentions_at_caret, codex_mentions_cursor_bytes, command_key_is_swallowed,
         next_terminal_font_size, palette_captures_window, selection_edit_intent, tab_focus,
         terminal_key_bytes,
@@ -1687,27 +1687,55 @@ mod tests {
     fn claude_ctrl_z_uses_input_undo_in_a_direct_agent_pty() {
         let z = character("z");
         assert_eq!(
-            claude_direct_ctrl_z_bytes(&z, keyboard::Modifiers::CTRL, ToolKind::ClaudeCode),
+            agent_ctrl_z_bytes(&z, keyboard::Modifiers::CTRL, ToolKind::ClaudeCode, false),
             Some(vec![0x1f]),
             "a direct Claude PTY has no parent shell for fg; Ctrl+_ is Claude's undo byte"
         );
         assert_eq!(
-            claude_direct_ctrl_z_bytes(&z, keyboard::Modifiers::CTRL, ToolKind::Shell),
+            agent_ctrl_z_bytes(&z, keyboard::Modifiers::CTRL, ToolKind::Shell, false),
             None,
             "shell tabs retain native Ctrl+Z job control"
         );
     }
 
     #[test]
-    fn claude_shifted_or_modified_ctrl_z_is_not_rewritten() {
+    fn only_shared_project_codex_maps_ctrl_z_to_plain_f7() {
+        let ctrl = keyboard::Modifiers::CTRL;
+        for z in [character("z"), character("Z")] {
+            assert_eq!(
+                agent_ctrl_z_bytes(&z, ctrl, ToolKind::Codex, true).as_deref(),
+                Some(b"\x1b[18~".as_slice())
+            );
+            assert_eq!(agent_ctrl_z_bytes(&z, ctrl, ToolKind::Codex, false), None);
+            assert_eq!(agent_ctrl_z_bytes(&z, ctrl, ToolKind::OpenCode, true), None);
+            assert_eq!(agent_ctrl_z_bytes(&z, ctrl, ToolKind::Shell, true), None);
+            assert_eq!(
+                agent_ctrl_z_bytes(&z, ctrl, ToolKind::ClaudeCode, true),
+                Some(vec![0x1f])
+            );
+        }
+        assert_eq!(
+            agent_ctrl_z_bytes(&character("x"), ctrl, ToolKind::Codex, true),
+            None
+        );
+    }
+
+    #[test]
+    fn shifted_or_modified_ctrl_z_is_not_rewritten() {
         let z = character("z");
         for modifiers in [
+            keyboard::Modifiers::empty(),
+            keyboard::Modifiers::ALT,
             keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
             keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
             keyboard::Modifiers::CTRL | keyboard::Modifiers::LOGO,
         ] {
             assert_eq!(
-                claude_direct_ctrl_z_bytes(&z, modifiers, ToolKind::ClaudeCode),
+                agent_ctrl_z_bytes(&z, modifiers, ToolKind::ClaudeCode, false),
+                None
+            );
+            assert_eq!(
+                agent_ctrl_z_bytes(&z, modifiers, ToolKind::Codex, true),
                 None
             );
         }

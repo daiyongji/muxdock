@@ -13,6 +13,37 @@ fn terminal() -> Terminal {
 }
 
 #[test]
+fn reattach_after_wide_repaint_and_alt_resize_keeps_the_same_cut() -> TestResult {
+    let mut original = terminal();
+    original.parser.sink_mut().set_app_managed_screen(true);
+    original.parser.feed("\x1b[?1049h甲乙\rX".as_bytes());
+    for _ in 0..24 {
+        original.parser.feed(b"\r\n");
+    }
+    original
+        .parser
+        .sink_mut()
+        .resize(ScreenSize { cols: 72, rows: 24 });
+    original.parser.feed("中\rZ".as_bytes());
+    let snapshot = original
+        .parser
+        .export_terminal_bootstrap(TerminalSeq::new(42))?;
+    let packed = compress(&snapshot)?;
+    assert_eq!(packed.base_terminal_seq, 42);
+    let (seq, mut restored) = VtParser::import_terminal_bootstrap(packed.payload.decode()?)?;
+    assert_eq!(seq.get(), 42);
+    assert_eq!(restored.sink().cell(23, 0).ch, 'Z');
+    assert_eq!(restored.sink().cell(23, 1).ch, ' ');
+    restored.feed(b"!");
+    original.parser.feed(b"!");
+    assert_eq!(
+        restored.export_terminal_bootstrap(seq)?,
+        original.parser.export_terminal_bootstrap(seq)?
+    );
+    Ok(())
+}
+
+#[test]
 fn snapshot_and_replay_have_one_cut_across_partial_vt_and_resize() -> TestResult {
     let mut original = terminal();
     original.parser.feed(b"hello\x1b[3");

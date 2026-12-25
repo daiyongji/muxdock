@@ -53,6 +53,7 @@ fn boot() -> (Gallery, iced::Task<Message>) {
         git: None,
         usage: None,
         context_used_percent: None,
+        background_terminals: None,
         subscription: None,
         activity: None,
         model: None,

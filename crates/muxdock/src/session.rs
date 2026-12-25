@@ -506,7 +506,7 @@ pub enum FeedNotification {
     UrgentSemantic,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ScreenSemanticFingerprint {
     /// Effective present-tense busy state. Claude's retry countdown is
     /// equivalent to its normal interrupt marker for Agent Dock status.
@@ -519,15 +519,23 @@ struct ScreenSemanticFingerprint {
     capacity_retry_markers: Option<usize>,
     /// Display-only context from the committed Codex composer footer.
     context_used_percent: Option<u8>,
+    codex_model_effort: Option<(String, String)>,
+    background_terminals: Option<u32>,
 }
 
 impl ScreenSemanticFingerprint {
-    fn capture(tool: ToolKind, screen: &ScreenBuffer) -> Self {
+    fn status(&self) -> (bool, bool) {
+        (self.busy, self.background_shell_wait)
+    }
+
+    fn capture(tool: ToolKind, screen: &ScreenBuffer, previous: Option<&Self>) -> Self {
         let marker_busy = tool
             .busy_markers()
             .iter()
             .any(|marker| screen.visible_contains(marker));
         if tool != ToolKind::ClaudeCode {
+            let rows = (tool == ToolKind::Codex).then(|| screen.visible_rows());
+            let cursor = usize::from(screen.cursor_row());
             return Self {
                 busy: marker_busy,
                 background_shell_wait: false,
@@ -538,14 +546,30 @@ impl ScreenSemanticFingerprint {
                         )
                     })
                     .flatten(),
-                context_used_percent: (tool == ToolKind::Codex)
-                    .then(|| {
-                        muxdock_core::project_view::codex::parse_codex_context_percent(
-                            &screen.visible_rows(),
-                            usize::from(screen.cursor_row()),
-                        )
-                    })
-                    .flatten(),
+                context_used_percent: rows.as_ref().and_then(|rows| {
+                    muxdock_core::project_view::codex::parse_codex_context_percent(rows, cursor)
+                }),
+                codex_model_effort: rows.as_ref().and_then(|rows| {
+                    muxdock_core::project_view::codex::parse_codex_model_effort(rows, cursor)
+                        .or_else(|| {
+                            // The picker hides the footer. Keep the confirmed pair
+                            // while the user considers a session-only override.
+                            let pair = previous?.codex_model_effort.as_ref()?;
+                            rows.iter()
+                                .any(|row| {
+                                    let row = row.trim();
+                                    row == "› /model"
+                                        || row == "Select Model and Effort"
+                                        || row.starts_with("Select Reasoning Level for ")
+                                })
+                                .then(|| pair.clone())
+                        })
+                }),
+                background_terminals: rows.as_ref().and_then(|rows| {
+                    muxdock_core::project_view::codex::parse_codex_background_terminals(
+                        rows, cursor,
+                    )
+                }),
             };
         }
 
@@ -569,11 +593,13 @@ impl ScreenSemanticFingerprint {
             background_shell_wait,
             capacity_retry_markers: None,
             context_used_percent: None,
+            codex_model_effort: None,
+            background_terminals: None,
         }
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ScreenSemanticTracking {
     tool: ToolKind,
     fingerprint: ScreenSemanticFingerprint,
@@ -716,7 +742,7 @@ impl TerminalRuntime {
         drop(parser_guard);
         let screen = self.screen.lock_or_recover();
         if let Some(tracking) = self.screen_semantics.lock_or_recover().as_mut() {
-            tracking.fingerprint = ScreenSemanticFingerprint::capture(tracking.tool, &screen);
+            tracking.fingerprint = ScreenSemanticFingerprint::capture(tracking.tool, &screen, None);
         }
         drop(screen);
         self.visual_pending.store(false, Ordering::Relaxed);
@@ -782,7 +808,7 @@ impl TerminalRuntime {
         // baseline are one atomic configuration boundary.
         let parser_guard = self.parser.lock_or_recover();
         let screen = self.screen.lock_or_recover();
-        let fingerprint = ScreenSemanticFingerprint::capture(tool, &screen);
+        let fingerprint = ScreenSemanticFingerprint::capture(tool, &screen, None);
         let codex_title_spinner_seen = tool == ToolKind::Codex
             && muxdock_core::agent_dock::title_state::codex_title_shows_spinner(screen.title());
         drop(screen);
@@ -808,7 +834,7 @@ impl TerminalRuntime {
         let screen = self.screen.lock_or_recover();
         let guard = self.screen_semantics.lock_or_recover();
         let tracking = guard.as_ref().filter(|tracking| tracking.tool == tool);
-        let fingerprint = if tool == ToolKind::Codex
+        let status = if tool == ToolKind::Codex
             && muxdock_core::agent_dock::title_state::codex_title_is_authoritative(
                 screen.title(),
                 tracking.is_some_and(|tracking| tracking.codex_title_spinner_seen),
@@ -818,16 +844,30 @@ impl TerminalRuntime {
             // but never let a stale grid marker override Idle/Waiting here.
             // A plain title counts only once a spinner proved this Codex
             // titles its turns (ADR-0274).
-            ScreenSemanticFingerprint::default()
+            (false, false)
         } else {
             tracking.map_or_else(
-                || ScreenSemanticFingerprint::capture(tool, &screen),
-                |tracking| tracking.fingerprint,
+                || ScreenSemanticFingerprint::capture(tool, &screen, None).status(),
+                |tracking| tracking.fingerprint.status(),
             )
         };
         drop(guard);
         drop(screen);
-        (fingerprint.busy, fingerprint.background_shell_wait)
+        status
+    }
+
+    pub(crate) fn codex_model_effort(&self) -> Option<(String, String)> {
+        self.screen_semantics
+            .lock_or_recover()
+            .as_ref()
+            .and_then(|tracking| tracking.fingerprint.codex_model_effort.clone())
+    }
+
+    pub(crate) fn codex_background_terminals(&self) -> Option<u32> {
+        self.screen_semantics
+            .lock_or_recover()
+            .as_ref()
+            .and_then(|tracking| tracking.fingerprint.background_terminals)
     }
 
     pub(crate) fn codex_context_used_percent(&self) -> Option<u8> {
@@ -1043,12 +1083,18 @@ impl TerminalRuntime {
             tracking
                 .as_mut()
                 .map_or(ScreenSemanticWake::None, |tracking| {
-                    let next = ScreenSemanticFingerprint::capture(tracking.tool, &screen);
+                    let next = ScreenSemanticFingerprint::capture(
+                        tracking.tool,
+                        &screen,
+                        Some(&tracking.fingerprint),
+                    );
                     let changed = next != tracking.fingerprint;
                     let capacity_retry_changed =
                         next.capacity_retry_markers != tracking.fingerprint.capacity_retry_markers;
-                    let context_changed =
-                        next.context_used_percent != tracking.fingerprint.context_used_percent;
+                    let footer_changed = next.context_used_percent
+                        != tracking.fingerprint.context_used_percent
+                        || next.codex_model_effort != tracking.fingerprint.codex_model_effort
+                        || next.background_terminals != tracking.fingerprint.background_terminals;
                     tracking.fingerprint = next;
                     // Current Codex publishes an authoritative OSC title for Idle,
                     // Running, and Waiting. Keep its raw committed grid snapshot
@@ -1063,9 +1109,7 @@ impl TerminalRuntime {
                             tracking.codex_title_spinner_seen,
                         );
                     if !changed
-                        || (authoritative_codex_title
-                            && !capacity_retry_changed
-                            && !context_changed)
+                        || (authoritative_codex_title && !capacity_retry_changed && !footer_changed)
                     {
                         ScreenSemanticWake::None
                     } else if tracking.tool == ToolKind::ClaudeCode {
@@ -3147,6 +3191,88 @@ mod tests {
             ),
             FeedNotification::UrgentSemantic
         );
+    }
+
+    #[test]
+    fn codex_background_terminals_wake_hidden_card_on_count_changes() {
+        let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 80,
+            rows: 4,
+        })));
+        let runtime = TerminalRuntime::new(screen);
+        runtime.set_screen_semantic_tool(ToolKind::Codex);
+        runtime.set_render_visible(false);
+        feed_notification(&runtime, "\x1b]0;codex | project\x07› ".as_bytes());
+        for count in [2, 2, 3, 0] {
+            let previous = runtime.codex_background_terminals();
+            let hint = if count == 0 {
+                String::new()
+            } else {
+                format!("{count} background terminals running · /ps to view · /stop to close")
+            };
+            let update = format!("\x1b[2;1H\x1b[2K{hint}\x1b[1;3H");
+            let wake = feed_notification(&runtime, update.as_bytes());
+            let expected = (count > 0).then_some(count);
+            assert_eq!(runtime.codex_background_terminals(), expected);
+            assert_eq!(
+                wake,
+                if expected == previous {
+                    FeedNotification::None
+                } else {
+                    FeedNotification::UrgentSemantic
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn codex_effort_only_change_wakes_hidden_card_once_on_commit() {
+        let runtime = TerminalRuntime::new(Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize {
+            cols: 80,
+            rows: 4,
+        }))));
+        runtime.set_screen_semantic_tool(ToolKind::Codex);
+        runtime.set_render_visible(false);
+        feed_notification(
+            &runtime,
+            "\x1b]0;⠋ Working | example\x07› \r\nGPT-6 Sol high · ~/sample\x1b[1;3H".as_bytes(),
+        );
+        let update = "\x1b[2;1H\x1b[2KGPT-6 Sol xhigh · ~/sample\x1b[1;3H";
+        assert_eq!(
+            feed_notification(&runtime, format!("\x1b[?2026h{update}").as_bytes()),
+            FeedNotification::None
+        );
+        assert_eq!(
+            runtime.codex_model_effort(),
+            Some(("gpt-6-sol".into(), "high".into()))
+        );
+        assert_eq!(
+            feed_notification(&runtime, b"\x1b[?2026l"),
+            FeedNotification::UrgentSemantic
+        );
+        assert_eq!(
+            runtime.codex_model_effort(),
+            Some(("gpt-6-sol".into(), "xhigh".into()))
+        );
+        assert_eq!(
+            feed_notification(&runtime, update.as_bytes()),
+            FeedNotification::None
+        );
+        for menu in [
+            "› /model",
+            "Select Model and Effort",
+            "Select Reasoning Level for GPT-6 Sol",
+        ] {
+            let picker = format!("\x1b[2J\x1b[H{menu}");
+            assert_eq!(
+                feed_notification(&runtime, picker.as_bytes()),
+                FeedNotification::None
+            );
+            assert_eq!(
+                runtime.codex_model_effort(),
+                Some(("gpt-6-sol".into(), "xhigh".into()))
+            );
+        }
     }
 
     #[test]

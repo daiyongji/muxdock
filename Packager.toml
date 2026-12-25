@@ -1,6 +1,6 @@
 name = "muxdock"
 product-name = "MuxDock"
-version = "0.1.41"
+version = "0.1.42"
 identifier = "com.muxdock.app"
 publisher = "MuxDock"
 description = "Agent-native terminal for Claude Code, Codex, and OpenCode."

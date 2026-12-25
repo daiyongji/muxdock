@@ -1,5 +1,25 @@
 [
   {
+    "version": "0.1.42",
+    "date": "2026-12-25",
+    "en": [
+      "Shared projects combine pointer movements while waiting for a reply, leaving more room for typing, pasting and pressing Enter. The status bar distinguishes a full local queue, a refusal from the host and a missing reply.",
+      "If a shared project reconnects but the screen is missing, press Enter or choose Open to retry in the same tab. The retry sends no keystrokes to the session.",
+      "In a shared Codex tab you control, Ctrl+Z undoes an edit without suspending Codex. The input background has less vertical padding and the terminal keeps its normal text size.",
+      "When MuxDock starts again, it reopens Agent tabs that were open when you quit. It resumes a conversation only when it can identify it.",
+      "Agent Dock shows Codex background terminals and follows model and effort changes. Claude quota reset countdowns now handle timestamps with a time zone offset.",
+      "MuxDock keeps a verified update across restarts. If a newer version becomes available before you install it, MuxDock checks for the new version again."
+    ],
+    "zh": [
+      "共享工程等待主机回复时会合并鼠标移动请求，为打字、粘贴和回车留出更多空间。状态栏会区分本地队列已满、主机拒绝和未收到回复。",
+      "共享工程重连后如果画面没有恢复，可按回车或点击「打开」在原标签页重试。重试不会向会话发送按键。",
+      "在你控制的共享工程 Codex 标签页里，按 Ctrl+Z 可以撤销编辑，不会挂起 Codex。输入区灰底的上下留白减少，终端保留正常字号。",
+      "再次启动 MuxDock 时，会重新打开退出时保留的 Agent 标签页。只有能确认原对话时才会续接。",
+      "Agent Dock 可以显示 Codex 后台终端，并跟随模型和推理强度的变化。Claude 配额重置倒计时现在能正确处理带时区偏移的时间。",
+      "重启 MuxDock 后仍会保留已下载并验证的更新包。安装前如果有更新的版本发布，MuxDock 会重新检查可用版本。"
+    ]
+  },
+  {
     "version": "0.1.41",
     "date": "2026-12-11",
     "en": [

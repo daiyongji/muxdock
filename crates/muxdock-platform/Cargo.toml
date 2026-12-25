@@ -18,6 +18,7 @@ desktop = [
     "dep:clipboard-win",
     "dep:enigo",
     "dep:fontdb",
+    "dep:minisign-verify",
     "dep:muxdock-render",
     "dep:objc2",
     "dep:objc2-app-kit",
@@ -31,6 +32,9 @@ desktop = [
 cargo-packager-updater = { version = "0.2.3", optional = true, default-features = false, features = ["rustls-tls"] }
 dirs = "7"
 fontdb = { version = "0.24", optional = true }
+# Re-verifies an update kept from an earlier run (ADR-0296); the same version
+# cargo-packager-updater verifies downloads with.
+minisign-verify = { version = "0.2.5", optional = true }
 getrandom = "0.4"
 keyring = "4.1.6"
 # File-system watch that gates the local dock's git polling (ADR-0218).
@@ -62,7 +66,7 @@ bytemuck = { version = "1", optional = true }
 rand = { version = "0.10", features = ["thread_rng"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 
 # Server Host binaries (controller and session runner) allocate through
 # mimalloc on Linux: musl's allocator keeps freed memory (ADR-0272).

@@ -29,8 +29,68 @@ pub mod upload;
 
 const MAX_PENDING_REQUESTS: usize = 64;
 const COMMAND_CAPACITY: usize = 64;
+// Leave space for keys, clicks and other commands even with many busy tabs.
+const MOTION_HEADROOM: usize = 8;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Reply = oneshot::Sender<Result<ApiResult, ApiError>>;
+
+/// A transport failure drops the sender: the outcome is then unknown.
+pub enum TerminalReply {
+    Busy,
+    Host(Result<(), ApiError>),
+}
+
+pub type TerminalResponse = oneshot::Receiver<TerminalReply>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TerminalTraffic {
+    Motion,
+    Ordered,
+}
+
+enum Reply {
+    Api(oneshot::Sender<Result<ApiResult, ApiError>>),
+    Terminal(TerminalTraffic, oneshot::Sender<TerminalReply>),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Api(tx) => tx.is_closed(),
+            Self::Terminal(_, tx) => tx.is_closed(),
+        }
+    }
+
+    fn admit(self, pending: usize) -> Option<Self> {
+        let limit = if matches!(self, Self::Terminal(TerminalTraffic::Motion, _)) {
+            MAX_PENDING_REQUESTS - MOTION_HEADROOM
+        } else {
+            MAX_PENDING_REQUESTS
+        };
+        if pending < limit {
+            return Some(self);
+        }
+        match self {
+            Self::Api(tx) => {
+                let _ = tx.send(Err(unavailable("too many pending project requests")));
+            }
+            Self::Terminal(_, tx) => {
+                let _ = tx.send(TerminalReply::Busy);
+            }
+        }
+        None
+    }
+
+    fn answered(self, result: Result<ApiResult, ApiError>) {
+        match self {
+            Self::Api(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Terminal(_, tx) => {
+                let _ = tx.send(TerminalReply::Host(result.map(|_| ())));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -92,16 +152,41 @@ impl ClientHandle {
         &self,
         command: Command,
     ) -> Result<oneshot::Receiver<Result<ApiResult, ApiError>>, ApiError> {
+        let (reply, receiver) = oneshot::channel();
+        self.try_submit(command, Reply::Api(reply))?;
+        Ok(receiver)
+    }
+
+    /// Keep local overload distinct from a Host refusal or a lost reply.
+    /// # Errors
+    /// Returns an error before sending if validation or queue admission fails.
+    pub fn try_terminal(
+        &self,
+        command: Command,
+        traffic: TerminalTraffic,
+    ) -> Result<TerminalResponse, ApiError> {
+        let (reply, receiver) = oneshot::channel();
+        self.try_submit(command, Reply::Terminal(traffic, reply))?;
+        Ok(receiver)
+    }
+
+    fn try_submit(&self, command: Command, reply: Reply) -> Result<(), ApiError> {
         let request = Request {
             id: random_secret().map_err(|_| unavailable("request randomness unavailable"))?,
             command,
         };
         request.validate()?;
-        let (reply, receiver) = oneshot::channel();
-        self.sender
-            .try_send(Work::Request { request, reply })
+        let permit = self
+            .sender
+            .try_reserve()
             .map_err(|_| unavailable("project connection is closed or busy"))?;
-        Ok(receiver)
+        if matches!(reply, Reply::Terminal(TerminalTraffic::Motion, _))
+            && self.sender.capacity() < MOTION_HEADROOM
+        {
+            return Err(unavailable("project connection is busy"));
+        }
+        permit.send(Work::Request { request, reply });
+        Ok(())
     }
     /// Send one command and correlate only this locally generated request ID.
     /// # Errors
@@ -114,7 +199,10 @@ impl ClientHandle {
         let (reply, receiver) = oneshot::channel();
         timeout(self.request_timeout, async {
             self.sender
-                .send(Work::Request { request, reply })
+                .send(Work::Request {
+                    request,
+                    reply: Reply::Api(reply),
+                })
                 .await
                 .map_err(|_| unavailable("shared project connection closed"))?;
             receiver
@@ -142,7 +230,10 @@ impl ClientHandle {
         let (reply, receiver) = oneshot::channel();
         timeout(
             self.request_timeout,
-            self.sender.send(Work::Request { request, reply }),
+            self.sender.send(Work::Request {
+                request,
+                reply: Reply::Api(reply),
+            }),
         )
         .await
         .map_err(|_| unavailable("shared project connection is busy"))?
@@ -349,7 +440,9 @@ async fn run(
     };
     assembler.clear();
     for (_, reply) in pending {
-        let _ = reply.send(Err(failure.clone()));
+        if let Reply::Api(tx) = reply {
+            let _ = tx.send(Err(failure.clone()));
+        }
     }
     let _ = timeout(io_timeout, socket.close(None)).await;
 }
@@ -365,10 +458,9 @@ async fn submit(
     if reply.is_closed() {
         return Ok(());
     }
-    if pending.len() >= MAX_PENDING_REQUESTS {
-        let _ = reply.send(Err(unavailable("too many pending project requests")));
+    let Some(reply) = reply.admit(pending.len()) else {
         return Ok(());
-    }
+    };
     let id = request.id.clone();
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&request).map_err(|_| invalid("unable to encode project command"))?,
@@ -431,7 +523,7 @@ fn dispatch(
     match message {
         HostMessage::Response { response } => {
             if let Some(reply) = pending.remove(&response.id) {
-                let _ = reply.send(response.result);
+                reply.answered(response.result);
             }
         }
         HostMessage::Event { event } => events.try_send(event).map_err(|_| {

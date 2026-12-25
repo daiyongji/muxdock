@@ -16,6 +16,7 @@ pub mod exit;
 pub mod git;
 pub mod launch_preset;
 pub mod mutex_ext;
+pub mod open_sessions;
 pub mod pathfind;
 pub mod pathlink;
 pub mod pathopen;

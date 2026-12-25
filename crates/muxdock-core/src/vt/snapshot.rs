@@ -214,6 +214,45 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_after_partial_wide_repaint_preserves_other_cells_and_history() {
+        let mut host = parser(8, 2);
+        host.feed("甲乙丙".as_bytes());
+        host.feed(b"\rX\x1b[1;4HY");
+        let live = bootstrap(&host);
+        let cells = &live.screen.primary.cells;
+        assert_eq!(
+            (cells[0].ch, cells[1].ch, cells[2].ch, cells[3].ch),
+            ('X', ' ', '乙', 'Y')
+        );
+        assert_eq!((cells[2].width, cells[4].width, cells[5].width), (1, 2, 0));
+        host.feed(b"\r\nnext\r\nmore");
+        let mut peer = restored(&host);
+        assert_eq!(
+            bootstrap(&peer).screen.primary_scrollback.rows[0],
+            cells[..8]
+        );
+        for parser in [&mut host, &mut peer] {
+            parser.feed(b"!");
+        }
+        assert_same_state(&host, &peer);
+    }
+
+    #[test]
+    fn bootstrap_after_alt_history_resizes_keeps_grid_and_cursor() {
+        let mut host = parser(6, 2);
+        host.feed("\x1b[?1049hAB中CD\r\nnext\r\nmore".as_bytes());
+        for cols in [3, 9] {
+            host.sink_mut().resize(ScreenSize { cols, rows: 2 });
+            let snapshot = bootstrap(&host);
+            let row = &snapshot.screen.alternate_scrollback.rows[0];
+            assert_eq!(row.len(), usize::from(cols));
+            assert_eq!(row[2].ch, '中');
+            assert_eq!(row[2].width, if cols == 3 { 1 } else { 2 });
+            assert_same_state(&host, &restored(&host));
+        }
+    }
+
+    #[test]
     fn screen_snapshot_preserves_hyperlinks_wrap_bits_and_wide_cells() {
         let mut host = parser(4, 2);
         host.feed(b"\x1b]8;;https://example.com\x07");

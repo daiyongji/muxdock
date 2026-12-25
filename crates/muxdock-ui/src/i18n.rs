@@ -116,6 +116,8 @@ fn translate_dynamic_zh(source: String) -> String {
             .split(" · ")
             .map(|part| {
                 for (suffix, replacement) in [
+                    (" agents running", " 个智能体运行中"),
+                    (" agent running", " 个智能体运行中"),
                     (" agents", " 个智能体"),
                     (" agent", " 个智能体"),
                     (" running", " 个运行中"),
@@ -1260,8 +1262,13 @@ fn zh_cn(source: &str) -> Option<&'static str> {
         "Enter this code at github.com/login/device :" => {
             "请在 github.com/login/device 输入此代码："
         }
-        "Codex migration checklist" => "Codex 迁移检查清单",
-        "AGENTS.md rules" => "AGENTS.md 规则",
+        "Incremental Claude migration" => "Claude 增量迁移",
+        "Insert prompt" => "插入提示词",
+        "Codex will compare sources and report changes." => {
+            "Codex 将对比所选来源，列出变更和冲突。"
+        }
+        "CLAUDE.md / AGENTS.md rules" => "CLAUDE.md / AGENTS.md 规则",
+        "Current Claude project memory" => "Claude 当前项目记忆",
         "Imported Claude memory archive" => "已导入的 Claude 记忆归档",
         "Workflows -> Codex skills" => "工作流 -> Codex 技能",
         "Hooks/gates -> Codex checks" => "钩子/门禁 -> Codex 检查",
@@ -1485,6 +1492,10 @@ mod tests {
         assert_eq!(
             translate_dynamic_zh("Balance: 3.5 USD remaining".into()),
             "余额：剩余 3.5 USD"
+        );
+        assert_eq!(
+            translate_dynamic_zh("1 agent running".into()),
+            "1 个智能体运行中"
         );
         assert_eq!(
             translate_dynamic_zh("2 agents · 1 running · 1 done".into()),
