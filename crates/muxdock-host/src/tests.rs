@@ -469,6 +469,89 @@ async fn lost_last_use_join_response_can_be_recovered_by_the_same_key_only() {
 }
 
 #[tokio::test]
+async fn expired_device_rejoins_on_the_same_connection_and_keeps_its_running_session() {
+    let mut fixture = Fixture::new();
+    let admin = fixture.admin().await;
+    let (_, old_invite) = fixture
+        .invitation(&admin, "project-a", ParticipantRole::Engineer, 1)
+        .await;
+    let key = KeyPair::generate().unwrap();
+    let first = fixture
+        .join(&key, "project-a", "engineer", &old_invite)
+        .await;
+    let owner = &first.participant.participant_id;
+    let session = fixture.session(owner, "project-a", SessionStatus::Running);
+    fixture
+        .host
+        .store
+        .state
+        .participants
+        .get_mut(owner)
+        .unwrap()
+        .expires_at_ms = 1;
+    let (invite, secret) = fixture
+        .invitation(&admin, "project-a", ParticipantRole::Engineer, 1)
+        .await;
+    let peer = fixture.peer(&key);
+    let reconnect = |participant_secret| Command::Reconnect {
+        project_id: "project-a".into(),
+        participant_secret,
+    };
+    denied(
+        fixture
+            .host
+            .execute(&peer, reconnect(first.secret.clone()))
+            .await,
+        ErrorCode::Unauthorized,
+    );
+    let ApiResult::Authenticated {
+        participant,
+        participant_secret,
+        ..
+    } = fixture
+        .host
+        .execute(
+            &peer,
+            Command::JoinProject {
+                project_id: "project-a".into(),
+                nickname: "returning engineer".into(),
+                invite_secret: secret,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected readmission")
+    };
+    assert_eq!(&participant.participant_id, owner);
+    assert_ne!(participant_secret, first.secret);
+    assert_eq!(
+        fixture.host.store.state.invites[&invite.invite_id]
+            .dto
+            .remaining_uses,
+        0
+    );
+    assert_eq!(
+        fixture.host.store.state.sessions[&session.session_id].dto,
+        session
+    );
+    let next = fixture.peer(&key);
+    denied(
+        fixture.host.execute(&next, reconnect(first.secret)).await,
+        ErrorCode::Unauthorized,
+    );
+    assert!(matches!(
+        fixture
+            .host
+            .execute(&next, reconnect(participant_secret))
+            .await
+            .unwrap(),
+        ApiResult::Authenticated { .. }
+    ));
+    drop(fixture);
+}
+
+#[tokio::test]
 async fn reconnect_requires_the_registered_device_and_secret_and_honors_revocation() {
     let mut fixture = Fixture::new();
     let admin = fixture.admin().await;

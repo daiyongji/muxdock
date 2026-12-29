@@ -311,12 +311,7 @@ impl MuxDockApp {
                     if let Some(index) = self.sessions.iter().position(|s| {
                         s.as_ref()
                             .and_then(|s| s.project_share.as_ref())
-                            .is_some_and(|p| {
-                                p.connection.recent.credential_key
-                                    == connection.recent.credential_key
-                                    && p.session_id() == session.session_id
-                                    && p.run_id() == session.run_id
-                            })
+                            .is_some_and(|p| p.attached_to(&connection, &session))
                     }) {
                         // The open tab may be the one that went dead: reconnect
                         // it, or take its control back, as well as showing it.
@@ -479,11 +474,10 @@ impl MuxDockApp {
         )
     }
 
-    /// The open tab that shows an older run of `attached`'s session, if any:
-    /// the new run takes its place instead of opening another tab
-    /// (ADR-0278). The focused tab wins over others.
+    /// Replace an older run or an attachment on a superseded connection.
+    /// Rejoining can change the connection while the same run stays alive.
     fn shared_project_tab_to_replace(&self, attached: &Attached) -> Option<usize> {
-        let older_run = |idx: usize| {
+        let replaceable = |idx: usize| {
             self.sessions
                 .get(idx)
                 .and_then(Option::as_ref)
@@ -492,12 +486,12 @@ impl MuxDockApp {
                     project.connection.recent.credential_key
                         == attached.connection.recent.credential_key
                         && project.session_id() == attached.session.session_id
-                        && project.run_id() != attached.session.run_id
+                        && !project.attached_to(&attached.connection, &attached.session)
                 })
         };
         self.focused_session_idx()
-            .filter(|&idx| older_run(idx))
-            .or_else(|| (0..self.sessions.len()).find(|&idx| older_run(idx)))
+            .filter(|&idx| replaceable(idx))
+            .or_else(|| (0..self.sessions.len()).find(|&idx| replaceable(idx)))
     }
 
     pub(crate) fn install_shared_project_terminal(&mut self, attached: &Attached) {
@@ -566,8 +560,7 @@ impl MuxDockApp {
                 .insert_tab(leaf, at, crate::session::term_view(session_idx));
         }
         if replaced.is_some() {
-            // The old run's tab moved one place right when the new one went
-            // in; closing it detaches from the old run.
+            // The old tab moved right. Closing it detaches its own connection.
             self.close_tab(window, leaf, at + 1);
         }
         self.shared_projects.window = None;

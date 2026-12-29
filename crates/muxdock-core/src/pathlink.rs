@@ -5,6 +5,7 @@
 //! unit-tested exhaustively. (`expand_tilde_local` reads `$HOME` via `dirs`,
 //! the one unavoidable environment touch, used only for local `~/` paths.)
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::vt::screen::Cell;
@@ -14,6 +15,8 @@ use crate::vt::screen::Cell;
 pub enum TokenKind {
     WebUrl,
     FileUri,
+    /// A Codex artifact on the session's SSH host.
+    SandboxUri,
     AbsWindows,
     AbsPosix,
     Tilde,
@@ -21,6 +24,12 @@ pub enum TokenKind {
     /// A bare filename with an extension (no path separator) — clickable so it
     /// can trigger a project search when the direct cwd/project join misses.
     Filename,
+}
+
+impl TokenKind {
+    fn is_uri(self) -> bool {
+        matches!(self, Self::WebUrl | Self::FileUri | Self::SandboxUri)
+    }
 }
 
 /// A detected clickable token under the cursor.
@@ -64,7 +73,46 @@ const LEADING_PUNCT: &[char] = &['(', '[', '{', '<', '"', '\'', '`', '@'];
 /// token isn't path-shaped (a bare word with no separator is rejected).
 #[must_use]
 pub fn find_token(line: &str, char_idx: usize) -> Option<Token> {
+    for (span, uri) in sandbox_spans(line) {
+        if span.contains(&char_idx) {
+            return token_from_uri(uri);
+        }
+    }
     find_token_impl(line, char_idx, false)
+}
+
+/// Codex prints either a Markdown link or its caption followed by the URI
+/// in parentheses. Map both pieces to the same URI, in character coordinates
+/// for hit-testing and for wide-cell underline placement.
+fn sandbox_spans(line: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    line.match_indices("(sandbox:/")
+        .filter_map(|(open, _)| {
+            let before = &line[..open];
+            let caption = before.trim_end();
+            let (label, label_end) = if let Some(head) = caption.strip_suffix(']') {
+                (head.rsplit_once('[')?.1, head.chars().count())
+            } else {
+                // Without Markdown delimiters only take the adjacent word. A
+                // separate file or URL before the parentheses keeps its own target.
+                if before == caption {
+                    return None;
+                }
+                let word = caption.rsplit(is_token_boundary).next()?;
+                if looks_path_shaped(word) {
+                    return None;
+                }
+                (word, caption.chars().count())
+            };
+            let uri = parenthesized_prefix(&line[open..])?;
+            sandbox_path(uri)?;
+            let uri_start = before.chars().count() + 1;
+            Some([
+                (label_end - label.chars().count()..label_end, uri),
+                (uri_start..uri_start + uri.chars().count(), uri),
+            ])
+        })
+        .flatten()
+        .filter(|(span, _)| !span.is_empty())
 }
 
 /// Extract a bare-word candidate that may name a local directory.
@@ -176,7 +224,7 @@ pub fn find_spaced_path_candidates(line: &str, char_idx: usize) -> Vec<Token> {
         let Some(first_token) = parse_path_span(&first, false) else {
             continue;
         };
-        if matches!(first_token.kind, TokenKind::WebUrl | TokenKind::FileUri) {
+        if first_token.kind.is_uri() {
             continue;
         }
 
@@ -190,7 +238,7 @@ pub fn find_spaced_path_candidates(line: &str, char_idx: usize) -> Vec<Token> {
                 continue;
             }
             if let Some(token) = parse_path_span(raw, false)
-                && !matches!(token.kind, TokenKind::WebUrl | TokenKind::FileUri)
+                && !token.kind.is_uri()
             {
                 candidates.push(token);
             }
@@ -232,6 +280,9 @@ fn parse_path_span(raw: &str, allow_bare_directory: bool) -> Option<Token> {
     let no_close = strip_dangling_close_paren(no_status);
     let no_paren = resolve_unclosed_open(no_close);
     let no_annot = strip_trailing_ext_annotation(no_paren);
+    if no_annot.starts_with("sandbox:") {
+        return token_from_uri(no_annot);
+    }
     let (head, line_no) = peel_line_col(no_annot);
     classify_path(head, line_no).or_else(|| {
         (allow_bare_directory && !head.is_empty()).then(|| Token {
@@ -461,6 +512,29 @@ fn strip_call_prefix(s: &str) -> &str {
     s
 }
 
+/// Return the contents of an outer pair while preserving parentheses inside
+/// filenames such as report(2).html.
+fn parenthesized_prefix(s: &str) -> Option<&str> {
+    let open = s.chars().next()?;
+    let close = match open {
+        '(' => ')',
+        '（' => '）',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[open.len_utf8()..i]);
+            }
+        }
+    }
+    None
+}
+
 fn ws_span(chars: &[char], idx: usize) -> Option<String> {
     if is_token_boundary(chars[idx]) {
         return None;
@@ -473,7 +547,17 @@ fn ws_span(chars: &[char], idx: usize) -> Option<String> {
     while e + 1 < chars.len() && !is_token_boundary(chars[e + 1]) {
         e += 1;
     }
-    Some(chars[s..=e].iter().collect())
+    let raw: String = chars[s..=e].iter().collect();
+    // In "(out/index.html)已经生成" the closing parenthesis is inside the
+    // whitespace span. Keep the whole span if it has its own extension,
+    // e.g. "（notes.md）归档.html".
+    if let Some(inner) = parenthesized_prefix(&raw)
+        && ends_with_recognized_extension(peel_line_col(inner).0)
+        && !ends_with_recognized_extension(peel_line_col(&raw).0)
+    {
+        return (idx - s <= inner.chars().count()).then(|| inner.to_owned());
+    }
+    Some(raw)
 }
 
 /// A token boundary: any whitespace (incl. the ideographic space `　`, which is
@@ -592,7 +676,7 @@ pub fn looks_like_filename(s: &str) -> bool {
 pub fn shows_persistent_underline(token: &Token) -> bool {
     match token.kind {
         TokenKind::WebUrl | TokenKind::Filename => true,
-        TokenKind::FileUri => {
+        TokenKind::FileUri | TokenKind::SandboxUri => {
             let path = token
                 .text
                 .strip_prefix("file://")
@@ -727,6 +811,13 @@ pub fn links_from_cells(cells: &[Cell], hyperlink_uri: impl Fn(u32) -> String) -
             cell_col.saturating_add(usize::from(cell.width.max(1))),
         ));
     }
+    // Reserve explicit captions and their targets before scanning individual
+    // words, so a filename in a Markdown caption gets only one underline.
+    for (span, uri) in sandbox_spans(&line) {
+        if let Some(token) = token_from_uri(uri) {
+            push_cell_link(&mut links, &mut covered, token, span, &char_cells);
+        }
+    }
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -759,24 +850,21 @@ pub fn links_from_cells(cells: &[Cell], hyperlink_uri: impl Fn(u32) -> String) -
             (i, end, i)
         };
 
-        let token_at_probe = (candidate_start < candidate_end).then(|| find_token(&line, probe));
-        if let Some(Some(token)) = token_at_probe.as_ref() {
+        let token_at_probe =
+            (candidate_start < candidate_end).then(|| find_token_impl(&line, probe, false));
+        let scan_inside_quote = quoted_candidate && token_at_probe == Some(None);
+        if let Some(Some(token)) = token_at_probe {
             let raw: String = chars[candidate_start..candidate_end].iter().collect();
-            push_cell_link(
-                &mut links,
-                &covered,
-                token,
-                &raw,
-                candidate_start,
-                &char_cells,
-                cells.len(),
-            );
+            if let Some(byte_start) = raw.find(&token.text) {
+                let start = candidate_start + raw[..byte_start].chars().count();
+                let span = start..start + token.text.chars().count();
+                push_cell_link(&mut links, &mut covered, token, span, &char_cells);
+            }
         }
 
         // A quoted shell command is not one path token. Keep scanning its
         // contents so a nested path (`... 'cat /tmp/result.log'`) can be
         // underlined at its own cell span.
-        let scan_inside_quote = quoted_candidate && token_at_probe == Some(None);
         i = if scan_inside_quote {
             i + 1
         } else if candidate_end > i {
@@ -797,60 +885,55 @@ pub fn links_from_cells(cells: &[Cell], hyperlink_uri: impl Fn(u32) -> String) -
 
 fn push_cell_link(
     links: &mut Vec<CellLink>,
-    covered: &[bool],
-    token: &Token,
-    raw: &str,
-    candidate_start: usize,
+    covered: &mut [bool],
+    token: Token,
+    span: Range<usize>,
     char_cells: &[(usize, usize)],
-    cell_count: usize,
 ) {
-    let Some(byte_start) = raw.find(&token.text) else {
-        return;
-    };
-    let rel_start = raw[..byte_start].chars().count();
-    let token_chars = token.text.chars().count();
-    let char_start = candidate_start + rel_start;
-    let char_end = char_start + token_chars;
     let (Some(&(start_col, _)), Some(&(_, end_col))) = (
-        char_cells.get(char_start),
-        char_cells.get(char_end.saturating_sub(1)),
+        char_cells.get(span.start),
+        char_cells.get(span.end.saturating_sub(1)),
     ) else {
         return;
     };
-    if start_col >= end_col
-        || covered[start_col..end_col.min(covered.len())]
-            .iter()
-            .any(|v| *v)
-    {
+    let end_col = end_col.min(covered.len());
+    if start_col >= end_col || covered[start_col..end_col].iter().any(|v| *v) {
         return;
     }
+    covered[start_col..end_col].fill(true);
     links.push(CellLink {
-        token: token.clone(),
+        token,
         start_col,
-        end_col: end_col.min(cell_count),
+        end_col,
     });
 }
 
+/// Only an absolute path is meaningful on the current SSH connection. Never
+/// interpret an authority as a different host or a relative path as a project file.
+fn sandbox_path(uri: &str) -> Option<&str> {
+    let path = uri.strip_prefix("sandbox:")?;
+    let rest = path.strip_prefix('/')?;
+    (!rest.is_empty() && !rest.starts_with('/') && !path.contains(char::is_control)).then_some(path)
+}
+
 /// Classify an explicit OSC 8 hyperlink URI (`Cell.link_id` → this URI).
-/// Only `http(s)://` and `file://` are actionable; anything else → `None`.
+/// Web and file URIs are supported. Codex sandbox URIs require an SSH target.
 #[must_use]
 pub fn token_from_uri(uri: &str) -> Option<Token> {
     let u = uri.trim();
-    if u.starts_with("http://") || u.starts_with("https://") {
-        Some(Token {
-            kind: TokenKind::WebUrl,
-            text: u.to_string(),
-            line: None,
-        })
+    let kind = if u.starts_with("http://") || u.starts_with("https://") {
+        TokenKind::WebUrl
     } else if u.starts_with("file://") {
-        Some(Token {
-            kind: TokenKind::FileUri,
-            text: u.to_string(),
-            line: None,
-        })
+        TokenKind::FileUri
     } else {
-        None
-    }
+        sandbox_path(u)?;
+        TokenKind::SandboxUri
+    };
+    Some(Token {
+        kind,
+        text: u.to_string(),
+        line: None,
+    })
 }
 
 /// Where the focused session runs, in terms `resolve` understands. The bin
@@ -895,6 +978,14 @@ pub enum ResolvedOpen {
 pub fn resolve(token: &Token, target: &LinkTarget) -> ResolvedOpen {
     match token.kind {
         TokenKind::WebUrl => ResolvedOpen::Url(token.text.clone()),
+        TokenKind::SandboxUri => match (target, sandbox_path(&token.text)) {
+            (LinkTarget::Remote { host_arg, port, .. }, Some(path)) => ResolvedOpen::RemotePath {
+                host_arg: host_arg.clone(),
+                port: *port,
+                remote_abs: path.to_owned(),
+            },
+            _ => ResolvedOpen::Unsupported,
+        },
         _ if matches!(target, LinkTarget::Relay) => ResolvedOpen::RelayPath(token.clone()),
         TokenKind::FileUri => resolve_file_uri(&token.text, target),
         _ => resolve_path(token, target),
@@ -1260,6 +1351,54 @@ mod tests {
 
         let t = find_token("see https://example.test/report.md,part next", 10).unwrap();
         assert_eq!(t.text, "https://example.test/report.md,part");
+    }
+
+    #[test]
+    fn parenthesized_file_before_prose_uses_only_the_ssh_project_path() {
+        let path = "script/demo_report/results/index.html";
+        let line = format!("离线回测网页 ({path})已经可以打开");
+        let token = find_token(&line, click_in(&line, "index.html")).unwrap();
+        assert_eq!(token.text, path);
+        assert_eq!(
+            crate::pathfind::search_hint(&token).unwrap().captured,
+            "index.html"
+        );
+        let ssh = LinkTarget::Remote {
+            host_arg: "demo-host".into(),
+            port: None,
+            project_path: "/work/demo".into(),
+        };
+        assert_eq!(
+            resolve(&token, &ssh),
+            ResolvedOpen::RemotePath {
+                host_arg: "demo-host".into(),
+                port: None,
+                remote_abs: format!("/work/demo/{path}"),
+            }
+        );
+        assert_eq!(find_token(&line, click_in(&line, "已经")), None);
+        let links = links_from_cells(&cells_of(&line), |_| unreachable!());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].token, token);
+        let start = "离线回测网页 (".chars().count();
+        assert_eq!(
+            (links[0].start_col, links[0].end_col),
+            (start, start + path.len())
+        );
+    }
+
+    #[test]
+    fn parenthesized_file_keeps_nested_groups_and_line_numbers() {
+        for line in [
+            "(out/report(2).html:42:3)已经生成",
+            "（out/report(2).html:42:3）可查看",
+        ] {
+            let token = find_token(line, click_in(line, "report")).unwrap();
+            assert_eq!(token.text, "out/report(2).html");
+            assert_eq!(token.line, Some(42));
+        }
+        let filename = "（notes.md）归档.html";
+        assert_eq!(find_token(filename, 2).unwrap().text, filename);
     }
 
     #[test]
@@ -1706,6 +1845,116 @@ mod tests {
             TokenKind::FileUri
         );
         assert_eq!(token_from_uri("mailto:a@b.com"), None);
+    }
+
+    #[test]
+    fn codex_sandbox_title_and_uri_open_the_same_absolute_ssh_file() {
+        use crate::vt::{ScreenBuffer, ScreenSize, VtParser};
+
+        let title = "点击打开虚构钢厂排产演示";
+        let uri = "sandbox:/mnt/data/plan-synthetic-demo-20261227.html";
+        let line = format!("• {title} ({uri})。");
+        let mut parser = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 100, rows: 1 }));
+        parser.feed(line.as_bytes());
+        let screen = parser.into_sink();
+        let cells: Vec<_> = (0..100).map(|col| *screen.cell(0, col)).collect();
+        let links = links_from_cells(&cells, |_| unreachable!());
+        let title_end = 2 + title.chars().count() * 2;
+        let uri_start = title_end + 2;
+        assert_eq!(
+            links
+                .iter()
+                .map(|l| (l.start_col, l.end_col))
+                .collect::<Vec<_>>(),
+            [(2, title_end), (uri_start, uri_start + uri.len())]
+        );
+        let ssh = LinkTarget::Remote {
+            host_arg: "demo-host".into(),
+            port: Some(2222),
+            project_path: "/work/demo".into(),
+        };
+        for link in links {
+            assert!(shows_persistent_underline(&link.token));
+            for col in link.start_col..link.end_col {
+                let (text, idx) = line_from_cells(&cells, col);
+                assert_eq!(find_token(&text, idx).as_ref(), Some(&link.token));
+            }
+            assert_eq!(crate::pathfind::search_hint(&link.token), None);
+            assert_eq!(
+                resolve(&link.token, &ssh),
+                ResolvedOpen::RemotePath {
+                    host_arg: "demo-host".into(),
+                    port: Some(2222),
+                    remote_abs: "/mnt/data/plan-synthetic-demo-20261227.html".into(),
+                }
+            );
+        }
+        assert!(find_token(&line, 2 + title.chars().count()).is_none());
+    }
+
+    #[test]
+    fn sandbox_links_accept_plain_and_markdown_only_on_ssh() {
+        let uri = "sandbox:/mnt/data/demo.html";
+        let token = token_from_uri(uri).unwrap();
+        assert_eq!(find_token(uri, 0).unwrap(), token);
+        let markdown = format!("see [Demo page]({uri})");
+        for part in ["Demo", "page", "sandbox:", "demo.html"] {
+            assert_eq!(
+                find_token(&markdown, click_in(&markdown, part)).unwrap(),
+                token
+            );
+        }
+        assert_eq!(find_token(&markdown, 0), None);
+        for target in [
+            LinkTarget::Local {
+                cwd: "/work".into(),
+            },
+            LinkTarget::Relay,
+            LinkTarget::Unsupported,
+        ] {
+            assert_eq!(resolve(&token, &target), ResolvedOpen::Unsupported);
+        }
+        for bad in [
+            "sandbox:/",
+            "sandbox:relative/demo.html",
+            "sandbox://other/demo.html",
+        ] {
+            assert_eq!(token_from_uri(bad), None);
+            assert_eq!(find_token(bad, 0), None);
+        }
+    }
+
+    #[test]
+    fn sandbox_captions_keep_distinct_targets_and_respect_osc8() {
+        use crate::vt::{ScreenBuffer, ScreenSize, VtParser};
+
+        let line = "First (sandbox:/mnt/data/a(2).html) Second (sandbox:/mnt/data/b.html)";
+        assert_eq!(
+            find_token(line, 0).unwrap().text,
+            "sandbox:/mnt/data/a(2).html"
+        );
+        assert_eq!(
+            find_token(line, click_in(line, "Second")).unwrap().text,
+            "sandbox:/mnt/data/b.html"
+        );
+        let explicit = "sandbox:/mnt/data/explicit.html";
+        let mut parser = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 80, rows: 1 }));
+        parser.feed(format!("\x1b]8;;{explicit}\x1b\\First\x1b]8;;\x1b\\").as_bytes());
+        parser.feed(&line.as_bytes()["First".len()..]);
+        let screen = parser.into_sink();
+        let cells: Vec<_> = (0..80).map(|col| *screen.cell(0, col)).collect();
+        let links = links_from_cells(&cells, |id| screen.hyperlink_uri(id).to_owned());
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].token, token_from_uri(explicit).unwrap());
+        assert_eq!((links[0].start_col, links[0].end_col), (0, 5));
+        assert_eq!(links[1].token.text, "sandbox:/mnt/data/a(2).html");
+        assert_eq!(links[2].token, links[3].token);
+        assert_eq!(
+            find_token("notes.md (sandbox:/mnt/data/demo.html)", 0)
+                .unwrap()
+                .text,
+            "notes.md"
+        );
     }
 
     fn tok(kind: TokenKind, text: &str) -> Token {

@@ -3112,6 +3112,7 @@ fn handle_joiner_binary(
 fn file_fetch_kind_for_token(kind: TokenKind) -> Result<FileFetchKindV1, String> {
     match kind {
         TokenKind::WebUrl => Err("web links cannot be fetched from a Live Share host".to_owned()),
+        TokenKind::SandboxUri => Err("sandbox links require a direct SSH session".to_owned()),
         TokenKind::FileUri => Ok(FileFetchKindV1::FileUri),
         TokenKind::AbsWindows => Ok(FileFetchKindV1::AbsWindows),
         TokenKind::AbsPosix => Ok(FileFetchKindV1::AbsPosix),

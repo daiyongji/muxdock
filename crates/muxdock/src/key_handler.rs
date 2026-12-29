@@ -281,13 +281,13 @@ fn codex_mentions_at_caret(screen: &muxdock_core::vt::screen::ScreenBuffer) -> b
 }
 
 /// Direct agents have no parent shell to resume them. Claude uses Ctrl+_
-/// for undo (ADR-0170). Shared-project Codex runs on the Host, where Ctrl+Z
-/// can leave and re-enter the alternate screen. Its undo key is F7 (ADR-0305).
+/// for undo (ADR-0170). On a Codex relay, raw Ctrl+Z can suspend the
+/// remote TUI and repaint the draft. Send its F7 undo key (ADR-0305, ADR-0310).
 fn agent_ctrl_z_bytes(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
     tool: muxdock_core::tool::ToolKind,
-    shared_project: bool,
+    is_relay: bool,
 ) -> Option<Vec<u8>> {
     use muxdock_core::tool::ToolKind;
     if modifiers != keyboard::Modifiers::CTRL
@@ -297,7 +297,7 @@ fn agent_ctrl_z_bytes(
     }
     match tool {
         ToolKind::ClaudeCode => Some(vec![0x1f]),
-        ToolKind::Codex if shared_project => input::key_to_bytes(
+        ToolKind::Codex if is_relay => input::key_to_bytes(
             &keyboard::Key::Named(keyboard::key::Named::F7),
             keyboard::Modifiers::empty(),
             None,
@@ -853,12 +853,12 @@ impl MuxDockApp {
         // DEC mode 9001 needs Escape as a serialized Win32 key record: a bare
         // `0x1b` is ignored once that mode becomes active.
         let (decckm, win32_input_mode) = self.focused_key_modes();
-        let (tool, shared_project) = self
+        let (tool, is_relay) = self
             .focused_session_idx()
             .and_then(|idx| self.sessions.get(idx))
             .and_then(Option::as_ref)
             .map_or((muxdock_core::tool::ToolKind::Shell, false), |session| {
-                (session.tool, session.project_share.is_some())
+                (session.tool, session.is_relay())
             });
         let mention_cursor_bytes = self.focused_session_idx().and_then(|idx| {
             if !matches!(
@@ -882,7 +882,7 @@ impl MuxDockApp {
             codex_mentions_cursor_bytes(key, modifiers, text, tool, &screen, &state)
         });
         let bytes = mention_cursor_bytes
-            .or_else(|| agent_ctrl_z_bytes(key, modifiers, tool, shared_project))
+            .or_else(|| agent_ctrl_z_bytes(key, modifiers, tool, is_relay))
             .or_else(|| {
                 terminal_key_bytes(key, modifiers, text, decckm, win32_input_mode, location)
             });
@@ -1699,7 +1699,29 @@ mod tests {
     }
 
     #[test]
-    fn only_shared_project_codex_maps_ctrl_z_to_plain_f7() {
+    #[allow(clippy::unwrap_used)]
+    fn joined_codex_ctrl_z_after_paste_sends_one_undo_per_press() {
+        let (mut app, _, sent) = typing_tab(true, "\x1b[?2004h› ");
+        let idx = app.focused_session_idx().unwrap();
+        app.sessions[idx].as_mut().unwrap().tool = ToolKind::Codex;
+        let draft = "示例段落\n".repeat(100);
+        let paste = crate::terminal_handler::terminal_paste_bytes(&draft, true, false, true);
+        app.write_user_input_to_session_pty(idx, &paste);
+        for _ in 0..3 {
+            drop(app.handle_key_press(
+                &character("z"),
+                keyboard::Modifiers::CTRL,
+                Some("\x1a"),
+                keyboard::Location::Standard,
+            ));
+        }
+        let bytes = sent.lock().unwrap();
+        assert!(bytes.starts_with(&paste));
+        assert_eq!(&bytes[paste.len()..], b"\x1b[18~\x1b[18~\x1b[18~");
+    }
+
+    #[test]
+    fn only_relayed_codex_maps_ctrl_z_to_plain_f7() {
         let ctrl = keyboard::Modifiers::CTRL;
         for z in [character("z"), character("Z")] {
             assert_eq!(

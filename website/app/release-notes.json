@@ -1,5 +1,21 @@
 [
   {
+    "version": "0.1.43",
+    "date": "2026-12-29",
+    "en": [
+      "If shared project access expires, use a valid invitation on the original device to rejoin and open sessions you own. The app keeps the saved device key.",
+      "In shared Codex projects, the input background stays the same height when the shortcuts appear or disappear.",
+      "In a joined Live Share Codex tab, Ctrl+Z now sends the F7 undo key so you can undo a paste without suspending the remote terminal.",
+      "In SSH terminals, click a Codex sandbox file link or its caption to open the remote file. Text following a parenthesized file link stays outside the link."
+    ],
+    "zh": [
+      "共享工程授权过期后，可在原设备上用有效邀请重新加入。客户端会保留设备身份，方便你打开自己的原会话。",
+      "共享工程中的 Codex 输入框在显示或隐藏快捷键提示时保持相同高度。",
+      "在加入的实时共享 Codex 标签页中，Ctrl+Z 会发送 F7 撤销键，撤销粘贴时避免挂起远程终端。",
+      "在 SSH 终端中，点击 Codex 提供的沙箱文件链接或链接标题即可打开远程文件。括号后紧跟的正文不再被当作链接的一部分。"
+    ]
+  },
+  {
     "version": "0.1.42",
     "date": "2026-12-25",
     "en": [

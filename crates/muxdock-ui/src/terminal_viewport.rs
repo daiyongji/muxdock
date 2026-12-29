@@ -123,20 +123,7 @@ pub(crate) fn codex_inline_bottom_padding(screen: &ScreenBuffer) -> u16 {
     if last <= screen.cursor_row() || last == size.rows.saturating_sub(1) {
         return 0;
     }
-    let footer = screen.row_text(last);
-    // Configured status lines consist of multiple middle-dot-delimited
-    // fields. They are accepted only together with the actual visible cursor
-    // in a Codex prompt, not by matching a historical model-name banner.
-    let footer_identified = footer.starts_with("  ")
-        && (footer.contains(" for agents")
-            || footer.contains(" for shortcuts")
-            || footer.contains("% context left")
-            || footer.contains("esc to edit")
-            || footer.contains("tab to queue")
-            || footer.contains("f2 to view")
-            || footer.matches(" · ").count() >= 2
-            || (footer.contains(" · ") && footer.ends_with('…')));
-    if !footer_identified || screen.cursor_col() < 2 {
+    if !is_codex_footer(&screen.row_text(last)) || screen.cursor_col() < 2 {
         return 0;
     }
     let mut row = screen.cursor_row();
@@ -207,11 +194,16 @@ pub(crate) fn codex_composer_rows(screen: &ScreenBuffer) -> Option<(u16, u16)> {
 pub(crate) fn codex_project_padding(screen: &ScreenBuffer) -> Option<(u16, u16)> {
     let (prompt, footer) = live_codex_prompt(screen)?;
     let top = prompt.checked_sub(1)?;
-    let bottom = footer.checked_sub(1)?;
+    let bg = screen.cell(prompt, 0).attr.bg;
+    // An empty draft can add a shortcuts line below the status line.
+    // Skip only a recognized second footer row outside the input background.
+    let mut bottom = footer.checked_sub(1)?;
+    if screen.cell(bottom, 0).attr.bg != bg && is_codex_footer(&screen.row_text(bottom)) {
+        bottom = bottom.checked_sub(1)?;
+    }
     if bottom <= screen.cursor_row() {
         return None;
     }
-    let bg = screen.cell(prompt, 0).attr.bg;
     let blank_band = |row| {
         (0..screen.size().cols).all(|col| {
             let cell = screen.cell(row, col);
@@ -226,6 +218,19 @@ pub(crate) fn codex_project_padding(screen: &ScreenBuffer) -> Option<(u16, u16)>
         && blank_band(bottom)
         && (prompt..bottom).all(|row| screen.cell(row, 0).attr.bg == bg))
     .then_some((top, bottom))
+}
+
+/// Accept configured status fields and built-in hints only with a live prompt.
+fn is_codex_footer(footer: &str) -> bool {
+    footer.starts_with("  ")
+        && (footer.contains(" for agents")
+            || footer.contains(" for shortcuts")
+            || footer.contains("% context left")
+            || footer.contains("esc to edit")
+            || footer.contains("tab to queue")
+            || footer.contains("f2 to view")
+            || footer.matches(" · ").count() >= 2
+            || (footer.contains(" · ") && footer.ends_with('…')))
 }
 
 fn live_codex_prompt(screen: &ScreenBuffer) -> Option<(u16, u16)> {
@@ -243,17 +248,7 @@ fn live_codex_prompt(screen: &ScreenBuffer) -> Option<(u16, u16)> {
     if last <= screen.cursor_row() {
         return None;
     }
-    let footer = screen.row_text(last);
-    let known_footer = footer.starts_with("  ")
-        && (footer.contains(" for agents")
-            || footer.contains(" for shortcuts")
-            || footer.contains("% context left")
-            || footer.contains("esc to edit")
-            || footer.contains("tab to queue")
-            || footer.contains("f2 to view")
-            || footer.matches(" · ").count() >= 2
-            || (footer.contains(" · ") && footer.ends_with('…')));
-    if !known_footer {
+    if !is_codex_footer(&screen.row_text(last)) {
         return None;
     }
     let mut row = screen.cursor_row();
@@ -303,6 +298,24 @@ mod tests {
         parser.feed(b"\x1b[7;9Hx\x1b[6;5H");
         assert_eq!(codex_project_padding(parser.sink()), None);
         assert_eq!(codex_project_padding(&composer()), None);
+    }
+
+    #[test]
+    fn project_padding_skips_only_a_recognized_status_line_below_a_multiline_draft() {
+        let mut parser = VtParser::new(ScreenBuffer::new(ScreenSize { cols: 40, rows: 10 }));
+        parser.feed(
+            concat!(
+                "\x1b[4;1H\x1b[48;5;237m\x1b[2K\x1b[5;1H\x1b[2K› draft",
+                "\x1b[6;1H\x1b[2K  second line\x1b[7;1H\x1b[2K",
+                "\x1b[0m\x1b[8;1H  model · project · ready\x1b[9;1H  ? for shortcuts\x1b[6;5H"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(codex_project_padding(parser.sink()), Some((3, 6)));
+        parser.feed(b"\x1b[8;1H\x1b[2K  unrelated output\x1b[6;5H");
+        assert_eq!(codex_project_padding(parser.sink()), None);
+        parser.feed(b"\x1b[8;1H\x1b[48;5;237m\x1b[2K  ? for shortcuts\x1b[6;5H");
+        assert_eq!(codex_project_padding(parser.sink()), None);
     }
 
     #[test]

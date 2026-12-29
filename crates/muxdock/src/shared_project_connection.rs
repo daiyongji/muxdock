@@ -239,6 +239,11 @@ impl ProjectTerminal {
     pub fn run_id(&self) -> &str {
         &self.attachment.run_id
     }
+    pub fn attached_to(&self, connection: &Arc<ProjectConnection>, session: &SessionDto) -> bool {
+        Arc::ptr_eq(&self.connection, connection)
+            && self.session_id() == session.session_id
+            && self.run_id() == session.run_id
+    }
     pub fn can_input(&self) -> bool {
         self.connection.input_generation(&self.attachment).is_some()
     }
@@ -1682,7 +1687,7 @@ pub async fn join(
         label: invite.project_id.clone(),
         credential_key: format!("shared-project:{host}:{}", invite.project_id),
     };
-    establish(recent, Some((invite, nickname)), secrets).await
+    establish(recent, Some((invite.invite_secret, nickname)), secrets).await
 }
 
 pub async fn reconnect(
@@ -1692,9 +1697,79 @@ pub async fn reconnect(
     establish(recent, None, secrets).await
 }
 
+const REJOIN_HINT: &str = "本机的工程授权已失效。请在“加入工程”中粘贴有效的工程邀请并填写昵称。若设备已被撤销，请联系管理员。";
+
+// Both requests use the same pinned connection and therefore the same device
+// key. Only an explicit Join supplies an invitation, never a Recent click.
+async fn authenticate_project<F, Fut>(
+    project_id: &str,
+    credentials: &mut Credentials,
+    invitation: Option<(String, String)>,
+    mut request: F,
+) -> Result<ProjectSnapshot, String>
+where
+    F: FnMut(Command) -> Fut,
+    Fut: std::future::Future<Output = Result<ApiResult, ApiError>>,
+{
+    let reconnected = if credentials.participant_secret.is_empty() {
+        None
+    } else {
+        match request(Command::Reconnect {
+            project_id: project_id.into(),
+            participant_secret: credentials.participant_secret.clone(),
+        })
+        .await
+        {
+            Ok(reply) => Some(reply),
+            Err(error) if error.code == ErrorCode::Unauthorized => None,
+            Err(error) => return Err(error.message),
+        }
+    };
+    let joining = reconnected.is_none();
+    let reply = if let Some(reply) = reconnected {
+        reply
+    } else {
+        let (invite_secret, nickname) = invitation.ok_or(REJOIN_HINT)?;
+        request(Command::JoinProject {
+            project_id: project_id.into(),
+            nickname,
+            invite_secret,
+        })
+        .await
+        .map_err(|error| error.message)?
+    };
+    let ApiResult::Authenticated {
+        participant,
+        participant_secret,
+        upload_max_bytes,
+        transcript_read,
+    } = reply
+    else {
+        return Err("Host did not authenticate project membership".into());
+    };
+    if participant.project_id != project_id
+        || participant.revoked
+        || (joining && participant_secret.is_empty())
+    {
+        return Err("Host returned an invalid project identity".into());
+    }
+    if !participant_secret.is_empty() {
+        credentials.participant_secret.zeroize();
+        credentials.participant_secret = participant_secret;
+    }
+    credentials.nickname.clone_from(&participant.nickname);
+    Ok(ProjectSnapshot {
+        online: true,
+        participant: Some(participant),
+        upload_max_bytes,
+        transcript_read,
+        ..ProjectSnapshot::default()
+    })
+}
+
 async fn establish(
     mut recent: RecentProject,
-    invitation: Option<(ProjectInvite, String)>,
+    invitation: Option<(String, String)>,
     secrets: Arc<dyn SecretStore>,
 ) -> Result<Arc<ProjectConnection>, String> {
     let saved = secrets
@@ -1704,16 +1779,17 @@ async fn establish(
     let mut credentials: Credentials = if let Some(saved) = saved {
         serde_json::from_str(&saved).map_err(|_| "saved shared project credential is invalid")?
     } else {
+        let (_, nickname) = invitation.as_ref().ok_or(REJOIN_HINT)?;
         let key = KeyPair::generate().map_err(|error| error.to_string())?;
-        Credentials {
+        let fresh = Credentials {
             device_secret: STANDARD.encode(key.secret_bytes().as_ref()),
             participant_secret: String::new(),
-            nickname: invitation
-                .as_ref()
-                .map_or_else(String::new, |(_, nickname)| nickname.clone()),
-        }
+            nickname: nickname.clone(),
+        };
+        // Preserve the first device key even if the admission reply is lost.
+        save_credentials(secrets.as_ref(), &recent, &fresh)?;
+        fresh
     };
-    save_credentials(secrets.as_ref(), &recent, &credentials)?;
     let key = key_from_credentials(&credentials)?;
     let client = connect_endpoint(
         &recent.broker_url,
@@ -1723,49 +1799,15 @@ async fn establish(
     )
     .await
     .map_err(|error| error.message)?;
-    let command = if credentials.participant_secret.is_empty() {
-        let (invite, nickname) =
-            invitation.ok_or("rejoin with an invitation to recover this device")?;
-        credentials.nickname.clone_from(&nickname);
-        Command::JoinProject {
-            project_id: recent.project_id.clone(),
-            nickname,
-            invite_secret: invite.invite_secret,
-        }
-    } else {
-        Command::Reconnect {
-            project_id: recent.project_id.clone(),
-            participant_secret: credentials.participant_secret.clone(),
-        }
-    };
-    let ApiResult::Authenticated {
-        participant,
-        participant_secret,
-        upload_max_bytes,
-        transcript_read,
-    } = client
-        .handle
-        .request(command)
-        .await
-        .map_err(|error| error.message)?
-    else {
-        return Err("Host did not authenticate project membership".into());
-    };
-    if participant.project_id != recent.project_id || participant.revoked {
-        return Err("Host returned an invalid project identity".into());
-    }
-    if !participant_secret.is_empty() {
-        credentials.participant_secret = participant_secret;
-    }
+    let mut snapshot = authenticate_project(
+        &recent.project_id,
+        &mut credentials,
+        invitation,
+        |command| client.handle.request(command),
+    )
+    .await?;
     save_credentials(secrets.as_ref(), &recent, &credentials)?;
-    let mut snapshot = ProjectSnapshot {
-        online: true,
-        connection_id: Some(client.handle.connection_id().into()),
-        participant: Some(participant),
-        upload_max_bytes,
-        transcript_read,
-        ..ProjectSnapshot::default()
-    };
+    snapshot.connection_id = Some(client.handle.connection_id().into());
     if let Ok(ApiResult::Projects { projects }) = client.handle.request(Command::ListProjects).await
     {
         snapshot.project = projects
@@ -1788,12 +1830,7 @@ async fn establish(
         reviving: Mutex::new(std::collections::HashSet::new()),
     });
     connection.refresh().await?;
-    tokio::spawn(maintain(
-        Arc::clone(&connection),
-        client,
-        credentials,
-        secrets,
-    ));
+    tokio::spawn(maintain(Arc::clone(&connection), client, credentials));
     Ok(connection)
 }
 
@@ -1801,7 +1838,6 @@ async fn maintain(
     connection: Arc<ProjectConnection>,
     mut client: ClientConnection,
     credentials: Credentials,
-    secrets: Arc<dyn SecretStore>,
 ) {
     loop {
         while let Some(event) = client.events.recv().await {
@@ -1892,6 +1928,9 @@ async fn maintain(
                 Ok(ApiResult::Authenticated { .. }) => {
                     rejected = Some("你已被移出这个共享工程".to_string());
                 }
+                Err(error) if error.code == ErrorCode::Unauthorized => {
+                    rejected = Some(REJOIN_HINT.into());
+                }
                 Err(error) if credential_rejected(error.code) => {
                     rejected = Some(error.message);
                 }
@@ -1902,10 +1941,7 @@ async fn maintain(
             {
                 let mut state = connection.state.lock_or_recover();
                 state.reconnecting = false;
-                state.error = Some(format!(
-                    "主机不再接受这台电脑的凭据（{}），请用邀请链接重新加入",
-                    rejected.unwrap_or_default()
-                ));
+                state.error = rejected;
             }
             crate::redraw_signal::notify();
             connection.retry.notified().await;
@@ -1928,8 +1964,8 @@ async fn maintain(
                 connection.reattach(&attachment);
             }
         }
-        // A successful bootstrap or control change triggers reclaim above.
-        let _ = save_credentials(secrets.as_ref(), &connection.recent, &credentials);
+        // Reconnect does not rotate credentials. An older tab must never
+        // overwrite a subsequent explicit admission with its cached secret.
         crate::redraw_signal::notify();
     }
 }
@@ -3004,6 +3040,173 @@ mod tests {
             SessionStatus::Running
         );
     }
+    #[tokio::test]
+    async fn same_run_on_a_renewed_connection_needs_a_fresh_attachment() {
+        let tab = ProjectTerminal {
+            connection: connection(),
+            attachment: attachment(),
+        };
+        let renewed = connection();
+        assert_eq!(
+            tab.connection.recent.credential_key,
+            renewed.recent.credential_key
+        );
+        assert!(tab.attached_to(&tab.connection, &session()));
+        assert!(!tab.attached_to(&renewed, &session()));
+    }
+
+    fn saved_device() -> Credentials {
+        Credentials {
+            device_secret: "original-device".into(),
+            participant_secret: "old".into(),
+            nickname: "Original".into(),
+        }
+    }
+
+    fn admitted(secret: &str) -> ApiResult {
+        ApiResult::Authenticated {
+            participant: ParticipantDto {
+                participant_id: "owner-1".into(),
+                project_id: "project-1".into(),
+                nickname: "Engineer".into(),
+                role: ParticipantRole::Engineer,
+                revoked: false,
+            },
+            participant_secret: secret.into(),
+            upload_max_bytes: 123,
+            transcript_read: true,
+        }
+    }
+
+    fn refusal(code: ErrorCode) -> ApiError {
+        ApiError {
+            code,
+            message: "refused".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_first_join_needs_an_explicit_invite_and_reuses_the_saved_key() {
+        let mut device = saved_device();
+        device.participant_secret.clear();
+        let recent = authenticate_project("project-1", &mut device, None, |_| {
+            std::future::ready(Ok(admitted("unexpected")))
+        })
+        .await;
+        assert_eq!(recent.err().as_deref(), Some(REJOIN_HINT));
+        let invite = Some(("invite".into(), "Engineer".into()));
+        authenticate_project("project-1", &mut device, invite, |command| {
+            assert!(matches!(command, Command::JoinProject { .. }));
+            std::future::ready(Ok(admitted("new")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(device.device_secret, "original-device");
+        assert_eq!(device.participant_secret, "new");
+    }
+
+    #[tokio::test]
+    async fn explicit_invite_renews_expired_device_and_next_reconnect_skips_invite() {
+        let mut device = saved_device();
+        let invite = ("new invite".into(), "Engineer".into());
+        let mut calls = 0;
+        let snapshot =
+            authenticate_project("project-1", &mut device, Some(invite.clone()), |command| {
+                calls += 1;
+                std::future::ready(match command {
+                    Command::Reconnect {
+                        project_id,
+                        participant_secret,
+                    } if calls == 1 => {
+                        assert_eq!(project_id, "project-1");
+                        assert_eq!(participant_secret, "old");
+                        Err(refusal(ErrorCode::Unauthorized))
+                    }
+                    Command::JoinProject {
+                        project_id,
+                        nickname,
+                        invite_secret,
+                    } if calls == 2 => {
+                        assert_eq!(project_id, "project-1");
+                        assert_eq!((invite_secret, nickname), invite);
+                        Ok(admitted("renewed"))
+                    }
+                    _ => Err(refusal(ErrorCode::Forbidden)),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(snapshot.participant.unwrap().participant_id, "owner-1");
+        assert_eq!(device.device_secret, "original-device");
+        assert_eq!(device.nickname, "Engineer");
+        assert_eq!(device.participant_secret, "renewed");
+        authenticate_project("project-1", &mut device, Some(invite), |command| {
+            assert!(matches!(command, Command::Reconnect {participant_secret, ..} if participant_secret == "renewed"));
+            std::future::ready(Ok(admitted("renewed")))
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_or_non_authentication_error_never_redeems_an_invitation() {
+        for code in [
+            ErrorCode::Unauthorized,
+            ErrorCode::Forbidden,
+            ErrorCode::NotFound,
+            ErrorCode::Unavailable,
+        ] {
+            let mut device = saved_device();
+            let invite =
+                (code != ErrorCode::Unauthorized).then(|| ("unused".into(), "Engineer".into()));
+            let result = authenticate_project("project-1", &mut device, invite, |command| {
+                assert!(matches!(command, Command::Reconnect { .. }));
+                std::future::ready(Err(refusal(code)))
+            })
+            .await;
+            assert_eq!(
+                result.err().as_deref(),
+                Some(if code == ErrorCode::Unauthorized {
+                    REJOIN_HINT
+                } else {
+                    "refused"
+                })
+            );
+            assert_eq!(device.participant_secret, "old");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_or_invalid_readmission_preserves_saved_identity() {
+        let mut wrong_project = admitted("invalid");
+        if let ApiResult::Authenticated { participant, .. } = &mut wrong_project {
+            participant.project_id = "another-project".into();
+        }
+        for reply in [
+            Err(refusal(ErrorCode::Forbidden)),
+            Err(refusal(ErrorCode::Unauthorized)),
+            Ok(wrong_project),
+            Ok(admitted("")),
+            Ok(ApiResult::Ok),
+        ] {
+            let mut device = saved_device();
+            let mut once = Some(reply);
+            let invite = Some(("new invite".into(), "Engineer".into()));
+            let result = authenticate_project("project-1", &mut device, invite, |command| {
+                std::future::ready(match command {
+                    Command::Reconnect { .. } => Err(refusal(ErrorCode::Unauthorized)),
+                    Command::JoinProject { .. } => once.take().unwrap(),
+                    _ => Err(refusal(ErrorCode::Forbidden)),
+                })
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(once.is_none());
+            assert_eq!(device.device_secret, "original-device");
+            assert_eq!(device.participant_secret, "old");
+            assert_eq!(device.nickname, "Original");
+        }
+    }
+
     #[test]
     fn persisted_recent_metadata_never_contains_device_or_participant_secrets() {
         let key = KeyPair::generate().unwrap();

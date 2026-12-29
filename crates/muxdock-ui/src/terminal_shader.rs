@@ -3562,7 +3562,9 @@ mod synchronized_frame_tests {
 
     use super::*;
 
-    struct TestRasterizer;
+    struct TestRasterizer {
+        height: f32,
+    }
 
     impl GlyphRasterizer for TestRasterizer {
         fn rasterize(&mut self, _: u16, _: u16, _: f32) -> Option<RasterizedGlyph> {
@@ -3591,13 +3593,22 @@ mod synchronized_frame_tests {
         fn cell_metrics(&self, _: f32) -> CellMetrics {
             CellMetrics {
                 width: 8.0,
-                height: 16.0,
-                baseline: 12.0,
+                height: self.height,
+                baseline: self.height * 0.75,
             }
         }
     }
 
     fn source(cols: u16, rows: u16) -> (TerminalFrameSource, TerminalFrameGeometry) {
+        source_with_height(cols, rows, 16)
+    }
+
+    fn source_with_height(
+        cols: u16,
+        rows: u16,
+        height: u16,
+    ) -> (TerminalFrameSource, TerminalFrameGeometry) {
+        let cell_h = f32::from(height);
         let screen = Arc::new(Mutex::new(ScreenBuffer::new(ScreenSize { cols, rows })));
         let mut state = TerminalState::default();
         state.codex_inline_anchor = true;
@@ -3606,13 +3617,13 @@ mod synchronized_frame_tests {
             widget_id: screen.lock_or_recover().render_identity(),
             screen: Arc::clone(&screen),
             registry: Arc::new(Mutex::new(FontFaceRegistry::new(
-                Box::new(TestRasterizer),
+                Box::new(TestRasterizer { height: cell_h }),
                 14.0,
             ))),
             atlas: Arc::new(Mutex::new(GlyphAtlas::new(512, 512).unwrap())),
             theme: muxdock_theme::dark_plus(),
             cell_w: 8.0,
-            cell_h: 16.0,
+            cell_h,
             state: Arc::new(Mutex::new(state)),
             cursor_overlay_mode: CursorOverlayMode::Full,
             canonical_grid: false,
@@ -3622,11 +3633,11 @@ mod synchronized_frame_tests {
         let geometry = TerminalFrameGeometry {
             bounds: Rectangle::new(
                 iced::Point::ORIGIN,
-                iced::Size::new(f32::from(cols) * 8.0, f32::from(rows) * 16.0),
+                iced::Size::new(f32::from(cols) * 8.0, f32::from(rows) * cell_h),
             ),
             surface_bounds: None,
             physical_scale: 1.0,
-            physical_viewport: [u32::from(cols) * 8, u32::from(rows) * 16],
+            physical_viewport: [u32::from(cols) * 8, u32::from(rows) * u32::from(height)],
         };
         (source, geometry)
     }
@@ -3680,6 +3691,50 @@ mod synchronized_frame_tests {
         source.codex_input_surface = false;
         let shell = source.build_with_atlas(geometry, |frame, _| frame);
         assert_eq!(bands(&shell), bands(&viewer));
+    }
+
+    #[test]
+    fn controlled_codex_keeps_the_same_background_when_shortcuts_toggle() {
+        let (mut source, geometry) = source_with_height(40, 11, 27);
+        source.canonical_grid = true;
+        source.codex_input_surface = true;
+        source
+            .state
+            .lock_or_recover()
+            .set_relay_host_follows_pane(true);
+        let mut parser = VtParser::new(muxdock_core::vt::shared_screen::SharedScreen::new(
+            Arc::clone(&source.screen),
+        ));
+        parser.feed(
+            concat!(
+                "\x1b[?1049h\x1b[?1003h\x1b[7;1H\x1b[48;2;60;60;60m\x1b[2K",
+                "\x1b[9;1H\x1b[2K\x1b[0m\x1b[10;1H  model · example · ready",
+            )
+            .as_bytes(),
+        );
+        let empty = concat!(
+            "\x1b[8;1H\x1b[48;2;60;60;60m\x1b[2K› Ask Codex to do anything",
+            "\x1b[0m\x1b[11;1H  ← for agents · ? for shortcuts\x1b[8;3H",
+        );
+        let typed = concat!(
+            "\x1b[8;1H\x1b[48;2;60;60;60m\x1b[2K› 第一个",
+            "\x1b[0m\x1b[11;1H\x1b[2K\x1b[8;9H",
+        );
+        for update in [empty, typed, empty] {
+            parser.feed(update.as_bytes());
+            let frame = source.build_with_atlas(geometry, |frame, _| frame);
+            let bands: Vec<_> = frame
+                .instances
+                .iter()
+                .filter(|q| {
+                    q.flags_kind[1] == muxdock_render::ShadingType::Background as u32
+                        && q.size[0] == 320
+                })
+                .map(|q| (q.position[1], q.size[1]))
+                .collect();
+            // The 27 px text row keeps 14 px of background on each side.
+            assert_eq!(bands, [(175, 14), (189, 27), (216, 14)]);
+        }
     }
 
     #[test]
